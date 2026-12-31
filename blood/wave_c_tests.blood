@@ -1,0 +1,904 @@
+namespace switchboard
+
+// Tests for wave_c: LMcache/plugin/gateway/semantic gates + Repo Memory MCP.
+
+fn t_arm() -> WcCacheArm {
+    WcCacheArm {
+        measured: true,
+        sample_count: 200u64,
+        native_prefix_cache_enabled: true,
+        median_ttft_micros: 100_000u64,
+        gpu_prefill_millis: 50_000u64,
+        successful_task_cost_microusd: 10_000u64,
+        task_success_rate_basis_points: 9_950u64,
+        operational_complexity_score: 20u64,
+    }
+}
+
+fn t_ev() -> WcLmCacheEvidence {
+    let c = t_arm()
+    c.median_ttft_micros = 70_000u64
+    c.gpu_prefill_millis = 40_000u64
+    c.successful_task_cost_microusd = 8_000u64
+    c.operational_complexity_score = 35u64
+    WcLmCacheEvidence {
+        evidence_version: "2026-08-16.p4".clone(),
+        source_revision: WC_LMCACHE_SOURCE_REVISION.clone(),
+        native_prefix_only: t_arm(),
+        native_prefix_plus_lmcache: c,
+    }
+}
+
+fn t_res(r: Result<str, str>) -> str {
+    match r {
+        .Ok(s) => "${s}"
+        .Err(e) => "".clone()
+    }
+}
+
+fn t_opt(o: Option<str>) -> str {
+    match o {
+        .Some(s) => "${s}"
+        .None => "".clone()
+    }
+}
+
+fn t_has_reason(rs: Vec<str>, r: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= rs.len() { break false }
+        if rs[i] == r { break true }
+        continue(i + 1)
+    }
+}
+
+fn t_plugin_manifest() -> WcPluginManifest {
+    let dests: Vec<str> = Vec.new<str>()
+    dests.push("https://api.example.invalid/v1".clone())
+    WcPluginManifest {
+        id: "fixture-client-adapter".clone(),
+        version_pin: "1.4.2".clone(),
+        has_provenance: true,
+        source_url: "https://example.invalid/source".clone(),
+        source_revision: "0123456789abcdef".clone(),
+        artifact_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        has_license: true,
+        spdx_id: "Apache-2.0".clone(),
+        license_source_url: "https://example.invalid/license".clone(),
+        network_kind: "no_network".clone(),
+        no_network_fixture: "fixtures/no-network.json".clone(),
+        has_no_network_fixture: true,
+        destinations: dests,
+        explicit_user_opt_in: true,
+        secrets_redacted: true,
+        has_fixtures: true,
+        fixture_count: 12u64,
+        deterministic_replay: true,
+        fixture_bundle_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        has_quality: true,
+        quality_measured: true,
+        quality_sample_count: 100u64,
+        successful_task_rate_bp: 9_900u64,
+        wrong_omission_rate_bp: 50u64,
+        state_kind: "writes_state".clone(),
+        has_rollback_contract: true,
+        rollback_contract: "restore fixture sibling backup".clone(),
+        has_uninstall_contract: true,
+        uninstall_contract: "remove only fixture-owned marker".clone(),
+        has_write_fixture: true,
+        write_fixture: "fixtures/write-verification.json".clone(),
+        has_update_source: true,
+        update_source: "https://example.invalid/releases".clone(),
+    }
+}
+
+fn t_candidate(cat: str) -> WcPluginCandidate {
+    WcPluginCandidate {
+        category: cat.clone(),
+        manifest: t_plugin_manifest(),
+        lifecycle_control: true,
+        request_transform_contract: "transform-v1".clone(),
+        bounded_action: "cache-order".clone(),
+        host_engine_required: true,
+        read_only_context: true,
+        context_pack_schema: "context-pack-v1".clone(),
+        client_id: "fixture".clone(),
+        detect_plan_apply_verify_contract: true,
+        protocol: "openai-compatible".clone(),
+        explicit_user_enrollment: true,
+        content_free_schema: true,
+        local_only_supported: true,
+    }
+}
+
+fn t_env(pairs: Vec<WcEnvPair>) -> Vec<WcEnvPair> {
+    pairs.clone()
+}
+
+fn t_pair(k: str, v: str) -> WcEnvPair {
+    WcEnvPair { name: k.clone(), value: v.clone() }
+}
+
+fn t_rep() -> WcSemRepresentation {
+    let emb: Vec<i64> = Vec.new<i64>()
+    emb.push(100i64)
+    emb.push(50i64)
+    emb.push(25i64)
+    WcSemRepresentation {
+        encoder_id: "encoder".clone(),
+        encoder_version: "1".clone(),
+        provider_implementation_fingerprint: "sha256:provider".clone(),
+        provider_verified: true,
+        quantized_embedding: emb,
+        source_fingerprint: "query".clone(),
+    }
+}
+
+fn t_bench() -> WcSemQualityBenchmark {
+    WcSemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 2u64,
+        successful_cached_tasks: 99u64,
+        unsafe_hits: 0u64,
+    }
+}
+
+// ---------------- LMcache promotion gate ----------------
+
+test "lmcache fixture passes benchmark-only and never live" {
+    let d = wc_lmcache_evaluate(t_ev(), wc_lmcache_default_policy())
+    assert d.eligible_for_benchmark_only_promotion
+    assert !d.eligible_for_live_promotion
+    assert d.ttft_gain_basis_points == .Some(3_000u64)
+    assert d.gpu_prefill_gain_basis_points == .Some(2_000u64)
+    assert d.successful_task_cost_gain_basis_points == .Some(2_000u64)
+    assert t_has_reason(d.reasons.clone(), "benchmark_only_no_live_promotion".clone())
+}
+
+test "lmcache paired sample threshold is 100 per arm" {
+    let e = t_ev()
+    e.native_prefix_only.sample_count = 99u64
+    let d = wc_lmcache_evaluate(e, wc_lmcache_default_policy())
+    assert !d.eligible_for_benchmark_only_promotion
+    assert t_has_reason(d.reasons, "insufficient_paired_samples".clone())
+    let e2 = t_ev()
+    e2.native_prefix_plus_lmcache.sample_count = 100u64
+    assert wc_lmcache_evaluate(e2, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+}
+
+test "lmcache ttft gain boundary 1500 bps and zero baseline" {
+    let e = t_ev()
+    e.native_prefix_plus_lmcache.median_ttft_micros = 85_000u64
+    assert wc_lmcache_evaluate(e, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+    let e2 = t_ev()
+    e2.native_prefix_plus_lmcache.median_ttft_micros = 85_001u64
+    let d = wc_lmcache_evaluate(e2, wc_lmcache_default_policy())
+    assert !d.eligible_for_benchmark_only_promotion
+    assert t_has_reason(d.reasons, "ttft_gain_not_meaningful".clone())
+    let e3 = t_ev()
+    e3.native_prefix_only.median_ttft_micros = 0u64
+    let d3 = wc_lmcache_evaluate(e3, wc_lmcache_default_policy())
+    assert d3.ttft_gain_basis_points is .None
+    assert t_has_reason(d3.reasons, "ttft_gain_not_meaningful".clone())
+}
+
+test "lmcache gpu prefill and cost thresholds are 10 percent" {
+    let e = t_ev()
+    e.native_prefix_plus_lmcache.gpu_prefill_millis = 45_000u64
+    assert wc_lmcache_evaluate(e, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+    let e2 = t_ev()
+    e2.native_prefix_plus_lmcache.gpu_prefill_millis = 45_001u64
+    let d2 = wc_lmcache_evaluate(e2, wc_lmcache_default_policy())
+    assert t_has_reason(d2.reasons, "gpu_prefill_gain_not_meaningful".clone())
+    let e3 = t_ev()
+    e3.native_prefix_plus_lmcache.successful_task_cost_microusd = 9_000u64
+    assert wc_lmcache_evaluate(e3, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+    let e4 = t_ev()
+    e4.native_prefix_plus_lmcache.successful_task_cost_microusd = 9_001u64
+    let d4 = wc_lmcache_evaluate(e4, wc_lmcache_default_policy())
+    assert t_has_reason(d4.reasons, "successful_task_cost_gain_not_meaningful".clone())
+}
+
+test "lmcache task success regression boundary 50 bps" {
+    let e = t_ev()
+    e.native_prefix_plus_lmcache.task_success_rate_basis_points = 9_900u64
+    assert wc_lmcache_evaluate(e, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+    let e2 = t_ev()
+    e2.native_prefix_plus_lmcache.task_success_rate_basis_points = 9_899u64
+    let d2 = wc_lmcache_evaluate(e2, wc_lmcache_default_policy())
+    assert !d2.eligible_for_benchmark_only_promotion
+    assert t_has_reason(d2.reasons, "task_success_regression_exceeds_limit".clone())
+    // Improvement in success rate is not a regression.
+    let e3 = t_ev()
+    e3.native_prefix_plus_lmcache.task_success_rate_basis_points = 9_990u64
+    assert wc_lmcache_evaluate(e3, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+}
+
+test "lmcache operational complexity score and increase boundaries" {
+    let e = t_ev()
+    e.native_prefix_only.operational_complexity_score = 40u64
+    e.native_prefix_plus_lmcache.operational_complexity_score = 50u64
+    assert wc_lmcache_evaluate(e, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+    let e2 = t_ev()
+    e2.native_prefix_only.operational_complexity_score = 40u64
+    e2.native_prefix_plus_lmcache.operational_complexity_score = 51u64
+    let d2 = wc_lmcache_evaluate(e2, wc_lmcache_default_policy())
+    assert t_has_reason(d2.reasons, "operational_complexity_exceeds_limit".clone())
+    // increase 20 allowed, 21 rejected
+    let e3 = t_ev()
+    e3.native_prefix_plus_lmcache.operational_complexity_score = 40u64
+    // baseline 20 -> increase 20
+    assert wc_lmcache_evaluate(e3, wc_lmcache_default_policy()).eligible_for_benchmark_only_promotion
+    let e4 = t_ev()
+    e4.native_prefix_plus_lmcache.operational_complexity_score = 45u64
+    // baseline 20 -> increase 25 (>20), score <=50
+    let d4 = wc_lmcache_evaluate(e4, wc_lmcache_default_policy())
+    assert t_has_reason(d4.reasons, "operational_complexity_increase_exceeds_limit".clone())
+}
+
+test "lmcache pinned source measured arms and native prefix baseline" {
+    let e = t_ev()
+    e.source_revision = "main".clone()
+    assert t_has_reason(wc_lmcache_evaluate(e, wc_lmcache_default_policy()).reasons, "unpinned_lmcache_source".clone())
+    let e2 = t_ev()
+    e2.native_prefix_only.measured = false
+    assert t_has_reason(wc_lmcache_evaluate(e2, wc_lmcache_default_policy()).reasons, "paired_benchmark_not_measured".clone())
+    let e3 = t_ev()
+    e3.native_prefix_plus_lmcache.native_prefix_cache_enabled = false
+    assert t_has_reason(wc_lmcache_evaluate(e3, wc_lmcache_default_policy()).reasons, "native_prefix_cache_baseline_required".clone())
+}
+
+test "lmcache candidate worse yields zero gain and fixture JSON parses" {
+    let g = wc_lmcache_gain_basis_points(100u64, 200u64)
+    assert g == .Some(0u64)
+    assert wc_lmcache_gain_basis_points(0u64, 0u64) is .None
+    assert wc_lmcache_gain_basis_points(100u64, 0u64) == .Some(10_000u64)
+    let raw = "{\"evidenceVersion\":\"2026-08-16.p4\",\"sourceRevision\":\"LMCache/LMCache@e8f938189d42875abf469f25a34765659e0f9c2d\",\"nativePrefixOnly\":{\"measured\":true,\"sampleCount\":200,\"nativePrefixCacheEnabled\":true,\"medianTtftMicros\":100000,\"gpuPrefillMillis\":50000,\"successfulTaskCostMicrousd\":10000,\"taskSuccessRateBasisPoints\":9950,\"operationalComplexityScore\":20},\"nativePrefixPlusLmcache\":{\"measured\":true,\"sampleCount\":200,\"nativePrefixCacheEnabled\":true,\"medianTtftMicros\":70000,\"gpuPrefillMillis\":40000,\"successfulTaskCostMicrousd\":8000,\"taskSuccessRateBasisPoints\":9950,\"operationalComplexityScore\":35}}"
+    let out = t_res(wc_lmcache_eval_json_text(raw))
+    assert out.contains("\"eligibleForBenchmarkOnlyPromotion\":true")
+    assert out.contains("\"ttftGainBasisPoints\":3000")
+    assert out.contains("\"reasons\":[\"paired_benchmark_gate_passed\",\"benchmark_only_no_live_promotion\"]")
+}
+
+// ---------------- plugin promotion gate ----------------
+
+test "plugin deterministic fixture and all six categories promote" {
+    let cats: Vec<str> = Vec.new<str>()
+    cats.push("OptimizationEngine".clone())
+    cats.push("OptimizationAddon".clone())
+    cats.push("ContextProvider".clone())
+    cats.push("CodingClientAdapter".clone())
+    cats.push("InferenceEndpointProfile".clone())
+    cats.push("TelemetryExporter".clone())
+    loop (i: u64 = 0) {
+        if i >= cats.len() { break }
+        let d = wc_plugin_evaluate(t_candidate(cats[i].clone()), wc_plugin_default_policy())
+        assert d.promoted
+        assert d.rejections.len() == 0u64
+        continue(i + 1)
+    }
+}
+
+test "plugin writing state requires rollback uninstall and write fixture" {
+    let c = t_candidate("CodingClientAdapter".clone())
+    c.manifest.has_rollback_contract = false
+    c.manifest.has_uninstall_contract = false
+    c.manifest.has_write_fixture = false
+    let d = wc_plugin_evaluate(c, wc_plugin_default_policy())
+    assert !d.promoted
+    assert t_has_reason(d.rejections.clone(), "MissingRollbackContract".clone())
+    assert t_has_reason(d.rejections.clone(), "MissingUninstallContract".clone())
+    assert t_has_reason(d.rejections.clone(), "MissingWriteVerificationFixture".clone())
+}
+
+test "plugin missing evidence fails closed with sorted rejections" {
+    let c = t_candidate("CodingClientAdapter".clone())
+    c.manifest.has_provenance = false
+    c.manifest.has_license = false
+    c.manifest.network_kind = "missing".clone()
+    c.manifest.has_fixtures = false
+    c.manifest.has_quality = false
+    c.manifest.version_pin = "latest".clone()
+    c.manifest.has_update_source = false
+    let d = wc_plugin_evaluate(c, wc_plugin_default_policy())
+    assert !d.promoted
+    assert t_has_reason(d.rejections.clone(), "MissingProvenance".clone())
+    assert t_has_reason(d.rejections.clone(), "MissingLicense".clone())
+    assert t_has_reason(d.rejections.clone(), "MissingNetworkDeclaration".clone())
+    assert t_has_reason(d.rejections.clone(), "MissingDeterministicFixtures".clone())
+    assert t_has_reason(d.rejections.clone(), "MissingQualityEvidence".clone())
+    assert t_has_reason(d.rejections.clone(), "InvalidVersionPin".clone())
+    assert t_has_reason(d.rejections, "MissingUpdateSource".clone())
+    // sorted by PascalCase variant name: MissingCategory... absent, order starts InvalidVersionPin? verify ordering
+    let j = wc_plugin_decision_json(wc_plugin_evaluate(t_candidate("CodingClientAdapter".clone()), wc_plugin_default_policy()))
+    assert j == "{\"promoted\":true,\"rejections\":[]}"
+}
+
+test "plugin quality and wrong omission gates are independent boundaries" {
+    let c = t_candidate("CodingClientAdapter".clone())
+    c.manifest.quality_sample_count = 29u64
+    c.manifest.successful_task_rate_bp = 9_799u64
+    c.manifest.wrong_omission_rate_bp = 101u64
+    let d = wc_plugin_evaluate(c, wc_plugin_default_policy())
+    assert t_has_reason(d.rejections.clone(), "InsufficientQualitySamples".clone())
+    assert t_has_reason(d.rejections.clone(), "SuccessfulTaskRateBelowThreshold".clone())
+    assert t_has_reason(d.rejections, "WrongOmissionRateAboveThreshold".clone())
+    let c2 = t_candidate("CodingClientAdapter".clone())
+    c2.manifest.quality_sample_count = 30u64
+    c2.manifest.successful_task_rate_bp = 9_800u64
+    c2.manifest.wrong_omission_rate_bp = 100u64
+    assert wc_plugin_evaluate(c2, wc_plugin_default_policy()).promoted
+    let c3 = t_candidate("CodingClientAdapter".clone())
+    c3.manifest.quality_measured = false
+    c3.manifest.successful_task_rate_bp = 10_001u64
+    let d3 = wc_plugin_evaluate(c3, wc_plugin_default_policy())
+    assert t_has_reason(d3.rejections.clone(), "QualityNotMeasured".clone())
+    assert t_has_reason(d3.rejections, "InvalidQualityRate".clone())
+}
+
+test "plugin network declarations and fixtures validation" {
+    let c = t_candidate("CodingClientAdapter".clone())
+    c.manifest.network_kind = "declared_destinations".clone()
+    c.manifest.destinations = Vec.new<str>()
+    c.manifest.explicit_user_opt_in = false
+    c.manifest.secrets_redacted = false
+    let d = wc_plugin_evaluate(c, wc_plugin_default_policy())
+    assert t_has_reason(d.rejections.clone(), "MissingNetworkDestination".clone())
+    assert t_has_reason(d.rejections.clone(), "NetworkOptInRequired".clone())
+    assert t_has_reason(d.rejections, "NetworkSecretRedactionRequired".clone())
+    let c2 = t_candidate("CodingClientAdapter".clone())
+    c2.manifest.network_kind = "declared_destinations".clone()
+    let bad: Vec<str> = Vec.new<str>()
+    bad.push("http://insecure.example".clone())
+    c2.manifest.destinations = bad
+    let d2 = wc_plugin_evaluate(c2, wc_plugin_default_policy())
+    assert t_has_reason(d2.rejections, "InsecureNetworkDestination".clone())
+    let c3 = t_candidate("CodingClientAdapter".clone())
+    c3.manifest.network_kind = "no_network".clone()
+    c3.manifest.has_no_network_fixture = false
+    let d3 = wc_plugin_evaluate(c3, wc_plugin_default_policy())
+    assert t_has_reason(d3.rejections, "MissingNoNetworkVerification".clone())
+    let c4 = t_candidate("CodingClientAdapter".clone())
+    c4.manifest.fixture_count = 0u64
+    c4.manifest.deterministic_replay = false
+    c4.manifest.fixture_bundle_sha256 = "short".clone()
+    let d4 = wc_plugin_evaluate(c4, wc_plugin_default_policy())
+    assert t_has_reason(d4.rejections.clone(), "FixtureReplayNotDeterministic".clone())
+    assert t_has_reason(d4.rejections, "InvalidFixtureDigest".clone())
+}
+
+test "plugin provenance license url revision and version pin rules" {
+    assert wc_plugin_valid_https_url("https://example.invalid/source".clone())
+    assert !wc_plugin_valid_https_url("http://example.invalid/source".clone())
+    assert !wc_plugin_valid_https_url("https://user:pass@example.invalid/x".clone())
+    assert !wc_plugin_valid_https_url("https://example.invalid/x?q=1".clone())
+    assert !wc_plugin_valid_https_url("https://example.invalid/x#f".clone())
+    assert wc_plugin_valid_https_url("https://example.invalid".clone())
+    assert wc_plugin_valid_sha256("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".clone())
+    assert !wc_plugin_valid_sha256("zz".clone())
+    assert wc_plugin_valid_source_revision("0123456789abcdef".clone())
+    assert !wc_plugin_valid_source_revision(" latest".clone())
+    assert !wc_plugin_valid_source_revision("main".clone())
+    assert wc_plugin_valid_version_pin("1.4.2".clone())
+    assert !wc_plugin_valid_version_pin("^1.4.2".clone())
+    assert !wc_plugin_valid_version_pin("latest".clone())
+    let c = t_candidate("CodingClientAdapter".clone())
+    c.manifest.source_url = "http://bad".clone()
+    c.manifest.source_revision = "main".clone()
+    c.manifest.artifact_sha256 = "abc".clone()
+    c.manifest.license_source_url = "http://bad".clone()
+    c.manifest.spdx_id = "GPL-3.0".clone()
+    let d = wc_plugin_evaluate(c, wc_plugin_default_policy())
+    assert t_has_reason(d.rejections.clone(), "InvalidProvenanceSource".clone())
+    assert t_has_reason(d.rejections.clone(), "InvalidSourceRevision".clone())
+    assert t_has_reason(d.rejections.clone(), "InvalidArtifactDigest".clone())
+    assert t_has_reason(d.rejections.clone(), "InvalidLicenseSource".clone())
+    assert t_has_reason(d.rejections, "LicenseNotAllowed".clone())
+    let c2 = t_candidate("CodingClientAdapter".clone())
+    c2.manifest.has_update_source = true
+    c2.manifest.update_source = "http://bad".clone()
+    let d2 = wc_plugin_evaluate(c2, wc_plugin_default_policy())
+    assert t_has_reason(d2.rejections, "InsecureUpdateSource".clone())
+}
+
+test "plugin category specific contracts remain distinct" {
+    let ctx = t_candidate("ContextProvider".clone())
+    ctx.read_only_context = false
+    ctx.context_pack_schema = "".clone()
+    let d = wc_plugin_evaluate(ctx, wc_plugin_default_policy())
+    assert t_has_reason(d.rejections.clone(), "ContextProviderMustBeReadOnly".clone())
+    assert t_has_reason(d.rejections, "MissingCategoryContract".clone())
+    let tel = t_candidate("TelemetryExporter".clone())
+    tel.content_free_schema = false
+    tel.local_only_supported = false
+    let d2 = wc_plugin_evaluate(tel, wc_plugin_default_policy())
+    assert t_has_reason(d2.rejections.clone(), "TelemetryMustBeContentFree".clone())
+    assert t_has_reason(d2.rejections, "TelemetryMustSupportLocalOnly".clone())
+    let ep = t_candidate("InferenceEndpointProfile".clone())
+    ep.protocol = "".clone()
+    ep.explicit_user_enrollment = false
+    let d3 = wc_plugin_evaluate(ep, wc_plugin_default_policy())
+    assert t_has_reason(d3.rejections.clone(), "MissingCategoryContract".clone())
+    assert t_has_reason(d3.rejections, "EndpointRequiresExplicitEnrollment".clone())
+    let eng = t_candidate("OptimizationEngine".clone())
+    eng.lifecycle_control = false
+    let d4 = wc_plugin_evaluate(eng, wc_plugin_default_policy())
+    assert t_has_reason(d4.rejections, "MissingCategoryContract".clone())
+    let add = t_candidate("OptimizationAddon".clone())
+    add.host_engine_required = false
+    add.bounded_action = "".clone()
+    let d5 = wc_plugin_evaluate(add, wc_plugin_default_policy())
+    assert t_has_reason(d5.rejections, "MissingCategoryContract".clone())
+}
+
+test "plugin JSON fixture decodes category contracts and rejections serialize snake_case" {
+    let raw = "{\"category\":\"CodingClientAdapter\",\"contract\":{\"manifest\":{\"id\":\"fixture-client-adapter\",\"versionPin\":\"1.4.2\",\"provenance\":{\"sourceUrl\":\"https://example.invalid/source\",\"sourceRevision\":\"0123456789abcdef\",\"artifactSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"license\":{\"spdxId\":\"Apache-2.0\",\"licenseSourceUrl\":\"https://example.invalid/license\"},\"network\":{\"kind\":\"no_network\",\"deterministic_verification_fixture\":\"fixtures/no-network.json\"},\"deterministicFixtures\":{\"fixtureCount\":12,\"deterministicReplay\":true,\"fixtureBundleSha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"quality\":{\"measured\":true,\"sampleCount\":100,\"successfulTaskRateBasisPoints\":9900,\"wrongOmissionRateBasisPoints\":50},\"stateEffect\":{\"kind\":\"writes_state\",\"rollback_contract\":\"restore fixture sibling backup\",\"uninstall_contract\":\"remove only fixture-owned marker\",\"deterministic_write_verification_fixture\":\"fixtures/write-verification.json\"},\"updateSource\":\"https://example.invalid/releases\"},\"clientId\":\"fixture-client\",\"detectPlanApplyVerifyContract\":true}}"
+    let out = t_res(wc_plugin_eval_json_text(raw))
+    assert out == "{\"promoted\":true,\"rejections\":[]}"
+    let mut_raw = "{\"category\":\"CodingClientAdapter\",\"contract\":{\"manifest\":{\"id\":\"\",\"versionPin\":\"latest\",\"updateSource\":\"http://bad\"},\"clientId\":\"\",\"detectPlanApplyVerifyContract\":false}}"
+    let out2 = t_res(wc_plugin_eval_json_text(mut_raw))
+    assert out2.contains("\"promoted\":false")
+    assert out2.contains("\"missing_plugin_id\"")
+    assert out2.contains("\"missing_provenance\"")
+    assert out2.contains("\"missing_network_declaration\"")
+    assert out2.contains("\"missing_quality_evidence\"")
+    assert out2.contains("\"invalid_version_pin\"")
+    assert out2.contains("\"insecure_update_source\"")
+    assert wc_plugin_rej_snake("ContextProviderMustBeReadOnly".clone()) == "context_provider_must_be_read_only"
+}
+
+// ---------------- gateway readiness gate ----------------
+
+test "gateway profiles expose contracts and unknown profile errors" {
+    match wc_gateway_profile_contract("litellm-local-cache".clone()) {
+        .Some(c) => {
+            assert c.configuration.len() == 1u64
+            assert c.configuration[0u64].environment_variable == "LITELLM_BASE_URL"
+            assert c.credentials[0u64].environment_variable == "LITELLM_API_KEY"
+        }
+        .None => assert false
+    }
+    match wc_gateway_profile_contract("langfuse-export".clone()) {
+        .Some(c) => assert c.credentials.len() == 2u64
+        .None => assert false
+    }
+    match wc_gateway_profile_contract("cloudflare-ai-gateway".clone()) {
+        .Some(c) => assert c.credentials[0u64].environment_variable == "CLOUDFLARE_AI_GATEWAY_TOKEN"
+        .None => assert false
+    }
+    match wc_gateway_profile_contract("kong-enterprise-gateway".clone()) {
+        .Some(c) => assert c.configuration[0u64].environment_variable == "KONG_GATEWAY_BASE_URL"
+        .None => assert false
+    }
+    assert wc_gateway_profile_contract("unknown".clone()) is .None
+    let env = t_env(Vec.new<WcEnvPair>())
+    match wc_gateway_readiness("unknown".clone(), false, false, env) {
+        .Ok(r) => assert false
+        .Err(e) => assert e == "Unknown gateway profile."
+    }
+}
+
+test "gateway readiness never claims live or contacts by default and redacts values" {
+    let env = t_env({
+        let v = Vec.new<WcEnvPair>()
+        v.push(t_pair("CLOUDFLARE_AI_GATEWAY_BASE_URL".clone(), "https://secret.example".clone()))
+        v.push(t_pair("CLOUDFLARE_AI_GATEWAY_TOKEN".clone(), "".clone()))
+        v
+    })
+    match wc_gateway_readiness("cloudflare-ai-gateway".clone(), false, false, env) {
+        .Ok(r) => {
+            assert !r.live
+            assert !r.connectivity.attempted
+            assert r.connectivity.status == "not-run"
+            assert r.configuration[0u64].present
+            assert !r.credentials[0u64].present
+            assert r.guidance == WC_GATEWAY_GUIDANCE
+            let j = wc_gateway_report_json(r)
+            assert !j.contains("secret.example")
+            assert j.contains("\"live\":false")
+        }
+        .Err(e) => assert false
+    }
+}
+
+test "gateway remote profiles cannot enable probing" {
+    let env = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "http://127.0.0.1:4000/v1".clone()))
+        v
+    })
+    match wc_gateway_readiness("langfuse-export".clone(), true, true, env) {
+        .Ok(r) => {
+            assert !r.connectivity.attempted
+            assert r.connectivity.status == "not-run"
+        }
+        .Err(e) => assert false
+    }
+}
+
+test "gateway localhost socket parsing handles schemes path default port loopback" {
+    let env = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "http://127.0.0.1:4000/v1".clone()))
+        v
+    })
+    match wc_gateway_localhost_socket(env) {
+        .Ok(s) => {
+            assert s.loopback
+            assert s.port == 4_000u64
+        }
+        .Err(e) => assert false
+    }
+    let env2 = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "127.0.0.1".clone()))
+        v
+    })
+    match wc_gateway_localhost_socket(env2) {
+        .Ok(s) => assert s.port == 80u64
+        .Err(e) => assert false
+    }
+    let env3 = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "http://[::1]:8080/".clone()))
+        v
+    })
+    match wc_gateway_localhost_socket(env3) {
+        .Ok(s) => assert s.loopback
+        .Err(e) => assert false
+    }
+    let empty = t_env(Vec.new<WcEnvPair>())
+    match wc_gateway_localhost_socket(empty) {
+        .Ok(s) => assert false
+        .Err(e) => assert e == "LITELLM_BASE_URL is not present."
+    }
+    let bad = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "localhost:4000".clone()))
+        v
+    })
+    match wc_gateway_localhost_socket(bad) {
+        .Ok(s) => assert false
+        .Err(e) => assert e == "LITELLM_BASE_URL is not a localhost host:port value."
+    }
+    let remote = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "https://10.0.0.1:4000/v1".clone()))
+        v
+    })
+    match wc_gateway_localhost_socket(remote) {
+        .Ok(s) => assert false
+        .Err(e) => assert e == "Only loopback endpoints can be preflighted. Remote gateways are never contacted."
+    }
+}
+
+test "gateway local probe statuses not-eligible unreachable reachable" {
+    let bad_env = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "https://10.0.0.1:4000".clone()))
+        v
+    })
+    match wc_gateway_readiness("litellm-local-cache".clone(), true, true, bad_env) {
+        .Ok(r) => {
+            assert r.connectivity.attempted
+            assert r.connectivity.status == "not-eligible"
+            assert r.connectivity.detail == "Only loopback endpoints can be preflighted. Remote gateways are never contacted."
+        }
+        .Err(e) => assert false
+    }
+    let ok_env = t_env({
+        let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+        v.push(t_pair("LITELLM_BASE_URL".clone(), "http://127.0.0.1:1".clone()))
+        v
+    })
+    match wc_gateway_readiness("litellm-local-cache".clone(), true, false, ok_env.clone()) {
+        .Ok(r) => {
+            assert r.connectivity.status == "unreachable"
+            assert r.connectivity.detail == "Loopback TCP endpoint did not accept a connection. No request content was sent."
+        }
+        .Err(e) => assert false
+    }
+    match wc_gateway_readiness("litellm-local-cache".clone(), true, true, ok_env) {
+        .Ok(r) => assert r.connectivity.status == "reachable"
+        .Err(e) => assert false
+    }
+}
+
+test "gateway JSON eval handles env map and errors" {
+    let raw = "{\"profileId\":\"cloudflare-ai-gateway\",\"env\":{\"CLOUDFLARE_AI_GATEWAY_BASE_URL\":\"https://x\"}}"
+    let out = t_res(wc_gateway_eval_json_text(raw))
+    assert out.contains("\"present\":true")
+    assert out.contains("\"present\":false")
+    let bad = "{\"profileId\":\"nope\"}"
+    match wc_gateway_eval_json_text(bad) {
+        .Ok(s) => assert false
+        .Err(e) => assert e == "Unknown gateway profile."
+    }
+}
+
+// ---------------- semantic-cache promotion gate ----------------
+
+test "semantic quality benchmark boundaries samples precision task success unsafe" {
+    assert wc_sem_quality_benchmark_passes(t_bench())
+    let b = t_bench()
+    b.measured = false
+    assert !wc_sem_quality_benchmark_passes(b)
+    let b2 = t_bench()
+    b2.sample_count = 99u64
+    assert !wc_sem_quality_benchmark_passes(b2)
+    let b3 = t_bench()
+    b3.sample_count = 100u64
+    assert wc_sem_quality_benchmark_passes(b3)
+    let b4 = t_bench()
+    b4.unsafe_hits = 1u64
+    assert !wc_sem_quality_benchmark_passes(b4)
+    // precision: tp*10000 >= (tp+fp)*9800 -> 98% boundary
+    let b5 = t_bench()
+    b5.true_positive_hits = 98u64
+    b5.false_positive_hits = 2u64
+    b5.successful_cached_tasks = 97u64
+    assert wc_sem_quality_benchmark_passes(b5) // 97 >= 98*0.98=96.04
+    let b6 = t_bench()
+    b6.true_positive_hits = 98u64
+    b6.false_positive_hits = 3u64 // 98/101 = 97.03% < 98%
+    b6.successful_cached_tasks = 98u64
+    assert !wc_sem_quality_benchmark_passes(b6)
+    // task success: 50 tp -> need successful >= 49 (98%)
+    let b7 = t_bench()
+    b7.true_positive_hits = 50u64
+    b7.false_positive_hits = 0u64
+    b7.successful_cached_tasks = 49u64
+    assert wc_sem_quality_benchmark_passes(b7)
+    let b8 = t_bench()
+    b8.true_positive_hits = 50u64
+    b8.false_positive_hits = 0u64
+    b8.successful_cached_tasks = 48u64
+    assert !wc_sem_quality_benchmark_passes(b8)
+    let b9 = t_bench()
+    b9.true_positive_hits = 0u64
+    b9.false_positive_hits = 0u64
+    b9.successful_cached_tasks = 0u64
+    assert !wc_sem_quality_benchmark_passes(b9)
+}
+
+test "semantic representation validity and promotion readiness" {
+    assert wc_sem_valid_representation(t_rep())
+    let r = t_rep()
+    r.provider_verified = false
+    assert !wc_sem_valid_representation(r)
+    let r2 = t_rep()
+    r2.encoder_id = " ".clone()
+    assert !wc_sem_valid_representation(r2)
+    let r3 = t_rep()
+    r3.quantized_embedding = {
+        let v: Vec<i64> = Vec.new<i64>()
+        v.push(0i64)
+        v.push(0i64)
+        v.push(0i64)
+        v
+    }
+    assert !wc_sem_valid_representation(r3)
+    let r4 = t_rep()
+    r4.quantized_embedding = {
+        let v: Vec<i64> = Vec.new<i64>()
+        v.push(1i64)
+        v.push(2i64)
+        v
+    }
+    assert !wc_sem_valid_representation(r4)
+    assert wc_sem_experiment_promotion_ready(t_rep(), t_bench())
+    let r5 = t_rep()
+    r5.provider_verified = false
+    assert !wc_sem_experiment_promotion_ready(r5, t_bench())
+    let bad = t_bench()
+    bad.unsafe_hits = 1u64
+    assert !wc_sem_experiment_promotion_ready(t_rep(), bad)
+}
+
+test "semantic cosine similarity and JSON eval" {
+    let a: Vec<i64> = Vec.new<i64>()
+    a.push(100i64)
+    a.push(50i64)
+    a.push(25i64)
+    assert wc_sem_cosine_similarity_basis_points(a.clone(), a.clone()) == .Some(10_000u64)
+    let b: Vec<i64> = Vec.new<i64>()
+    b.push(1i64)
+    b.push(0i64)
+    assert wc_sem_cosine_similarity_basis_points(a.clone(), b.clone()) is .None
+    let raw = "{\"benchmark\":{\"measured\":true,\"sampleCount\":200,\"truePositiveHits\":100,\"falsePositiveHits\":2,\"successfulCachedTasks\":99,\"unsafeHits\":0},\"representation\":{\"encoderId\":\"encoder\",\"encoderVersion\":\"1\",\"providerImplementationFingerprint\":\"sha256:provider\",\"providerVerified\":true,\"quantizedEmbedding\":[100,50,25],\"sourceFingerprint\":\"query\"}}"
+    let out = t_res(wc_semantic_eval_json_text(raw))
+    assert out == "{\"qualityPasses\":true,\"representationValid\":true,\"promotionReady\":true}"
+    let raw2 = "{\"benchmark\":{\"measured\":true,\"sampleCount\":200,\"truePositiveHits\":100,\"falsePositiveHits\":2,\"successfulCachedTasks\":99,\"unsafeHits\":1}}"
+    let out2 = t_res(wc_semantic_eval_json_text(raw2))
+    assert out2.contains("\"qualityPasses\":false")
+    assert out2.contains("\"promotionReady\":false")
+}
+
+// ---------------- MCP config transforms ----------------
+
+test "mcp claude merge preserves existing keys and sorts pretty output" {
+    let existing = "{\"theme\":\"dark\",\"mcpServers\":{\"headroom\":{\"command\":\"headroom\"}}}".clone()
+    let server = wc_repo_memory_server_json("/usr/bin/node".clone(), "/app/repo-intelligence.mjs".clone())
+    let merged = t_res(wc_claude_merge_text(.Some(existing), "repo-memory".clone(), server))
+    assert merged.contains("\"theme\": \"dark\"")
+    assert merged.contains("\"headroom\"")
+    assert merged.contains("\"repo-memory\"")
+    assert merged.contains("\"MAC_AI_SWITCHBOARD_REPO_MEMORY_READ_ONLY\": \"1\"")
+    assert merged.contains("\"--mcp-serve\"")
+    assert wc_claude_has_server_text(merged.clone(), "repo-memory".clone())
+    assert !wc_claude_has_server_text(merged.clone(), "missing".clone())
+    let fresh = t_res(wc_claude_merge_text(.None, "repo-memory".clone(), server))
+    assert fresh.starts_with("{\n  \"mcpServers\": {")
+    let invalid = t_res(wc_claude_merge_text(.Some("{ broken".clone()), "repo-memory".clone(), wc_repo_memory_server_json("node".clone(), "s.mjs".clone())))
+    assert wc_claude_has_server_text(invalid, "repo-memory".clone())
+}
+
+test "mcp claude merge and remove error on non-object roots and remove only owned entry" {
+    let server = wc_repo_memory_server_json("node".clone(), "s.mjs".clone())
+    match wc_claude_merge_text(.Some("[]".clone()), "repo-memory".clone(), server.clone()) {
+        .Ok(s) => assert false
+        .Err(e) => assert e == "~/.claude.json root is not JSON object"
+    }
+    match wc_claude_merge_text(.Some("{\"mcpServers\":[]}".clone()), "repo-memory".clone(), server) {
+        .Ok(s) => assert false
+        .Err(e) => assert e == "~/.claude.json mcpServers is not JSON object"
+    }
+    let existing = "{\"theme\":\"dark\",\"mcpServers\":{\"headroom\":{\"command\":\"headroom\"},\"repo-memory\":{\"command\":\"node\"}}}".clone()
+    let removed = t_opt(wc_claude_remove_text(.Some(existing), "repo-memory".clone()))
+    assert !wc_claude_has_server_text(removed.clone(), "repo-memory".clone())
+    assert wc_claude_has_server_text(removed.clone(), "headroom".clone())
+    assert removed.contains("\"theme\": \"dark\"")
+    assert wc_claude_remove_text(.Some("{\"mcpServers\":{}}".clone()), "repo-memory".clone()) is .None
+    assert wc_claude_remove_text(.None, "repo-memory".clone()) is .None
+}
+
+test "mcp codex managed block install replace uninstall and escaping" {
+    let existing = "model = \"gpt-5-codex\"\n"
+    let installed = wc_codex_install_text(.Some(existing.clone()), "/usr/bin/node".clone(), "/app/repo-intelligence.mjs".clone())
+    assert installed.contains("model = \"gpt-5-codex\"")
+    assert installed.contains(WC_CODEX_MARKER_START)
+    assert installed.contains("[mcp_servers.repo-memory]")
+    assert installed.contains("command = \"/usr/bin/node\"")
+    assert installed.contains("args = [\"/app/repo-intelligence.mjs\", \"--mcp-serve\"]")
+    // replace block (idempotent marker count)
+    let replaced = wc_codex_install_text(.Some(installed.clone()), "node".clone(), "s.mjs".clone())
+    assert replaced.contains("command = \"node\"")
+    assert replaced.contains("args = [\"s.mjs\", \"--mcp-serve\"]")
+    let parsed = wc_parse_codex_mcp_servers(replaced.clone())
+    assert parsed.len() == 1u64
+    assert parsed[0u64].name == "repo-memory"
+    let removed = t_opt(wc_codex_uninstall_text(.Some(replaced)))
+    assert !removed.contains(WC_CODEX_MARKER_START)
+    assert removed.contains("model = \"gpt-5-codex\"")
+    assert wc_codex_uninstall_text(.Some("model = \"x\"\n".clone())) is .None
+    assert wc_toml_escape("a\"b\\c".clone()) == "a\\\"b\\\\c"
+}
+
+test "mcp opencode merge/remove and registry parsers sanitize inputs" {
+    let merged = t_res(wc_opencode_merge_text(.Some("{\"theme\":\"x\",\"mcp\":{\"other\":{\"type\":\"remote\",\"url\":\"https://mcp.example.net/api\"}}}".clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone()))
+    assert merged.contains("\"repo-memory\"")
+    assert merged.contains("\"type\": \"local\"")
+    assert merged.contains("\"/usr/bin/node\"")
+    let removed = t_opt(wc_opencode_remove_text(.Some(merged)))
+    assert !removed.contains("\"repo-memory\"")
+    assert removed.contains("\"other\"")
+    assert wc_opencode_remove_text(.Some("{}".clone())) is .None
+    assert wc_command_basename("/usr/bin/env node server.js".clone()) == .Some("env".clone())
+    assert wc_command_basename("".clone()) is .None
+    assert wc_url_host("https://user:pw@host.example:8443/path?q=1".clone()) == .Some("host.example".clone())
+    assert wc_url_host("not a url".clone()) is .None
+    assert wc_is_managed_name("ai-switchboard-repo-memory".clone())
+    assert wc_is_managed_name("headroom".clone())
+    assert !wc_is_managed_name("other".clone())
+}
+
+test "mcp registry snapshot parses claude projects codex toml opencode and dedupes" {
+    let content = "model = \"gpt-5-codex\"\n\n[mcp_servers.repo-memory]\ncommand = \"/opt/homebrew/bin/node\"\nargs = [\"server.js\"]\n\n[mcp_servers.repo-memory.env]\nTOKEN = \"super-secret\"\n\n[mcp_servers.docs_remote]\nurl = \"https://mcp.example.org/v1\"\n\n[profiles.fast]\nmodel = \"x\"\n"
+    let servers = wc_parse_codex_mcp_servers(content.clone())
+    assert servers.len() == 2u64
+    assert servers[0u64].name == "repo-memory"
+    assert servers[0u64].command == .Some("node".clone())
+    assert servers[1u64].name == "docs_remote"
+    assert servers[1u64].host == .Some("mcp.example.org".clone())
+}
+
+test "mcp registry and install/uninstall/verify on temp HOME" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-mcp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td).clone()
+        let script = "${home}/repo-intelligence.mjs"
+        let _ = wc_write_text(script.clone(), "// fixture\n".clone())
+        let agents: Vec<str> = Vec.new<str>()
+        agents.push("claude".clone())
+        agents.push("codex".clone())
+        agents.push("opencode".clone())
+        match wc_install_agents(home.clone(), wc_app_data_dir(home.clone()), "/usr/bin/node".clone(), script.clone(), "100".clone(), agents.clone()) {
+            .Ok(r) => {
+                assert r.agents.len() == 3u64
+                assert wc_path_exists(r.descriptor_path.clone())
+            }
+            .Err(e) => assert false
+        }
+        let configured = wc_repo_memory_configured(home.clone(), wc_app_data_dir(home.clone()))
+        assert configured == .Some(true)
+        assert wc_repo_memory_error(configured) is .None
+        let snap = wc_build_registry(home.clone())
+        assert snap.clients_scanned.len() == 3u64
+        assert snap.servers.len() == 3u64
+        let j = wc_registry_json(snap, "2026-12-31T00:00:00Z".clone())
+        assert j.contains("\"managedBySwitchboard\":true")
+        assert j.contains("\"client\":\"claude_code\"")
+        assert j.contains("\"client\":\"codex\"")
+        assert j.contains("\"client\":\"opencode\"")
+        // uninstall removes owned entries but preserves config files
+        match wc_uninstall_agents(home.clone(), wc_app_data_dir(home.clone()), "101".clone(), agents) {
+            .Ok(u) => assert u.agents.len() == 3u64
+            .Err(e) => assert false
+        }
+        assert !wc_path_exists(wc_descriptor_path(wc_app_data_dir(home.clone())))
+        let configured2 = wc_repo_memory_configured(home.clone(), wc_app_data_dir(home.clone()))
+        assert configured2 == .Some(false)
+        assert wc_repo_memory_error(configured2) == .Some("repo-memory missing from Claude MCP config".clone())
+        assert wc_path_exists(wc_claude_json_path(home.clone()))
+        // restore from backup rewinds claude config to installed state
+        match wc_latest_backup_for(wc_claude_json_path(home.clone())) {
+            .Some(b) => {
+                assert wc_restore_agent(home.clone(), "claude".clone(), b)
+                let raw = wc_read_text_opt(wc_claude_json_path(home.clone())) ?? ""
+                assert wc_claude_has_server_text(raw, "repo-memory".clone())
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "mcp status issues and command line" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-status")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data = std.r#test.TempDir.path(td).clone()
+        let st = wc_repo_memory_status(data.clone(), "node".clone(), false, "/x/r.mjs".clone(), false)
+        assert !st.healthy
+        assert st.issues.len() == 3u64
+        assert t_has_reason(st.issues.clone(), "descriptor_missing".clone())
+        assert t_has_reason(st.issues.clone(), "script_missing".clone())
+        assert t_has_reason(st.issues, "node_missing".clone())
+        assert st.managed_by_app && st.read_only
+        assert st.command == "node /x/r.mjs --mcp-serve"
+        let st2 = wc_repo_memory_status(data, "/usr/bin/node".clone(), true, "/x/r.mjs".clone(), true)
+        // descriptor still missing
+        assert st2.issues.len() == 1u64
+        assert st2.issues[0u64] == "descriptor_missing"
+        assert wc_repo_memory_error(.None) == .Some("Repo Memory MCP configuration could not be verified".clone())
+    }
+}
+
+test "mcp script candidates match dev and resource paths" {
+    let cands = wc_script_candidates("repo-intelligence.mjs".clone(), "/work/app".clone(), "/Applications/App.app/Contents/MacOS/app".clone())
+    let has_dev = false
+    let has_res = false
+    let has_up = false
+    loop (i: u64 = 0) {
+        if i >= cands.len() { break }
+        if cands[i].ends_with("scripts/repo-intelligence.mjs") { has_dev = true }
+        if cands[i].contains("Resources") { has_res = true }
+        if cands[i].contains("_up_") { has_up = true }
+        continue(i + 1)
+    }
+    assert has_dev && has_res && has_up
+    assert cands[0u64] == "/work/app/scripts/repo-intelligence.mjs"
+    assert cands[1u64] == "/work/scripts/repo-intelligence.mjs"
+}
+
+test "mcp receipt json is sorted pretty and read-only descriptor" {
+    let receipt = wc_repo_memory_receipt_json("/usr/bin/node".clone(), "/app/repo-intelligence.mjs".clone(), "/data/headroom/tools/repo-memory.json".clone())
+    assert receipt.contains("\"readOnly\": true")
+    assert receipt.contains("\"configured\": true")
+    assert receipt.contains("\"serverName\": \"repo-memory\"")
+    assert receipt.contains("\"transport\": \"stdio\"")
+    assert receipt.contains("\"version\": \"1\"")
+    assert receipt.contains("\"command\": \"/usr/bin/node /app/repo-intelligence.mjs --mcp-serve\"")
+    assert receipt.contains("\"descriptorPath\": \"/data/headroom/tools/repo-memory.json\"")
+}

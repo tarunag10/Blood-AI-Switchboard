@@ -1,0 +1,550 @@
+namespace switchboard
+
+// Minimal serde_json-compatible JSON value, parser (with basic JSON5
+// tolerance used by parse_json_object: comments, unquoted keys, single
+// quotes, trailing commas), sorted-key pretty serializer, and helpers.
+
+pub enum WaJVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<WaJVal>),
+    Obj(Vec<WaJMember>),
+}
+
+pub struct WaJMember {
+    pub key: str,
+    pub val: WaJVal,
+}
+
+pub struct WaJP {
+    pub s: str,
+    pub i: u64,
+}
+
+pub fn wa_jclone(v: WaJVal) -> WaJVal {
+    match v {
+        .Null => WaJVal.Null,
+        .Bool(b) => WaJVal.Bool(b),
+        .Num(t) => WaJVal.Num(t.clone()),
+        .Str(s) => WaJVal.Str(s.clone()),
+        .Arr(xs) => {
+            let out: Vec<WaJVal> = Vec.new<WaJVal>()
+            let i: u64 = 0
+            loop {
+                if i >= xs.len() { break }
+                out.push(move wa_jclone(xs[i]))
+                i += 1
+            }
+            WaJVal.Arr(out)
+        }
+        .Obj(ms) => {
+            let out: Vec<WaJMember> = Vec.new<WaJMember>()
+            let i: u64 = 0
+            loop {
+                if i >= ms.len() { break }
+                out.push(move WaJMember { key: ms[i].key.clone(), val: wa_jclone(ms[i].val) })
+                i += 1
+            }
+            WaJVal.Obj(out)
+        }
+    }
+}
+
+priv fn wa_hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn wa_json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(wa_hex_lower(b >> 4))
+            out.push_byte(wa_hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.push_byte(34u8)
+}
+
+priv fn wa_skip_ws(mut p: WaJP) {
+    let n = p.s.len()
+    loop {
+        if p.i >= n { break }
+        let b = p.s.byte(p.i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.i += 1
+            continue
+        }
+        if b == 47u8 && p.i + 1 < n && p.s.byte(p.i + 1) == 47u8 {
+            p.i += 2
+            loop {
+                if p.i >= n { break }
+                if p.s.byte(p.i) == 10u8 { p.i += 1; break }
+                p.i += 1
+            }
+            continue
+        }
+        if b == 47u8 && p.i + 1 < n && p.s.byte(p.i + 1) == 42u8 {
+            p.i += 2
+            loop {
+                if p.i + 1 >= n { p.i = n; break }
+                if p.s.byte(p.i) == 42u8 && p.s.byte(p.i + 1) == 47u8 {
+                    p.i += 2
+                    break
+                }
+                p.i += 1
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn wa_parse_hex4(mut p: WaJP) -> Result<u64, u64> {
+    let v: u64 = 0
+    let n = p.s.len()
+    loop (k: u64 = 0) {
+        if k >= 4 { break }
+        if p.i >= n { return .Err(1u64) }
+        let b = p.s.byte(p.i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { b.to_u64() - 48 }
+            else if b >= 65u8 && b <= 70u8 { b.to_u64() - 55 }
+            else if b >= 97u8 && b <= 102u8 { b.to_u64() - 87 }
+            else { return .Err(1u64) }
+        v = v * 16 + d
+        p.i += 1
+        continue(k + 1)
+    }
+    .Ok(v)
+}
+
+priv fn wa_push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0u64 + (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0u64 + (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0u64 + (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn wa_parse_string(mut p: WaJP) -> Result<str, u64> {
+    let n = p.s.len()
+    let quote = p.s.byte(p.i)
+    p.i += 1
+    let out = std.bytes.Bytes.new()
+    loop (iter: u64 = 0) {
+        if p.i >= n { return .Err(1u64) }
+        let b = p.s.byte(p.i)
+        if b == quote {
+            p.i += 1
+            return .Ok(wa_bt(out))
+        }
+        if b == 92u8 {
+            p.i += 1
+            if p.i >= n { return .Err(1u64) }
+            let e = p.s.byte(p.i)
+            if e == 34u8 { out.push_byte(34u8); p.i += 1; continue(iter + 1) }
+            if e == 39u8 { out.push_byte(39u8); p.i += 1; continue(iter + 1) }
+            if e == 92u8 { out.push_byte(92u8); p.i += 1; continue(iter + 1) }
+            if e == 47u8 { out.push_byte(47u8); p.i += 1; continue(iter + 1) }
+            if e == 98u8 { out.push_byte(8u8); p.i += 1; continue(iter + 1) }
+            if e == 102u8 { out.push_byte(12u8); p.i += 1; continue(iter + 1) }
+            if e == 110u8 { out.push_byte(10u8); p.i += 1; continue(iter + 1) }
+            if e == 114u8 { out.push_byte(13u8); p.i += 1; continue(iter + 1) }
+            if e == 116u8 { out.push_byte(9u8); p.i += 1; continue(iter + 1) }
+            if e == 117u8 {
+                p.i += 1
+                let v = match wa_parse_hex4(mut p) {
+                    .Ok(x) => x,
+                    .Err(er) => return .Err(er),
+                }
+                if v >= 0xD800 && v <= 0xDBFF {
+                    if p.i + 6 > n { return .Err(1u64) }
+                    if p.s.byte(p.i) != 92u8 || p.s.byte(p.i + 1) != 117u8 { return .Err(1u64) }
+                    p.i += 2
+                    let lo = match wa_parse_hex4(mut p) {
+                        .Ok(x) => x,
+                        .Err(er) => return .Err(er),
+                    }
+                    if lo < 0xDC00 || lo > 0xDFFF { return .Err(1u64) }
+                    let cp = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+                    wa_push_utf8(mut out, cp)
+                    continue(iter + 1)
+                }
+                if v >= 0xDC00 && v <= 0xDFFF { return .Err(1u64) }
+                wa_push_utf8(mut out, v)
+                continue(iter + 1)
+            }
+            return .Err(1u64)
+        }
+        if b < 32u8 && quote == 34u8 { return .Err(1u64) }
+        out.push_byte(b)
+        p.i += 1
+        continue(iter + 1)
+    }
+}
+
+priv fn wa_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8 || b == 45u8
+}
+
+priv fn wa_parse_key(mut p: WaJP) -> Result<str, u64> {
+    let n = p.s.len()
+    if p.i >= n { return .Err(1u64) }
+    let b = p.s.byte(p.i)
+    if b == 34u8 || b == 39u8 { return wa_parse_string(mut p) }
+    let out = std.bytes.Bytes.new()
+    loop (iter: u64 = 0) {
+        if p.i >= n { break }
+        let c = p.s.byte(p.i)
+        if !wa_ident_char(c) { break }
+        out.push_byte(c)
+        p.i += 1
+        continue(iter + 1)
+    }
+    if out.len() == 0 { return .Err(1u64) }
+    .Ok(wa_bt(out))
+}
+
+priv fn wa_parse_number(mut p: WaJP) -> Result<str, u64> {
+    let n = p.s.len()
+    let start = p.i
+    if p.i < n && p.s.byte(p.i) == 45u8 { p.i += 1 }
+    if p.i < n && p.s.byte(p.i) == 43u8 { p.i += 1 }
+    let digits: u64 = 0
+    loop {
+        if p.i >= n { break }
+        let b = p.s.byte(p.i)
+        if b >= 48u8 && b <= 57u8 { digits += 1; p.i += 1; continue }
+        if b == 46u8 || b == 101u8 || b == 69u8 || b == 43u8 || b == 45u8 {
+            if (b == 43u8 || b == 45u8) && p.i > start {
+                let prev = p.s.byte(p.i - 1)
+                if prev != 101u8 && prev != 69u8 { break }
+            }
+            p.i += 1
+            continue
+        }
+        break
+    }
+    if digits == 0 { return .Err(1u64) }
+    .Ok(p.s[start..p.i].clone())
+}
+
+priv fn wa_parse_value(mut p: WaJP, depth: u64) -> Result<WaJVal, u64> {
+    if depth > 128 { return .Err(1u64) }
+    wa_skip_ws(mut p)
+    let n = p.s.len()
+    if p.i >= n { return .Err(1u64) }
+    let b = p.s.byte(p.i)
+    if b == 123u8 {
+        p.i += 1
+        let members: Vec<WaJMember> = Vec.new<WaJMember>()
+        loop (round: u64 = 0) {
+            wa_skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            if p.s.byte(p.i) == 125u8 { p.i += 1; break }
+            let key = match wa_parse_key(mut p) {
+                .Ok(k) => k,
+                .Err(er) => return .Err(er),
+            }
+            wa_skip_ws(mut p)
+            if p.i >= n || p.s.byte(p.i) != 58u8 { return .Err(1u64) }
+            p.i += 1
+            let val = match wa_parse_value(mut p, depth + 1) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            let fi: u64 = loop (k: u64 = 0) {
+                if k >= members.len() { break std.u64.MAX }
+                if members[k].key == key { break k }
+                continue(k + 1)
+            }
+            if fi == std.u64.MAX {
+                members.push(move WaJMember { key: key, val: val })
+            } else {
+                members[fi].val = val
+            }
+            wa_skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 { p.i += 1; continue(round + 1) }
+            if c == 125u8 { p.i += 1; break }
+            return .Err(1u64)
+        }
+        members.sort_by(|x: WaJMember, y: WaJMember| -> Ordering { std.text.cmp(x.key, y.key) })
+        return .Ok(WaJVal.Obj(members))
+    }
+    if b == 91u8 {
+        p.i += 1
+        let items: Vec<WaJVal> = Vec.new<WaJVal>()
+        loop (round: u64 = 0) {
+            wa_skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            if p.s.byte(p.i) == 93u8 { p.i += 1; break }
+            let val = match wa_parse_value(mut p, depth + 1) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            items.push(move val)
+            wa_skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 { p.i += 1; continue(round + 1) }
+            if c == 93u8 { p.i += 1; break }
+            return .Err(1u64)
+        }
+        return .Ok(WaJVal.Arr(items))
+    }
+    if b == 34u8 || b == 39u8 {
+        let s = match wa_parse_string(mut p) {
+            .Ok(x) => x,
+            .Err(er) => return .Err(er),
+        }
+        return .Ok(WaJVal.Str(s))
+    }
+    if b == 116u8 {
+        if wa_starts_at(p.s, p.i, "true") { p.i += 4; return .Ok(WaJVal.Bool(true)) }
+        return .Err(1u64)
+    }
+    if b == 102u8 {
+        if wa_starts_at(p.s, p.i, "false") { p.i += 5; return .Ok(WaJVal.Bool(false)) }
+        return .Err(1u64)
+    }
+    if b == 110u8 {
+        if wa_starts_at(p.s, p.i, "null") { p.i += 4; return .Ok(WaJVal.Null) }
+        return .Err(1u64)
+    }
+    if b == 45u8 || b == 43u8 || (b >= 48u8 && b <= 57u8) {
+        let num = match wa_parse_number(mut p) {
+            .Ok(x) => x,
+            .Err(er) => return .Err(er),
+        }
+        return .Ok(WaJVal.Num(num))
+    }
+    .Err(1u64)
+}
+
+pub fn wa_json_parse(text: str) -> Option<WaJVal> {
+    let p = WaJP { s: text.clone(), i: 0 }
+    wa_skip_ws(mut p)
+    if p.i >= p.s.len() { return .None }
+    let parsed = wa_parse_value(mut p, 1)
+    match parsed {
+        .Err(_) => .None,
+        .Ok(v) => {
+            wa_skip_ws(mut p)
+            if p.i != p.s.len() { return .None }
+            .Some(v)
+        }
+    }
+}
+
+pub fn wa_push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    loop (i: u64 = 0) {
+        if i >= depth { break }
+        out.push_str("  ")
+        continue(i + 1)
+    }
+}
+
+pub fn wa_jpretty_into(mut out: std.bytes.Bytes, v: WaJVal, depth: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => { if b { out.push_str("true") } else { out.push_str("false") } }
+        .Num(t) => out.push_str(t),
+        .Str(s) => wa_json_push_str(mut out, s),
+        .Arr(items) => {
+            if items.len() == 0 { out.push_str("[]"); return }
+            out.push_str("[\n")
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                wa_push_indent(mut out, depth + 1)
+                wa_jpretty_into(mut out, wa_jclone(items[i]), depth + 1)
+                if i + 1 < items.len() { out.push_byte(44u8) }
+                out.push_byte(10u8)
+                continue(i + 1)
+            }
+            wa_push_indent(mut out, depth)
+            out.push_byte(93u8)
+        }
+        .Obj(ms) => {
+            if ms.len() == 0 { out.push_str("{}"); return }
+            out.push_str("{\n")
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                wa_push_indent(mut out, depth + 1)
+                wa_json_push_str(mut out, ms[i].key)
+                out.push_str(": ")
+                wa_jpretty_into(mut out, wa_jclone(ms[i].val), depth + 1)
+                if i + 1 < ms.len() { out.push_byte(44u8) }
+                out.push_byte(10u8)
+                continue(i + 1)
+            }
+            wa_push_indent(mut out, depth)
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn wa_jpretty(v: WaJVal) -> str {
+    let out = std.bytes.Bytes.new()
+    wa_jpretty_into(mut out, v, 0)
+    wa_bt(out)
+}
+
+// ----- object helpers (objects keep keys sorted like serde_json::Map) -----
+
+pub fn wa_jobj_members(move v: WaJVal) -> Vec<WaJMember> {
+    match v {
+        .Obj(ms) => ms,
+        _ => Vec.new<WaJMember>(),
+    }
+}
+
+pub fn wa_jm_get(ms: Vec<WaJMember>, key: str) -> Option<WaJVal> {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key { return .Some(wa_jclone(ms[i].val)) }
+        i += 1
+    }
+    .None
+}
+
+pub fn wa_jm_has(ms: Vec<WaJMember>, key: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wa_jm_set(mut ms: Vec<WaJMember>, key: str, move val: WaJVal) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key {
+            let old = ms[i].val
+            ms[i].val = val
+            return true
+        }
+        i += 1
+    }
+    ms.push(move WaJMember { key: key.clone(), val: val })
+    ms.sort_by(|x: WaJMember, y: WaJMember| -> Ordering { std.text.cmp(x.key, y.key) })
+    false
+}
+
+pub fn wa_jm_remove(mut ms: Vec<WaJMember>, key: str) -> bool {
+    let found: u64 = loop (k: u64 = 0) {
+        if k >= ms.len() { break std.u64.MAX }
+        if ms[k].key == key { break k }
+        continue(k + 1)
+    }
+    if found == std.u64.MAX { return false }
+    let idx = found
+    let i: u64 = idx
+    loop {
+        if i + 1 >= ms.len() { break }
+        ms[i].key = ms[i + 1].key.clone()
+        ms[i].val = wa_jclone(ms[i + 1].val)
+        i += 1
+    }
+    // pop trailing element
+    let last = ms.pop() catch { std.NotFound { .. } => WaJMember { key: "".clone(), val: WaJVal.Null } }
+    true
+}
+
+pub fn wa_jget(v: WaJVal, key: str) -> Option<WaJVal> {
+    match v {
+        .Obj(ms) => wa_jm_get(ms, key),
+        _ => .None,
+    }
+}
+
+pub fn wa_jset(v: WaJVal, key: str, move val: WaJVal) -> WaJVal {
+    let vv = wa_jclone(v)
+    match move vv {
+        .Obj(ms) => {
+            let _ = wa_jm_set(mut ms, key, move val)
+            WaJVal.Obj(ms)
+        }
+        _ => {
+            let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+            ms.push(move WaJMember { key: key.clone(), val: val })
+            WaJVal.Obj(ms)
+        }
+    }
+}
+
+pub fn wa_jremove(v: WaJVal, key: str) -> WaJVal {
+    let vv = wa_jclone(v)
+    match move vv {
+        .Obj(ms) => {
+            let _ = wa_jm_remove(mut ms, key)
+            WaJVal.Obj(ms)
+        }
+        other => other,
+    }
+}
+
+pub fn wa_jstr(v: WaJVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn wa_jbool(v: WaJVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn wa_jarr(move v: WaJVal) -> Vec<WaJVal> {
+    match v {
+        .Arr(xs) => xs,
+        _ => Vec.new<WaJVal>(),
+    }
+}
+
+pub fn wa_jis_obj(v: WaJVal) -> bool {
+    match v {
+        .Obj(_) => true,
+        _ => false,
+    }
+}
+
+pub fn wa_jis_arr(v: WaJVal) -> bool {
+    match v {
+        .Arr(_) => true,
+        _ => false,
+    }
+}

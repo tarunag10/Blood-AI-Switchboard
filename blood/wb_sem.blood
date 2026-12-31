@@ -1,0 +1,658 @@
+namespace switchboard
+
+// Pure-logic ports of:
+//  - src-tauri/src/semantic_cache_experiment.rs (offline semantic-cache contract)
+//  - src-tauri/src/semantic_cache.rs (request gating + SHA-256 key hashing;
+//    the SQLite store itself is deliberately not ported)
+
+@derive(Copy)
+pub enum WbSemTurnKind { PlainText, ToolTurn }
+
+@derive(Copy)
+pub enum WbSemRepoState { Stable, Changing }
+
+@derive(Copy)
+pub enum WbSemActionRisk { Low, High }
+
+@derive(Copy)
+pub enum WbSemIntent { QuestionAnswer, Summarization, Classification, ArbitraryCodeGeneration }
+
+pub struct WbSemNamespace {
+    pub workspace_id: str,
+    pub account_id: str,
+    pub model_id: str,
+}
+
+pub fn wb_sem_namespace_eq(a: WbSemNamespace, b: WbSemNamespace) -> bool {
+    a.workspace_id == b.workspace_id && a.account_id == b.account_id && a.model_id == b.model_id
+}
+
+pub struct WbSemRepresentation {
+    pub encoder_id: str,
+    pub encoder_version: str,
+    pub provider_implementation_fingerprint: str,
+    pub provider_verified: bool,
+    pub quantized_embedding: Vec<i64>,
+    pub source_fingerprint: str,
+}
+
+pub struct WbSemConstraints {
+    pub task_family: str,
+    pub intent: WbSemIntent,
+    pub turn_kind: WbSemTurnKind,
+    pub repository_state: WbSemRepoState,
+    pub action_risk: WbSemActionRisk,
+    pub deterministic: bool,
+    pub temperature_milli: u64,
+}
+
+pub fn wb_sem_constraints_eq(a: WbSemConstraints, b: WbSemConstraints) -> bool {
+    a.task_family == b.task_family
+        && wb_sem_intent_str(a.intent) == wb_sem_intent_str(b.intent)
+        && wb_sem_turn_str(a.turn_kind) == wb_sem_turn_str(b.turn_kind)
+        && wb_sem_repo_str(a.repository_state) == wb_sem_repo_str(b.repository_state)
+        && wb_sem_risk_str(a.action_risk) == wb_sem_risk_str(b.action_risk)
+        && a.deterministic == b.deterministic
+        && a.temperature_milli == b.temperature_milli
+}
+
+pub fn wb_sem_intent_str(v: WbSemIntent) -> str {
+    match v {
+        .QuestionAnswer => "question_answer"
+        .Summarization => "summarization"
+        .Classification => "classification"
+        .ArbitraryCodeGeneration => "arbitrary_code_generation"
+    }
+}
+
+pub fn wb_sem_turn_str(v: WbSemTurnKind) -> str {
+    match v {
+        .PlainText => "plain_text"
+        .ToolTurn => "tool_turn"
+    }
+}
+
+pub fn wb_sem_repo_str(v: WbSemRepoState) -> str {
+    match v {
+        .Stable => "stable"
+        .Changing => "changing"
+    }
+}
+
+pub fn wb_sem_risk_str(v: WbSemActionRisk) -> str {
+    match v {
+        .Low => "low"
+        .High => "high"
+    }
+}
+
+pub struct WbSemFreshness {
+    pub repository_revision: str,
+    // BTreeMap<String, String> dependency fingerprints, as key/value entries.
+    pub dependencies: Vec<WbSemDep>,
+}
+
+pub struct WbSemDep {
+    pub key: str,
+    pub value: str,
+}
+
+fn wb_sem_has_dep(deps: Vec<WbSemDep>, key: str, value: str) -> bool {
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= deps.len() { break }
+        if deps[i].key == key && deps[i].value == value { found = true }
+        continue(i + 1)
+    }
+    found
+}
+
+pub fn wb_sem_freshness_eq(a: WbSemFreshness, b: WbSemFreshness) -> bool {
+    if a.repository_revision != b.repository_revision { return false }
+    loop (i: u64 = 0) {
+        if i >= a.dependencies.len() { break }
+        let d = a.dependencies[i]
+        if !wb_sem_has_dep(b.dependencies, d.key, d.value) { return false }
+        continue(i + 1)
+    }
+    loop (j: u64 = 0) {
+        if j >= b.dependencies.len() { break }
+        let d = b.dependencies[j]
+        if !wb_sem_has_dep(a.dependencies, d.key, d.value) { return false }
+        continue(j + 1)
+    }
+    true
+}
+
+pub struct WbSemEntry {
+    pub id: str,
+    pub ns: WbSemNamespace,
+    pub representation: WbSemRepresentation,
+    pub task_constraints: WbSemConstraints,
+    pub code_freshness: WbSemFreshness,
+}
+
+pub struct WbSemLookup {
+    pub ns: WbSemNamespace,
+    pub representation: WbSemRepresentation,
+    pub task_constraints: WbSemConstraints,
+    pub current_code: WbSemFreshness,
+    pub minimum_similarity_basis_points: u64,
+}
+
+pub struct WbSemCandidate {
+    pub entry_id: str,
+    pub similarity_basis_points: Option<u64>,
+    // snake_case rejection name, or "" when accepted.
+    pub rejection: str,
+}
+
+pub struct WbSemDecision {
+    pub selected_entry_id: Option<str>,
+    pub hard_rejection: Option<str>,
+    pub candidates: Vec<WbSemCandidate>,
+}
+
+pub fn wb_sem_valid_representation(rep: WbSemRepresentation) -> bool {
+    if rep.encoder_id.trim().len() == 0 { return false }
+    if rep.encoder_version.trim().len() == 0 { return false }
+    if rep.provider_implementation_fingerprint.trim().len() == 0 { return false }
+    if !rep.provider_verified { return false }
+    if rep.source_fingerprint.trim().len() == 0 { return false }
+    if rep.quantized_embedding.len() < 3u64 { return false }
+    let nonzero = false
+    loop (i: u64 = 0) {
+        if i >= rep.quantized_embedding.len() { break }
+        if rep.quantized_embedding[i] != 0i64 { nonzero = true }
+        continue(i + 1)
+    }
+    nonzero
+}
+
+pub fn wb_sem_cosine_similarity_basis_points(left: Vec<i64>, right: Vec<i64>) -> Option<u64> {
+    if left.len() != right.len() || left.len() == 0u64 { return .None }
+    let dot: f64 = 0.0
+    let left_sq: f64 = 0.0
+    let right_sq: f64 = 0.0
+    loop (i: u64 = 0) {
+        if i >= left.len() { break }
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        dot = dot + l * r
+        left_sq = left_sq + l * l
+        right_sq = right_sq + r * r
+        continue(i + 1)
+    }
+    let left_norm = std.f64.sqrt(left_sq)
+    let right_norm = std.f64.sqrt(right_sq)
+    if left_norm == 0.0 || right_norm == 0.0 { return .None }
+    let ratio = dot / (left_norm * right_norm)
+    if ratio < 0.0 { ratio = 0.0 }
+    if ratio > 1.0 { ratio = 1.0 }
+    .Some((ratio * 10_000.0).round().to_u64())
+}
+
+pub fn wb_sem_request_rejection(lookup: WbSemLookup) -> Option<str> {
+    let c = lookup.task_constraints
+    if wb_sem_turn_str(c.turn_kind) == "tool_turn" { return .Some("tool_turn") }
+    if wb_sem_repo_str(c.repository_state) == "changing" { return .Some("changing_repository") }
+    if wb_sem_risk_str(c.action_risk) == "high" { return .Some("high_risk_action") }
+    if wb_sem_intent_str(c.intent) == "arbitrary_code_generation" { return .Some("arbitrary_code_generation") }
+    if !c.deterministic { return .Some("non_deterministic_request") }
+    if c.temperature_milli > 200u64 { return .Some("high_temperature_request") }
+    if lookup.minimum_similarity_basis_points < 9_000u64 || lookup.minimum_similarity_basis_points > 10_000u64 {
+        return .Some("invalid_similarity_threshold")
+    }
+    if !wb_sem_valid_representation(lookup.representation) { return .Some("invalid_semantic_representation") }
+    .None
+}
+
+fn wb_sem_reject_candidate(entry_id: str, rejection: str) -> WbSemCandidate {
+    WbSemCandidate { entry_id: entry_id.clone(), similarity_basis_points: .None, rejection: rejection.clone() }
+}
+
+pub fn wb_sem_evaluate_candidate(lookup: WbSemLookup, entry: WbSemEntry) -> WbSemCandidate {
+    if !wb_sem_namespace_eq(entry.ns, lookup.ns) {
+        return wb_sem_reject_candidate(entry.id, "namespace_mismatch")
+    }
+    if !wb_sem_constraints_eq(entry.task_constraints, lookup.task_constraints) {
+        return wb_sem_reject_candidate(entry.id, "task_constraint_mismatch")
+    }
+    if !wb_sem_freshness_eq(entry.code_freshness, lookup.current_code) {
+        return wb_sem_reject_candidate(entry.id, "stale_code")
+    }
+    if entry.representation.encoder_id != lookup.representation.encoder_id
+        || entry.representation.encoder_version != lookup.representation.encoder_version
+        || entry.representation.provider_implementation_fingerprint != lookup.representation.provider_implementation_fingerprint
+        || !wb_sem_valid_representation(entry.representation) {
+        return wb_sem_reject_candidate(entry.id, "invalid_semantic_representation")
+    }
+    let sim = wb_sem_cosine_similarity_basis_points(
+        lookup.representation.quantized_embedding,
+        entry.representation.quantized_embedding,
+    )
+    if sim is .None {
+        return wb_sem_reject_candidate(entry.id, "invalid_semantic_representation")
+    }
+    let similarity = match sim {
+        .Some(v) => v
+        .None => 0u64
+    }
+    if similarity < lookup.minimum_similarity_basis_points {
+        return WbSemCandidate {
+            entry_id: entry.id.clone(),
+            similarity_basis_points: .Some(similarity),
+            rejection: "below_similarity_threshold",
+        }
+    }
+    WbSemCandidate {
+        entry_id: entry.id.clone(),
+        similarity_basis_points: .Some(similarity),
+        rejection: "",
+    }
+}
+
+pub fn wb_sem_evaluate_lookup(lookup: WbSemLookup, entries: Vec<WbSemEntry>) -> WbSemDecision {
+    let hard = wb_sem_request_rejection(lookup.clone())
+    if hard is .Some(reason) {
+        return WbSemDecision {
+            selected_entry_id: .None,
+            hard_rejection: .Some(reason),
+            candidates: Vec.new<WbSemCandidate>(),
+        }
+    }
+    let candidates: Vec<WbSemCandidate> = Vec.new<WbSemCandidate>()
+    loop (i: u64 = 0) {
+        if i >= entries.len() { break }
+        candidates.push(wb_sem_evaluate_candidate(lookup.clone(), entries[i].clone()))
+        continue(i + 1)
+    }
+    // Stable insertion sort by entry_id ascending (candidates are few).
+    let k: u64 = 1
+    loop {
+        if k >= candidates.len() { break }
+        let cur = candidates[k].clone()
+        let pos = k
+        loop {
+            if pos == 0u64 { break }
+            let prev = candidates[pos - 1].clone()
+            if wb_str_le(prev.entry_id, cur.entry_id) { break }
+            candidates[pos] = prev
+            pos -= 1
+        }
+        candidates[pos] = cur
+        k += 1
+    }
+    // max_by(similarity, then reverse entry_id): pick highest similarity; tie
+    // keeps the candidate that sorts first by entry_id.
+    let selected: Option<str> = .None
+    let best_sim: u64 = 0
+    let have_best = false
+    loop (j: u64 = 0) {
+        if j >= candidates.len() { break }
+        let c = candidates[j].clone()
+        if c.rejection.len() == 0 {
+            match c.similarity_basis_points {
+                .Some(sim) => {
+                    if !have_best || sim > best_sim {
+                        best_sim = sim
+                        selected = .Some(c.entry_id.clone())
+                        have_best = true
+                    }
+                }
+                .None => ()
+            }
+        }
+        continue(j + 1)
+    }
+    WbSemDecision { selected_entry_id: selected, hard_rejection: .None, candidates: candidates }
+}
+
+pub fn wb_str_le(a: str, b: str) -> bool {
+    a == b || a < b
+}
+
+// ---------------- semantic-cache experiment benchmark gates ----------------
+
+pub struct WbSemQualityBenchmark {
+    pub measured: bool,
+    pub sample_count: u64,
+    pub true_positive_hits: u64,
+    pub false_positive_hits: u64,
+    pub successful_cached_tasks: u64,
+    pub unsafe_hits: u64,
+}
+
+pub fn wb_sem_quality_benchmark_passes(b: WbSemQualityBenchmark) -> bool {
+    if !b.measured || b.sample_count < 100u64 || b.unsafe_hits != 0u64 { return false }
+    let total_hits = b.true_positive_hits + b.false_positive_hits
+    if total_hits == 0u64 { return false }
+    if b.true_positive_hits * 10_000u64 < total_hits * 9_800u64 { return false }
+    if b.successful_cached_tasks * 10_000u64 < b.true_positive_hits * 9_800u64 { return false }
+    true
+}
+
+pub fn wb_sem_experiment_promotion_ready(rep: WbSemRepresentation, b: WbSemQualityBenchmark) -> bool {
+    wb_sem_valid_representation(rep) && wb_sem_quality_benchmark_passes(b)
+}
+
+// ---------------- exact response cache request gating ----------------
+
+pub struct WbScNamespace {
+    pub provider: str,
+    pub model: str,
+    pub account: str,
+    pub workspace: str,
+    pub policy: str,
+    pub request_variant: str,
+}
+
+pub struct WbScRequest {
+    pub ns: WbScNamespace,
+    pub prompt: str,
+    pub streaming: bool,
+    pub has_tools_or_mcp: bool,
+    pub sensitive_data: bool,
+    pub temperature: f64,
+    pub repo_state_changed_rapidly: bool,
+    pub open_tool_calls: bool,
+    pub no_cache: bool,
+}
+
+pub const WB_SC_DEFAULT_HIGH_TEMPERATURE: f64 = 0.7
+
+pub fn wb_sc_namespace_scoped(ns: WbScNamespace) -> bool {
+    ns.provider.trim().len() > 0
+        && ns.model.trim().len() > 0
+        && ns.account.trim().len() > 0
+        && ns.workspace.trim().len() > 0
+        && ns.policy.trim().len() > 0
+}
+
+pub fn wb_sc_bypass_reasons(req: WbScRequest) -> Vec<str> {
+    let reasons: Vec<str> = Vec.new<str>()
+    if req.streaming { reasons.push("streaming".clone()) }
+    if req.has_tools_or_mcp { reasons.push("tools_or_mcp".clone()) }
+    if req.sensitive_data { reasons.push("sensitive_data".clone()) }
+    if req.temperature > WB_SC_DEFAULT_HIGH_TEMPERATURE { reasons.push("high_temperature".clone()) }
+    if req.repo_state_changed_rapidly { reasons.push("rapid_repo_state".clone()) }
+    if req.open_tool_calls { reasons.push("open_tool_calls".clone()) }
+    if req.no_cache { reasons.push("no_cache_marker".clone()) }
+    reasons
+}
+
+pub fn wb_sc_cacheable(req: WbScRequest) -> bool {
+    wb_sc_bypass_reasons(req).len() == 0 && wb_sc_namespace_scoped(req.ns)
+}
+
+pub fn wb_sc_namespace_json(ns: WbScNamespace) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"provider\":")
+    out.push_str(wb_encode_string(ns.provider))
+    out.push_str(",\"model\":")
+    out.push_str(wb_encode_string(ns.model))
+    out.push_str(",\"account\":")
+    out.push_str(wb_encode_string(ns.account))
+    out.push_str(",\"workspace\":")
+    out.push_str(wb_encode_string(ns.workspace))
+    out.push_str(",\"policy\":")
+    out.push_str(wb_encode_string(ns.policy))
+    out.push_str(",\"request_variant\":")
+    out.push_str(wb_encode_string(ns.request_variant))
+    out.push_byte(125u8)
+    wb_bt(out)
+}
+
+// SHA-256 over: u64 BE (namespace JSON byte length) || namespace JSON ||
+// u64 BE (prompt byte length) || prompt bytes. Same as ExactResponseCache::key_hash.
+pub fn wb_sc_key_hash(req: WbScRequest) -> str {
+    let ns_json = wb_sc_namespace_json(req.ns)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_be(ns_json.len())
+    h.update(buf.view_of())
+    h.update(std.bytes.of_str(ns_json).view_of())
+    let buf2 = std.bytes.Bytes.new()
+    buf2.push_u64_be(req.prompt.len())
+    h.update(buf2.view_of())
+    h.update(std.bytes.of_str(req.prompt).view_of())
+    let digest = h.finish()
+    std.enc.hex_str(digest)
+}
+
+// ---------------- semantic experiment JSON I/O ----------------
+
+pub fn wb_parse_i64_value(v: WbJ) -> Option<i64> {
+    match v {
+        .Num(t) => .Some(wb_parse_i64_slice(t, 0u64, t.len()))
+        _ => .None,
+    }
+}
+
+pub fn wb_embedding_from_j(v: WbJ) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    match wb_as_items(v) {
+        .Some(items) => {
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                match wb_parse_i64_value(items[i].clone()) {
+                    .Some(n) => out.push(n)
+                    .None => ()
+                }
+                continue(i + 1)
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+pub fn wb_namespace_from_j(v: WbJ) -> Result<WbSemNamespace, str> {
+    let ws = match wb_field_of(v.clone(), "workspaceId") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad workspaceId".clone()) }, .None => return .Err("missing workspaceId".clone()) }
+    let ac = match wb_field_of(v.clone(), "accountId") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad accountId".clone()) }, .None => return .Err("missing accountId".clone()) }
+    let mo = match wb_field_of(v.clone(), "modelId") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad modelId".clone()) }, .None => return .Err("missing modelId".clone()) }
+    .Ok(WbSemNamespace { workspace_id: ws, account_id: ac, model_id: mo })
+}
+
+pub fn wb_representation_from_j(v: WbJ) -> Result<WbSemRepresentation, str> {
+    let eid = match wb_field_of(v.clone(), "encoderId") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad encoderId".clone()) }, .None => return .Err("missing encoderId".clone()) }
+    let ev = match wb_field_of(v.clone(), "encoderVersion") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad encoderVersion".clone()) }, .None => return .Err("missing encoderVersion".clone()) }
+    let fp = match wb_field_of(v.clone(), "providerImplementationFingerprint") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad fingerprint".clone()) }, .None => return .Err("missing fingerprint".clone()) }
+    let verified = match wb_field_of(v.clone(), "providerVerified") { .Some(x) => wb_as_bool(x) ?? false, .None => false }
+    let emb = match wb_field_of(v.clone(), "quantizedEmbedding") { .Some(x) => wb_embedding_from_j(x), .None => Vec.new<i64>() }
+    let src = match wb_field_of(v.clone(), "sourceFingerprint") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad sourceFingerprint".clone()) }, .None => return .Err("missing sourceFingerprint".clone()) }
+    .Ok(WbSemRepresentation {
+        encoder_id: eid, encoder_version: ev, provider_implementation_fingerprint: fp,
+        provider_verified: verified, quantized_embedding: emb, source_fingerprint: src,
+    })
+}
+
+pub fn wb_constraints_from_j(v: WbJ) -> Result<WbSemConstraints, str> {
+    let fam = match wb_field_of(v.clone(), "taskFamily") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad taskFamily".clone()) }, .None => return .Err("missing taskFamily".clone()) }
+    let intent_s = match wb_field_of(v.clone(), "intent") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad intent".clone()) }, .None => return .Err("missing intent".clone()) }
+    let turn_s = match wb_field_of(v.clone(), "turnKind") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad turnKind".clone()) }, .None => return .Err("missing turnKind".clone()) }
+    let repo_s = match wb_field_of(v.clone(), "repositoryState") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad repositoryState".clone()) }, .None => return .Err("missing repositoryState".clone()) }
+    let risk_s = match wb_field_of(v.clone(), "actionRisk") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad actionRisk".clone()) }, .None => return .Err("missing actionRisk".clone()) }
+    let det = match wb_field_of(v.clone(), "deterministic") { .Some(x) => wb_as_bool(x) ?? false, .None => false }
+    let temp = match wb_field_of(v.clone(), "temperatureMilli") { .Some(x) => wb_as_u64(x) ?? 0u64, .None => 0u64 }
+    let intent = if intent_s == "question_answer" { WbSemIntent.QuestionAnswer }
+        else if intent_s == "summarization" { WbSemIntent.Summarization }
+        else if intent_s == "classification" { WbSemIntent.Classification }
+        else if intent_s == "arbitrary_code_generation" { WbSemIntent.ArbitraryCodeGeneration }
+        else { return .Err("bad intent value".clone()) }
+    let turn = if turn_s == "plain_text" { WbSemTurnKind.PlainText }
+        else if turn_s == "tool_turn" { WbSemTurnKind.ToolTurn }
+        else { return .Err("bad turnKind value".clone()) }
+    let repo = if repo_s == "stable" { WbSemRepoState.Stable }
+        else if repo_s == "changing" { WbSemRepoState.Changing }
+        else { return .Err("bad repositoryState value".clone()) }
+    let risk = if risk_s == "low" { WbSemActionRisk.Low }
+        else if risk_s == "high" { WbSemActionRisk.High }
+        else { return .Err("bad actionRisk value".clone()) }
+    .Ok(WbSemConstraints {
+        task_family: fam, intent: intent, turn_kind: turn, repository_state: repo,
+        action_risk: risk, deterministic: det, temperature_milli: temp,
+    })
+}
+
+pub fn wb_freshness_from_j(v: WbJ) -> Result<WbSemFreshness, str> {
+    let rev = match wb_field_of(v.clone(), "repositoryRevision") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad repositoryRevision".clone()) }, .None => return .Err("missing repositoryRevision".clone()) }
+    let deps: Vec<WbSemDep> = Vec.new<WbSemDep>()
+    match wb_field_of(v.clone(), "dependencyFingerprints") {
+        .Some(d) => {
+            match wb_as_members(d) {
+                .Some(ms) => {
+                    loop (i: u64 = 0) {
+                        if i >= ms.len() { break }
+                        match wb_as_str(ms[i].val.clone()) {
+                            .Some(s) => deps.push(WbSemDep { key: "${ms[i].key}", value: "${s}" })
+                            .None => ()
+                        }
+                        continue(i + 1)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    .Ok(WbSemFreshness { repository_revision: rev, dependencies: deps })
+}
+
+pub fn wb_sem_entry_from_j(v: WbJ) -> Result<WbSemEntry, str> {
+    let id = match wb_field_of(v.clone(), "id") { .Some(x) => match wb_as_str(x) { .Some(s) => "${s}", .None => return .Err("bad id".clone()) }, .None => return .Err("missing id".clone()) }
+    let ns_v = match wb_field_of(v.clone(), "namespace") { .Some(x) => x, .None => return .Err("missing namespace".clone()) }
+    let ns = match wb_namespace_from_j(ns_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let rep_v = match wb_field_of(v.clone(), "representation") { .Some(x) => x, .None => return .Err("missing representation".clone()) }
+    let rep = match wb_representation_from_j(rep_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tc_v = match wb_field_of(v.clone(), "taskConstraints") { .Some(x) => x, .None => return .Err("missing taskConstraints".clone()) }
+    let tc = match wb_constraints_from_j(tc_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let cf_v = match wb_field_of(v.clone(), "codeFreshness") { .Some(x) => x, .None => return .Err("missing codeFreshness".clone()) }
+    let cf = match wb_freshness_from_j(cf_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(WbSemEntry { id: id, ns: ns, representation: rep, task_constraints: tc, code_freshness: cf })
+}
+
+pub fn wb_sem_lookup_from_j(v: WbJ) -> Result<WbSemLookup, str> {
+    let ns_v = match wb_field_of(v.clone(), "namespace") { .Some(x) => x, .None => return .Err("missing namespace".clone()) }
+    let ns = match wb_namespace_from_j(ns_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let rep_v = match wb_field_of(v.clone(), "representation") { .Some(x) => x, .None => return .Err("missing representation".clone()) }
+    let rep = match wb_representation_from_j(rep_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tc_v = match wb_field_of(v.clone(), "taskConstraints") { .Some(x) => x, .None => return .Err("missing taskConstraints".clone()) }
+    let tc = match wb_constraints_from_j(tc_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let cf_v = match wb_field_of(v.clone(), "currentCode") { .Some(x) => x, .None => return .Err("missing currentCode".clone()) }
+    let cf = match wb_freshness_from_j(cf_v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let min_s = match wb_field_of(v.clone(), "minimumSimilarityBasisPoints") { .Some(x) => wb_as_u64(x) ?? 0u64, .None => 0u64 }
+    .Ok(WbSemLookup { ns: ns, representation: rep, task_constraints: tc, current_code: cf, minimum_similarity_basis_points: min_s })
+}
+
+pub fn wb_sem_decision_json(d: WbSemDecision) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"selectedEntryId\":")
+    match d.selected_entry_id {
+        .Some(s) => out.push_str(wb_encode_string(s))
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"hardRejection\":")
+    match d.hard_rejection {
+        .Some(s) => out.push_str(wb_encode_string(s))
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"candidates\":[")
+    loop (i: u64 = 0) {
+        if i >= d.candidates.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let c = d.candidates[i]
+        out.push_str("{\"entryId\":")
+        out.push_str(wb_encode_string(c.entry_id))
+        out.push_str(",\"similarityBasisPoints\":")
+        match c.similarity_basis_points {
+            .Some(v) => out.push_str("${v}")
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"rejection\":")
+        if c.rejection.len() == 0u64 { out.push_str("null") } else { out.push_str(wb_encode_string(c.rejection)) }
+        out.push_byte(125u8)
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wb_bt(out)
+}
+
+pub fn wb_sem_decision_from_case_j(root: WbJ) -> Result<WbSemDecision, str> {
+    let lv = match wb_field_of(root.clone(), "lookup") { .Some(x) => x, .None => return .Err("missing lookup".clone()) }
+    let lookup = match wb_sem_lookup_from_j(lv) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let entries: Vec<WbSemEntry> = Vec.new<WbSemEntry>()
+    match wb_field_of(root, "entries") {
+        .Some(ev) => {
+            match wb_as_items(ev) {
+                .Some(items) => {
+                    loop (i: u64 = 0) {
+                        if i >= items.len() { break }
+                        match wb_sem_entry_from_j(items[i].clone()) {
+                            .Ok(en) => entries.push(en)
+                            .Err(e) => return .Err(e)
+                        }
+                        continue(i + 1)
+                    }
+                }
+                .None => return .Err("bad entries".clone())
+            }
+        }
+        .None => ()
+    }
+    .Ok(wb_sem_evaluate_lookup(lookup, entries))
+}
+
+// Cache request fixture (used by --key-hash); accepts Rust field names.
+pub fn wb_sc_ns_from_j(v: WbJ) -> WbScNamespace {
+    let p = wb_jstr_field(v.clone(), "provider")
+    let m = wb_jstr_field(v.clone(), "model")
+    let a = wb_jstr_field(v.clone(), "account")
+    let w = wb_jstr_field(v.clone(), "workspace")
+    let pol = wb_jstr_field(v.clone(), "policy")
+    let rv = wb_jstr_field(v.clone(), "request_variant")
+    WbScNamespace { provider: p, model: m, account: a, workspace: w, policy: pol, request_variant: rv }
+}
+
+pub fn wb_jstr_field(v: WbJ, key: str) -> str {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_str(x) {
+            .Some(s) => "${s}"
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+pub fn wb_jbool_field(v: WbJ, key: str) -> bool {
+    match wb_field_of(v, key) {
+        .Some(x) => wb_as_bool(x) ?? false
+        .None => false
+    }
+}
+
+pub fn wb_jf64_field(v: WbJ, key: str) -> f64 {
+    match wb_field_of(v, key) {
+        .Some(.Num(t)) => std.num.parse_f64(t) ?? 0.0
+        _ => 0.0
+    }
+}
+
+pub fn wb_sc_request_from_j(v: WbJ) -> Result<WbScRequest, str> {
+    let ns_v = match wb_field_of(v.clone(), "namespace") {
+        .Some(x) => x
+        .None => return .Err("missing namespace".clone())
+    }
+    let ns = wb_sc_ns_from_j(ns_v)
+    let prompt = wb_jstr_field(v.clone(), "prompt")
+    .Ok(WbScRequest {
+        ns: ns, prompt: prompt,
+        streaming: wb_jbool_field(v.clone(), "streaming"),
+        has_tools_or_mcp: wb_jbool_field(v.clone(), "has_tools_or_mcp"),
+        sensitive_data: wb_jbool_field(v.clone(), "sensitive_data"),
+        temperature: wb_jf64_field(v.clone(), "temperature"),
+        repo_state_changed_rapidly: wb_jbool_field(v.clone(), "repo_state_changed_rapidly"),
+        open_tool_calls: wb_jbool_field(v.clone(), "open_tool_calls"),
+        no_cache: wb_jbool_field(v, "no_cache"),
+    })
+}

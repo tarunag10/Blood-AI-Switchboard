@@ -343,8 +343,16 @@ parity against the Rust/Node reference implementations:
   `--export-savings-ledger`, `--print-usage-blocks`, `--print-mcp-registry`,
   `--print-skills-inventory`, `--print-managed-footprint`, `--uninstall-dry-run`,
   `--restore-codex-thread-db-backup`, `--purge-logs`, `--doctor-reset`)
-- policy engines (cache compression, LMcache promotion gate, semantic-cache
-  experiment, exact-cache gating, optimization engine lifecycle, token X-Ray)
+- policy engines (cache compression, LMcache/plugin/gateway-readiness/semantic-cache
+  promotion gates, exact-cache gating, optimization engine lifecycle, token X-Ray)
+- analytics + reporting engines: Token X-Ray snapshot (`--print-token-xray`),
+  semantic-cache experiment (`--semantic-cache-experiment`), exact-cache SQLite
+  store (`--exact-cache-inspect`), insights, daily briefing, savings ledger,
+  activity analytics, doctor (diagnostics + repairs) and rollback (inventory,
+  previews, undo-all, sidecar/dedicated rollbacks)
+- host-mutating client cleanup flags (`--disable-routing`, `--disable-rtk`,
+  `--disable-markitdown`, `--disable-caveman`, `--uninstall-managed-config`,
+  full `--doctor-reset`, `--purge-logs`)
 - Blood-native utilities: `bench` (engine benchmark/audit), `selfcheck`
   (end-to-end engine self-verification) and `tui` (interactive/plain dashboard)
 
@@ -352,7 +360,7 @@ parity against the Rust/Node reference implementations:
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$(command -v clang)   # Clang 16+ is required for native tests/builds
 cd blood
-blood test          # 206 tests
+blood test          # 394 tests
 blood build         # -> blood/switchboard
 ./switchboard selfcheck && ./switchboard bench --iterations 2
 python3 parity/difftest.py && python3 parity/diff_test.py \

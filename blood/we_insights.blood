@@ -1,0 +1,645 @@
+namespace switchboard
+
+// Ports of insights.rs (generate_daily_insights), state/savings.rs build_insights,
+// daily_briefing.rs (build_briefing + export), analytics_normalization.rs
+// (current-day normalization used by briefing), and pure parts of
+// analytics_store.rs (365-day retention, scoped clear preview, path safety).
+
+// ---------- insights ----------
+
+pub fn we_insight_json(id: str, category: str, severity: str, title: str, recommendation: str, evidence: str, workspace: Option<str>) -> WeJVal {
+    let ws = match workspace {
+        .Some(w) => WeJVal.Str(w.clone()),
+        .None => WeJVal.Null,
+    }
+    let fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    fields.push(WeJMember { key: "id".clone(), val: WeJVal.Str(id.clone()) })
+    fields.push(WeJMember { key: "category".clone(), val: WeJVal.Str(category.clone()) })
+    fields.push(WeJMember { key: "severity".clone(), val: WeJVal.Str(severity.clone()) })
+    fields.push(WeJMember { key: "title".clone(), val: WeJVal.Str(title.clone()) })
+    fields.push(WeJMember { key: "recommendation".clone(), val: WeJVal.Str(recommendation.clone()) })
+    fields.push(WeJMember { key: "evidence".clone(), val: WeJVal.Str(evidence.clone()) })
+    fields.push(WeJMember { key: "relatedWorkspace".clone(), val: ws })
+    WeJVal.Obj(fields)
+}
+
+// generate_daily_insights(events, now_secs)
+pub fn we_generate_daily_insights(usage: Vec<WeJVal>, now_secs: i64) -> Vec<WeJVal> {
+    let total_savings: f64 = 0.0
+    let i: u64 = 0
+    loop {
+        if i >= usage.len() { break }
+        total_savings += we_f(usage[i].clone(), "estimatedCostSavingsUsd".clone())
+        i += 1
+    }
+    let total_requests = usage.len()
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    let rec = if total_requests == 0 {
+        "Route a client through Headroom to begin building a savings baseline."
+    } else {
+        "Keep Headroom enabled globally while the MVP focuses on core optimization reliability."
+    }
+    let sav_str = if usage.len() == 0u64 { "-0.00".clone() } else { we_fixed(total_savings, 2) }
+    let ev = "${total_requests} requests analyzed locally with an estimated ${we_dollar()}${sav_str} in savings."
+    out.push(we_insight_json("savings-${now_secs}".clone(), "savings".clone(), "info".clone(), "Daily savings snapshot".clone(), rec.clone(), ev, Option<str>.None))
+    out.push(we_insight_json("workflow-cadence".clone(), "workflow".clone(), "warning".clone(), "Bootstrap the managed Python runtime".clone(), "Install the managed runtime during onboarding so Headroom can run reliably.".clone(), "Headroom MVP depends on a managed Python environment for the Headroom stage.".clone(), Option<str>.Some("headroom".clone())))
+    out
+}
+
+// state/savings.rs build_insights(recent_usage, clients, python_runtime_installed)
+pub fn we_build_insights(usage: Vec<WeJVal>, clients: Vec<WeJVal>, python_runtime_installed: bool, now_secs: i64) -> Vec<WeJVal> {
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    let base = we_generate_daily_insights(usage, now_secs)
+    let i: u64 = 0
+    loop {
+        if i >= base.len() { break }
+        out.push(base[i].clone())
+        i += 1
+    }
+    if !python_runtime_installed {
+        out.push(we_insight_json("runtime-missing".clone(), "health".clone(), "warning".clone(), "Managed Python runtime not installed".clone(), "Complete bootstrap so Headroom can be installed into Headroom-managed storage.".clone(), "Headroom keeps the initial app download small and installs tools after first launch.".clone(), Option<str>.None))
+    }
+    let all_not_installed: bool = loop (j: u64 = 0) {
+        if j >= clients.len() { break true }
+        if we_b(clients[j].clone(), "installed".clone(), false) { break false }
+        continue(j + 1)
+    }
+    if all_not_installed {
+        out.push(we_insight_json("clients-missing".clone(), "workflow".clone(), "info".clone(), "No supported clients detected yet".clone(), "Install a supported client to start routing requests through Headroom.".clone(), "Client adapters look for known local executables during startup.".clone(), Option<str>.None))
+    }
+    out
+}
+
+pub fn we_insights_fixture_json(doc: WeJVal, now_secs: i64) -> WeJVal {
+    let usage = we_arr(doc.clone(), "recentUsage".clone())
+    let clients = we_arr(doc.clone(), "clients".clone())
+    let py = we_b(doc.clone(), "pythonRuntimeInstalled".clone(), true)
+    let items = we_build_insights(usage, clients, py, now_secs)
+    let arr: Vec<WeJVal> = Vec.new<WeJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= items.len() { break }
+        arr.push(items[i].clone())
+        i += 1
+    }
+    let fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    fields.push(WeJMember { key: "insights".clone(), val: WeJVal.Arr(arr) })
+    WeJVal.Obj(fields)
+}
+
+// ---------- briefing helpers ----------
+
+pub fn we_confidence_snake(s: str) -> str {
+    s.clone()
+}
+
+pub fn we_source_debug_name(s: str) -> str {
+    match s {
+        "headroom_engine" => "HeadroomEngine".clone(),
+        "rtk" => "Rtk".clone(),
+        "repo_intelligence" => "RepoIntelligence".clone(),
+        "caveman" => "Caveman".clone(),
+        "ponytail" => "Ponytail".clone(),
+        "markitdown" => "Markitdown".clone(),
+        "compact_chinese" => "CompactChinese".clone(),
+        "agent_memory" => "AgentMemory".clone(),
+        _ => s.clone(),
+    }
+}
+
+pub fn we_source_snake(s: str) -> str {
+    match s {
+        "HeadroomEngine" => "headroom_engine".clone(),
+        "Rtk" => "rtk".clone(),
+        "RepoIntelligence" => "repo_intelligence".clone(),
+        "Caveman" => "caveman".clone(),
+        "Ponytail" => "ponytail".clone(),
+        "Markitdown" => "markitdown".clone(),
+        "CompactChinese" => "compact_chinese".clone(),
+        "AgentMemory" => "agent_memory".clone(),
+        _ => s.clone(),
+    }
+}
+
+pub fn we_conf_rank(c: str) -> u8 {
+    match c {
+        "measured" => 0u8,
+        "estimated" => 1u8,
+        "inferred" => 2u8,
+        _ => 3u8,
+    }
+}
+
+pub fn we_conf_min(a: str, b: str) -> str {
+    if we_conf_rank(a.clone()) <= we_conf_rank(b.clone()) { a.clone() } else { b.clone() }
+}
+
+pub fn we_metric_json(value: Option<f64>, confidence: str, source: str, observed_at: Option<str>, caveat: Option<str>) -> WeJVal {
+    let v = match value { .Some(x) => WeJVal.Num(we_format_f64(x)), .None => WeJVal.Null }
+    let oa = match observed_at { .Some(x) => WeJVal.Str(x.clone()), .None => WeJVal.Null }
+    let cv = match caveat { .Some(x) => WeJVal.Str(x.clone()), .None => WeJVal.Null }
+    let fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    fields.push(WeJMember { key: "value".clone(), val: v })
+    fields.push(WeJMember { key: "confidence".clone(), val: WeJVal.Str(confidence.clone()) })
+    fields.push(WeJMember { key: "source".clone(), val: WeJVal.Str(source.clone()) })
+    fields.push(WeJMember { key: "observedAt".clone(), val: oa })
+    fields.push(WeJMember { key: "caveat".clone(), val: cv })
+    WeJVal.Obj(fields)
+}
+
+pub fn we_unavailable_metric_json(source: str, caveat: str) -> WeJVal {
+    we_metric_json(Option<f64>.None, "unavailable".clone(), source, Option<str>.None, Option<str>.Some(caveat.clone()))
+}
+
+pub fn we_metric_unavailable_pair(source: str, caveat: str) -> (str, WeJVal) {
+    ("".clone(), we_unavailable_metric_json(source, caveat))
+}
+
+pub fn we_rollups_json(usage: Vec<WeJVal>, key_field: str) -> WeJVal {
+    let keys_lower: Vec<str> = Vec.new<str>()
+    let ids: Vec<str> = Vec.new<str>()
+    let reqs: Vec<u64> = Vec.new<u64>()
+    let ins: Vec<u64> = Vec.new<u64>()
+    let outs: Vec<u64> = Vec.new<u64>()
+    let fails: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= usage.len() { break }
+        let ev = usage[i].clone()
+        let id = we_s_or(ev.clone(), key_field.clone(), "".clone())
+        let low = we_ascii_lower(id.clone())
+        let found: u64 = loop (k: u64 = 0) {
+            if k >= keys_lower.len() { break std.u64.MAX }
+            if keys_lower[k] == low { break k }
+            continue(k + 1)
+        }
+        let idx = if found == std.u64.MAX {
+            keys_lower.push(low.clone())
+            ids.push(id.clone())
+            reqs.push(0u64)
+            ins.push(0u64)
+            outs.push(0u64)
+            fails.push(0u64)
+            keys_lower.len() - 1u64
+        } else { found }
+        reqs[idx] = reqs[idx] + 1u64
+        ins[idx] = ins[idx] + we_u64(ev.clone(), "estimatedInputTokens".clone())
+        outs[idx] = outs[idx] + we_u64(ev.clone(), "estimatedOutputTokens".clone())
+        if we_s_or(ev.clone(), "outcome".clone(), "".clone()) == "error" {
+            fails[idx] = fails[idx] + 1u64
+        }
+        i += 1
+    }
+    let n = keys_lower.len()
+    let idxs: Vec<u64> = Vec.new<u64>()
+    loop (r: u64 = 0) {
+        if r >= n { break }
+        idxs.push(r)
+        continue(r + 1)
+    }
+    idxs.sort_by(|a: u64, b: u64| -> Ordering {
+        if keys_lower[a] < keys_lower[b] { Ordering.Less }
+        else if keys_lower[a] > keys_lower[b] { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let arr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (m: u64 = 0) {
+        if m >= idxs.len() { break }
+        let idx = idxs[m]
+        let fields: Vec<WeJMember> = Vec.new<WeJMember>()
+        fields.push(WeJMember { key: "id".clone(), val: WeJVal.Str(ids[idx].clone()) })
+        fields.push(WeJMember { key: "requests".clone(), val: WeJVal.Num("${reqs[idx]}") })
+        fields.push(WeJMember { key: "inputTokens".clone(), val: WeJVal.Num("${ins[idx]}") })
+        fields.push(WeJMember { key: "outputTokens".clone(), val: WeJVal.Num("${outs[idx]}") })
+        fields.push(WeJMember { key: "failures".clone(), val: WeJVal.Num("${fails[idx]}") })
+        arr.push(WeJVal.Obj(fields))
+        continue(m + 1)
+    }
+    WeJVal.Arr(arr)
+}
+
+pub fn we_dollar() -> str {
+    "$".clone()
+}
+
+// ---------- briefing build ----------
+
+pub fn we_build_briefing(dashboard: WeJVal, attribution_in: Vec<WeJVal>, now: str, day_key: str, timezone: str) -> WeJVal {
+    let usage_all = we_arr(dashboard.clone(), "recentUsage".clone())
+    let usage: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= usage_all.len() { break }
+        let ev = usage_all[i].clone()
+        let ts = we_s_or(ev.clone(), "timestamp".clone(), "".clone())
+        if we_ts_day_key(ts.clone()) == day_key {
+            usage.push(ev.clone())
+        }
+        continue(i + 1)
+    }
+    // attribution: filter today, dedupe by id preserving first
+    let att_ids: Vec<str> = Vec.new<str>()
+    let attribution: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= attribution_in.len() { break }
+        let ev = attribution_in[j].clone()
+        let oa = we_s_or(ev.clone(), "observedAt".clone(), "".clone())
+        if we_ts_day_key(oa) == day_key {
+            let id = we_s_or(ev.clone(), "id".clone(), "".clone())
+            let dup = att_ids.contains(id.clone())
+            if !dup {
+                att_ids.push(id)
+                attribution.push(ev.clone())
+            }
+        }
+        continue(j + 1)
+    }
+    let input_tokens: u64 = 0u64
+    let output_tokens: u64 = 0u64
+    let active_ids: Vec<str> = Vec.new<str>()
+    let failures: u64 = 0u64
+    loop (k: u64 = 0) {
+        if k >= usage.len() { break }
+        let ev = usage[k].clone()
+        input_tokens = input_tokens + we_u64(ev.clone(), "estimatedInputTokens".clone())
+        output_tokens = output_tokens + we_u64(ev.clone(), "estimatedOutputTokens".clone())
+        let client = we_s_or(ev.clone(), "client".clone(), "".clone())
+        if !active_ids.contains(client.clone()) { active_ids.push(client) }
+        if we_s_or(ev.clone(), "outcome".clone(), "".clone()) == "error" { failures = failures + 1u64 }
+        continue(k + 1)
+    }
+    let saved_tokens: u64 = 0u64
+    let avoided_tokens: u64 = 0u64
+    let est_savings: f64 = 0.0
+    loop (m: u64 = 0) {
+        if m >= attribution.len() { break }
+        let ev = attribution[m].clone()
+        let dts = we_u64(ev.clone(), "deltaTokensSaved".clone())
+        let src = we_s_or(ev.clone(), "source".clone(), "".clone())
+        if src == "repo_intelligence" { avoided_tokens = avoided_tokens + dts }
+        else { saved_tokens = saved_tokens + dts }
+        let dts_f = we_f(ev.clone(), "deltaUsd".clone())
+        if dts_f > 0.0 { est_savings = est_savings + dts_f }
+        continue(m + 1)
+    }
+    // source groups sorted by debug name
+    let g_names: Vec<str> = Vec.new<str>()
+    let g_conf: Vec<str> = Vec.new<str>()
+    let g_meas: Vec<u64> = Vec.new<u64>()
+    let g_est: Vec<u64> = Vec.new<u64>()
+    let g_inf: Vec<u64> = Vec.new<u64>()
+    loop (q: u64 = 0) {
+        if q >= attribution.len() { break }
+        let ev = attribution[q].clone()
+        let name = we_source_debug_name(we_s_or(ev.clone(), "source".clone(), "".clone()))
+        let c = we_s_or(ev.clone(), "confidence".clone(), "".clone())
+        let found: u64 = loop (r: u64 = 0) {
+            if r >= g_names.len() { break std.u64.MAX }
+            if g_names[r] == name { break r }
+            continue(r + 1)
+        }
+        let idx = if found == std.u64.MAX {
+            g_names.push(name.clone())
+            g_conf.push(c.clone())
+            g_meas.push(0u64); g_est.push(0u64); g_inf.push(0u64)
+            g_names.len() - 1u64
+        } else {
+            g_conf[found] = we_conf_min(g_conf[found].clone(), c.clone())
+            found
+        }
+        if c == "measured" { g_meas[idx] = g_meas[idx] + 1u64 }
+        else if c == "estimated" { g_est[idx] = g_est[idx] + 1u64 }
+        else if c == "inferred" { g_inf[idx] = g_inf[idx] + 1u64 }
+        continue(q + 1)
+    }
+    let mut_conf: str = "unavailable".clone()
+    let measured_sources: u64 = 0u64
+    let estimated_sources: u64 = 0u64
+    let inferred_sources: u64 = 0u64
+    loop (t: u64 = 0) {
+        if t >= g_names.len() { break }
+        let c = g_conf[t].clone()
+        mut_conf = we_conf_min(mut_conf.clone(), c.clone())
+        if c == "measured" { measured_sources = measured_sources + 1u64 }
+        else if c == "estimated" { estimated_sources = estimated_sources + 1u64 }
+        else if c == "inferred" { inferred_sources = inferred_sources + 1u64 }
+        continue(t + 1)
+    }
+    // daily cost metric for day_key
+    let daily = we_arr(dashboard.clone(), "dailySavings".clone())
+    let cost_val: Option<f64> = loop (d: u64 = 0) {
+        if d >= daily.len() { break Option<f64>.None }
+        let p = daily[d].clone()
+        if we_s_or(p.clone(), "date".clone(), "".clone()) == day_key {
+            let c = we_f(p.clone(), "actualCostUsd".clone())
+            if c > 0.0 { break Option<f64>.Some(c) }
+        }
+        continue(d + 1)
+    }
+    let cost_metric = match cost_val.clone() {
+        .Some(v) => we_metric_json(Option<f64>.Some(v), "measured".clone(), "headroom_daily_rollup".clone(), Option<str>.Some(now.clone()), Option<str>.None),
+        .None => we_unavailable_metric_json("headroom_daily_rollup".clone(), "No measured per-token spend is available for today.".clone()),
+    }
+    let unavailable_metrics: u64 = match cost_val {
+        .Some(_) => 0u64,
+        .None => 1u64,
+    }
+    let completeness = if usage.len() == 0 && attribution.len() == 0 { "insufficient_data".clone() }
+        else if unavailable_metrics > 0 { "partial".clone() }
+        else { "complete".clone() }
+    let obs_now = Option<str>.Some(now.clone())
+    let input_metric = we_metric_json(Option<f64>.Some(input_tokens.to_f64()), "estimated".clone(), "recent_usage".clone(), obs_now.clone(), Option<str>.Some("Proxy estimates; provider request telemetry may differ.".clone()))
+    let output_metric = we_metric_json(Option<f64>.Some(output_tokens.to_f64()), "estimated".clone(), "recent_usage".clone(), obs_now.clone(), Option<str>.Some("Proxy estimates; provider request telemetry may differ.".clone()))
+    let saved_metric = we_metric_json(Option<f64>.Some(saved_tokens.to_f64()), "estimated".clone(), "savings_attribution_ledger".clone(), obs_now.clone(), Option<str>.Some("Proxy estimates; provider request telemetry may differ.".clone()))
+    let avoided_metric = we_metric_json(Option<f64>.Some(avoided_tokens.to_f64()), "estimated".clone(), "savings_attribution_ledger".clone(), obs_now.clone(), Option<str>.Some("Proxy estimates; provider request telemetry may differ.".clone()))
+    let savings_metric = we_metric_json(Option<f64>.Some(est_savings), mut_conf.clone(), "savings_attribution_ledger".clone(), obs_now.clone(), Option<str>.Some("Savings are evidence-backed estimates and may include different optimization categories.".clone()))
+    // totals object
+    let totals_fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    totals_fields.push(WeJMember { key: "requests".clone(), val: WeJVal.Num("${usage.len()}") })
+    totals_fields.push(WeJMember { key: "activeAgents".clone(), val: WeJVal.Num("${active_ids.len()}") })
+    totals_fields.push(WeJMember { key: "inputTokens".clone(), val: input_metric })
+    totals_fields.push(WeJMember { key: "outputTokens".clone(), val: output_metric })
+    totals_fields.push(WeJMember { key: "savedTokens".clone(), val: saved_metric })
+    totals_fields.push(WeJMember { key: "avoidedTokens".clone(), val: avoided_metric })
+    totals_fields.push(WeJMember { key: "estimatedCostUsd".clone(), val: cost_metric })
+    totals_fields.push(WeJMember { key: "estimatedSavingsUsd".clone(), val: savings_metric })
+    let totals = WeJVal.Obj(totals_fields)
+    let agents_json = we_rollups_json(usage.clone(), "client".clone())
+    let providers_json = we_rollups_json(usage.clone(), "upstreamTarget".clone())
+    // attention items
+    let attn: Vec<WeJVal> = Vec.new<WeJVal>()
+    let insights = we_arr(dashboard.clone(), "insights".clone())
+    loop (a: u64 = 0) {
+        if a >= insights.len() { break }
+        let ins = insights[a].clone()
+        let sev = we_s_or(ins.clone(), "severity".clone(), "info".clone())
+        if sev != "info" {
+            let evv: Vec<WeJVal> = Vec.new<WeJVal>()
+            evv.push(WeJVal.Str(we_s_or(ins.clone(), "evidence".clone(), "".clone())))
+            let f: Vec<WeJMember> = Vec.new<WeJMember>()
+            f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_s_or(ins.clone(), "id".clone(), "".clone())) })
+            f.push(WeJMember { key: "severity".clone(), val: WeJVal.Str(sev.clone()) })
+            f.push(WeJMember { key: "title".clone(), val: WeJVal.Str(we_s_or(ins.clone(), "title".clone(), "".clone())) })
+            f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str(we_s_or(ins.clone(), "recommendation".clone(), "".clone())) })
+            f.push(WeJMember { key: "evidence".clone(), val: WeJVal.Arr(evv) })
+            f.push(WeJMember { key: "destination".clone(), val: WeJVal.Str("/usage".clone()) })
+            attn.push(WeJVal.Obj(f))
+        }
+        continue(a + 1)
+    }
+    if failures >= 2u64 {
+        let evv: Vec<WeJVal> = Vec.new<WeJVal>()
+        evv.push(WeJVal.Str("recent_usage.outcome=error".clone()))
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "id".clone(), val: WeJVal.Str("repeated-route-failure".clone()) })
+        f.push(WeJMember { key: "severity".clone(), val: WeJVal.Str("warning".clone()) })
+        f.push(WeJMember { key: "title".clone(), val: WeJVal.Str("Repeated route failures".clone()) })
+        f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str("${failures} local usage events ended in an error today.".clone()) })
+        f.push(WeJMember { key: "evidence".clone(), val: WeJVal.Arr(evv) })
+        f.push(WeJMember { key: "destination".clone(), val: WeJVal.Str("/doctor".clone()) })
+        attn.push(WeJVal.Obj(f))
+    }
+    let tools = we_arr(dashboard.clone(), "tools".clone())
+    let any_degraded: bool = false
+    loop (u: u64 = 0) {
+        if u >= tools.len() { break }
+        let tool = tools[u].clone()
+        if we_b(tool.clone(), "enabled".clone(), false) && we_s_or(tool.clone(), "status".clone(), "".clone()) == "degraded" {
+            any_degraded = true
+            let evv: Vec<WeJVal> = Vec.new<WeJVal>()
+            evv.push(WeJVal.Str(we_s_or(tool.clone(), "id".clone(), "".clone())))
+            let f: Vec<WeJMember> = Vec.new<WeJMember>()
+            f.push(WeJMember { key: "id".clone(), val: WeJVal.Str("runtime-degraded:${we_s_or(tool.clone(), "id".clone(), "".clone())}") })
+            f.push(WeJMember { key: "severity".clone(), val: WeJVal.Str("warning".clone()) })
+            f.push(WeJMember { key: "title".clone(), val: WeJVal.Str("${we_s_or(tool.clone(), "name".clone(), "".clone())} is degraded".clone()) })
+            f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str("An enabled runtime needs attention before it can provide reliable optimization evidence.".clone()) })
+            f.push(WeJMember { key: "evidence".clone(), val: WeJVal.Arr(evv) })
+            f.push(WeJMember { key: "destination".clone(), val: WeJVal.Str("/doctor".clone()) })
+            attn.push(WeJVal.Obj(f))
+        }
+        continue(u + 1)
+    }
+    // recommendations: keep (priority, insertion index, JSON)
+    let recs: Vec<WeJVal> = Vec.new<WeJVal>()
+    let rec_prio: Vec<u64> = Vec.new<u64>()
+    if failures >= 2u64 {
+        recs.push(we_recommendation_json("repeated-route-failure".clone(), "warning".clone(), 90u64, "${failures} requests failed today.".clone(), "Open Doctor".clone(), "/doctor".clone()))
+        rec_prio.push(90u64)
+    }
+    if any_degraded {
+        recs.push(we_recommendation_json("runtime-degraded".clone(), "warning".clone(), 80u64, "An enabled runtime is degraded, so optimization evidence may be incomplete.".clone(), "Inspect runtime health".clone(), "/doctor".clone()))
+        rec_prio.push(80u64)
+    }
+    if input_tokens >= 50_000u64 && saved_tokens * 100u64 < input_tokens * 10u64 {
+        recs.push(we_recommendation_json("low-savings-high-volume".clone(), "info".clone(), 50u64, "High estimated input volume has less than 10% tracked compression savings.".clone(), "Review optimization mode".clone(), "/usage".clone()))
+        rec_prio.push(50u64)
+    }
+    // stable sort descending priority
+    let rn = recs.len()
+    let order: Vec<u64> = Vec.new<u64>()
+    loop (rr: u64 = 0) {
+        if rr >= rn { break }
+        order.push(rr)
+        continue(rr + 1)
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        if rec_prio[a] > rec_prio[b] { Ordering.Less }
+        else if rec_prio[a] < rec_prio[b] { Ordering.Greater }
+        else if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let rec_arr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (ro: u64 = 0) {
+        if ro >= order.len() { break }
+        if ro < 3u64 { rec_arr.push(recs[order[ro]].clone()) }
+        continue(ro + 1)
+    }
+    let cov_notes: Vec<WeJVal> = Vec.new<WeJVal>()
+    cov_notes.push(WeJVal.Str("Current-day briefing uses local in-memory usage plus the existing savings attribution ledger; it does not persist prompts or responses.".clone()))
+    let cov_fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    cov_fields.push(WeJMember { key: "measuredSources".clone(), val: WeJVal.Num("${measured_sources}") })
+    cov_fields.push(WeJMember { key: "estimatedSources".clone(), val: WeJVal.Num("${estimated_sources}") })
+    cov_fields.push(WeJMember { key: "inferredSources".clone(), val: WeJVal.Num("${inferred_sources}") })
+    cov_fields.push(WeJMember { key: "unavailableMetrics".clone(), val: WeJVal.Num("${unavailable_metrics}") })
+    cov_fields.push(WeJMember { key: "notes".clone(), val: WeJVal.Arr(cov_notes) })
+    let fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    fields.push(WeJMember { key: "schemaVersion".clone(), val: WeJVal.Num("1".clone()) })
+    fields.push(WeJMember { key: "dayKey".clone(), val: WeJVal.Str(day_key.clone()) })
+    fields.push(WeJMember { key: "timezone".clone(), val: WeJVal.Str(timezone.clone()) })
+    fields.push(WeJMember { key: "generatedAt".clone(), val: WeJVal.Str(now.clone()) })
+    fields.push(WeJMember { key: "completeness".clone(), val: WeJVal.Str(completeness.clone()) })
+    fields.push(WeJMember { key: "totals".clone(), val: totals })
+    fields.push(WeJMember { key: "agents".clone(), val: agents_json })
+    fields.push(WeJMember { key: "providers".clone(), val: providers_json })
+    fields.push(WeJMember { key: "attentionItems".clone(), val: WeJVal.Arr(attn) })
+    fields.push(WeJMember { key: "recommendations".clone(), val: WeJVal.Arr(rec_arr) })
+    fields.push(WeJMember { key: "evidenceCoverage".clone(), val: WeJVal.Obj(cov_fields) })
+    WeJVal.Obj(fields)
+}
+
+pub fn we_recommendation_json(rule_id: str, severity: str, priority: u64, reason: str, action_label: str, destination: str) -> WeJVal {
+    let evv: Vec<WeJVal> = Vec.new<WeJVal>()
+    evv.push(WeJVal.Str("rule:${rule_id}".clone()))
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "ruleId".clone(), val: WeJVal.Str(rule_id.clone()) })
+    f.push(WeJMember { key: "severity".clone(), val: WeJVal.Str(severity.clone()) })
+    f.push(WeJMember { key: "priorityScore".clone(), val: WeJVal.Num("${priority}") })
+    f.push(WeJMember { key: "reason".clone(), val: WeJVal.Str(reason.clone()) })
+    f.push(WeJMember { key: "evidence".clone(), val: WeJVal.Arr(evv) })
+    f.push(WeJMember { key: "actionLabel".clone(), val: WeJVal.Str(action_label.clone()) })
+    f.push(WeJMember { key: "destination".clone(), val: WeJVal.Str(destination.clone()) })
+    f.push(WeJMember { key: "actionKind".clone(), val: WeJVal.Str("advisory".clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_export_markdown(briefing: WeJVal) -> str {
+    let out = std.bytes.Bytes.new()
+    let day_key = we_s_or(briefing.clone(), "dayKey".clone(), "".clone())
+    out.push_str("# Daily AI Usage Briefing — ${day_key}\n\n")
+    let totals = match we_jfield(briefing.clone(), "totals".clone()) { .Some(t) => t, .None => WeJVal.Null }
+    let requests = we_u64(totals.clone(), "requests".clone())
+    let active = we_u64(totals.clone(), "activeAgents".clone())
+    out.push_str("Requests: ${requests} · Active agents: ${active}\n\n")
+    let input_m = match we_jfield(totals.clone(), "inputTokens".clone()) { .Some(t) => t, .None => WeJVal.Null }
+    match we_opt_f(input_m, "value".clone()) {
+        .Some(tokens) => out.push_str("Input tokens: ${we_fixed(tokens, 0)}\n"),
+        .None => {}
+    }
+    let saved_m = match we_jfield(totals.clone(), "savedTokens".clone()) { .Some(t) => t, .None => WeJVal.Null }
+    match we_opt_f(saved_m, "value".clone()) {
+        .Some(tokens) => out.push_str("Saved tokens: ${we_fixed(tokens, 0)}\n"),
+        .None => {}
+    }
+    let cost_m = match we_jfield(totals.clone(), "estimatedCostUsd".clone()) { .Some(t) => t, .None => WeJVal.Null }
+    match we_opt_f(cost_m, "value".clone()) {
+        .Some(cost) => out.push_str("Estimated cost: ${we_dollar()}${we_fixed(cost, 4)}\n"),
+        .None => {}
+    }
+    let recs = we_arr(briefing.clone(), "recommendations".clone())
+    if recs.len() > 0 {
+        out.push_str("\n## Recommended next steps\n")
+        loop (i: u64 = 0) {
+            if i >= recs.len() { break }
+            let r = recs[i].clone()
+            out.push_str("- ${we_s_or(r.clone(), "actionLabel".clone(), "".clone())}: ${we_s_or(r.clone(), "reason".clone(), "".clone())}\n")
+            continue(i + 1)
+        }
+    }
+    we_bt(out)
+}
+
+// ---------- analytics_store pure logic ----------
+
+pub fn we_safe_day_key(key: str) -> bool {
+    if key.len() != 10u64 { return false }
+    if key.byte(4) != 45u8 || key.byte(7) != 45u8 { return false }
+    loop (i: u64 = 0) {
+        if i >= 10u64 { break true }
+        if i == 4u64 || i == 7u64 { continue(i + 1) }
+        let b = key.byte(i)
+        if b < 48u8 || b > 57u8 { break false }
+        continue(i + 1)
+    }
+}
+
+pub fn we_safe_event_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0u64 || n > 128u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        let b = id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok { break false }
+        continue(i + 1)
+    }
+}
+
+pub fn we_snapshot_path(root: str, day_key: str) -> Option<str> {
+    if !we_safe_day_key(day_key.clone()) { return Option<str>.None }
+    .Some("${root}/analytics/daily-briefings/${day_key}.json")
+}
+
+pub fn we_event_path(root: str, id: str, occurred_at: str) -> Option<str> {
+    if !we_safe_event_id(id.clone()) { return Option<str>.None }
+    .Some("${root}/analytics/events/${we_ts_day_key(occurred_at.clone())}/${id}.json")
+}
+
+pub fn we_daily_cutoff(today_day_key: str) -> str {
+    we_add_days_key(today_day_key, 0i64 - 365i64)
+}
+
+pub fn we_event_cutoff(today_day_key: str) -> str {
+    we_add_days_key(today_day_key, 0i64 - 30i64)
+}
+
+// prune_expired semantics: daily snapshot removed when day_key < today-365
+pub fn we_retained_days(day_keys: Vec<str>, today_day_key: str) -> Vec<str> {
+    let cutoff = we_daily_cutoff(today_day_key)
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= day_keys.len() { break }
+        if day_keys[i] >= cutoff { out.push(day_keys[i].clone()) }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_retained_event_days(day_keys: Vec<str>, today_day_key: str) -> Vec<str> {
+    let cutoff = we_event_cutoff(today_day_key)
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= day_keys.len() { break }
+        if day_keys[i] >= cutoff { out.push(day_keys[i].clone()) }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_preview_clear_json(snapshot_days: Vec<str>, event_count: u64) -> WeJVal {
+    let sorted: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= snapshot_days.len() { break }
+        sorted.push(snapshot_days[i].clone())
+        continue(i + 1)
+    }
+    sorted.sort_by(|a: str, b: str| -> Ordering {
+        if a > b { Ordering.Less }
+        else if a < b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let dk: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= sorted.len() { break }
+        dk.push(WeJVal.Str(sorted[j].clone()))
+        continue(j + 1)
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "briefingCount".clone(), val: WeJVal.Num("${sorted.len()}") })
+    f.push(WeJMember { key: "eventCount".clone(), val: WeJVal.Num("${event_count}") })
+    f.push(WeJMember { key: "dayKeys".clone(), val: WeJVal.Arr(dk) })
+    f.push(WeJMember { key: "scope".clone(), val: WeJVal.Str("daily_usage_briefing_snapshots_and_normalized_events".clone()) })
+    f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str("Deletes content-free daily briefing snapshots and normalized analytics events only. Prompts, responses, credentials, and the savings attribution ledger are never included in this scope.".clone()) })
+    WeJVal.Obj(f)
+}
+
+// list_daily_snapshots order: day_key descending
+pub fn we_snapshot_history_json(day_keys: Vec<str>) -> WeJVal {
+    let sorted: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= day_keys.len() { break }
+        if we_safe_day_key(day_keys[i].clone()) { sorted.push(day_keys[i].clone()) }
+        continue(i + 1)
+    }
+    sorted.sort_by(|a: str, b: str| -> Ordering {
+        if a > b { Ordering.Less }
+        else if a < b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let arr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= sorted.len() { break }
+        arr.push(WeJVal.Str(sorted[j].clone()))
+        continue(j + 1)
+    }
+    WeJVal.Arr(arr)
+}

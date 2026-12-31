@@ -1,0 +1,488 @@
+namespace switchboard
+
+// client-setup.json state load/normalize/write and shell-target resolution.
+
+pub struct WaKV {
+    pub key: str,
+    pub val: str,
+}
+
+pub struct WaShellKV {
+    pub key: str,
+    pub files: Vec<str>,
+}
+
+pub struct WaState {
+    pub configured: Vec<WaKV>,
+    pub remembered: Vec<WaKV>,
+    pub managed_shell: Vec<WaShellKV>,
+    pub remembered_shell: Vec<WaShellKV>,
+    pub rtk_disabled: bool,
+    pub switchboard_mode: Option<WaJVal>,
+    pub savings_mode: Option<WaJVal>,
+}
+
+pub fn wa_state_default() -> WaState {
+    WaState {
+        configured: Vec.new<WaKV>(),
+        remembered: Vec.new<WaKV>(),
+        managed_shell: Vec.new<WaShellKV>(),
+        remembered_shell: Vec.new<WaShellKV>(),
+        rtk_disabled: false,
+        switchboard_mode: .None,
+        savings_mode: .None,
+    }
+}
+
+fn wa_kv_sort(move xs: Vec<WaKV>) -> Vec<WaKV> {
+    xs.sort_by(|a: WaKV, b: WaKV| -> Ordering { std.text.cmp(a.key, b.key) })
+    xs
+}
+
+fn wa_shell_kv_sort(move xs: Vec<WaShellKV>) -> Vec<WaShellKV> {
+    xs.sort_by(|a: WaShellKV, b: WaShellKV| -> Ordering { std.text.cmp(a.key, b.key) })
+    xs
+}
+
+fn wa_parse_str_map(v: Option<WaJVal>) -> Vec<WaKV> {
+    let out: Vec<WaKV> = Vec.new<WaKV>()
+    match v {
+        .None => {}
+        .Some(x) => {
+            let ms = wa_jobj_members(wa_jclone(x))
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                match wa_jstr(ms[i].val.clone()) {
+                    .Some(s) => { out.push(move WaKV { key: ms[i].key.clone(), val: s }) }
+                    .None => {}
+                }
+                continue(i + 1)
+            }
+        }
+    }
+    out
+}
+
+fn wa_parse_shell_map(v: Option<WaJVal>) -> Vec<WaShellKV> {
+    let out: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    match v {
+        .None => {}
+        .Some(x) => {
+            let ms = wa_jobj_members(wa_jclone(x))
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                let files: Vec<str> = Vec.new<str>()
+                if wa_jis_arr(ms[i].val.clone()) {
+                    let items = wa_jarr(ms[i].val.clone())
+                    loop (k: u64 = 0) {
+                        if k >= items.len() { break }
+                        match wa_jstr(items[k].clone()) {
+                            .Some(s) => { files.push(move s) }
+                            .None => {}
+                        }
+                        continue(k + 1)
+                    }
+                }
+                out.push(move WaShellKV { key: ms[i].key.clone(), files: files })
+                continue(i + 1)
+            }
+        }
+    }
+    out
+}
+
+fn wa_normalize_str_map(xs: Vec<WaKV>) -> Vec<WaKV> {
+    let out: Vec<WaKV> = Vec.new<WaKV>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        if xs[i].key != "codex_gui" {
+            out.push(move WaKV { key: xs[i].key.clone(), val: xs[i].val.clone() })
+        }
+        continue(i + 1)
+    }
+    wa_kv_sort(move out)
+}
+
+fn wa_normalize_shell_map(xs: Vec<WaShellKV>) -> Vec<WaShellKV> {
+    let out: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        if xs[i].key != "codex_gui" {
+            let files = wa_dedupe_strs(xs[i].files.clone())
+            out.push(move WaShellKV { key: xs[i].key.clone(), files: files })
+        }
+        continue(i + 1)
+    }
+    wa_shell_kv_sort(move out)
+}
+
+fn wa_opt_jclone(o: Option<WaJVal>) -> Option<WaJVal> {
+    match o {
+        .Some(v) => .Some(wa_jclone(v)),
+        .None => .None,
+    }
+}
+
+pub fn wa_normalize_state(s: WaState) -> WaState {
+    let configured = wa_normalize_str_map(s.configured)
+    let remembered = wa_normalize_str_map(s.remembered)
+    let managed_shell = wa_normalize_shell_map(s.managed_shell)
+    let remembered_shell = wa_normalize_shell_map(s.remembered_shell)
+    WaState {
+        configured: configured,
+        remembered: remembered,
+        managed_shell: managed_shell,
+        remembered_shell: remembered_shell,
+        rtk_disabled: s.rtk_disabled,
+        switchboard_mode: wa_opt_jclone(s.switchboard_mode),
+        savings_mode: wa_opt_jclone(s.savings_mode),
+    }
+}
+
+pub fn wa_load_setup_state() -> WaState needs { std.sys.Fs, std.sys.Env } {
+    let path = wa_setup_state_path()
+    if !wa_path_exists(path.clone()) { return wa_state_default() }
+    match wa_read_text(path) {
+        .None => wa_state_default(),
+        .Some(raw) => {
+            match wa_json_parse(raw) {
+                .None => wa_state_default(),
+                .Some(v) => {
+                    if !wa_jis_obj(v.clone()) { return wa_state_default() }
+                    let st = WaState {
+                        configured: wa_parse_str_map(wa_jget(v.clone(), "configuredClients")),
+                        remembered: wa_parse_str_map(wa_jget(v.clone(), "rememberedClients")),
+                        managed_shell: wa_parse_shell_map(wa_jget(v.clone(), "managedShellFiles")),
+                        remembered_shell: wa_parse_shell_map(wa_jget(v.clone(), "rememberedShellFiles")),
+                        rtk_disabled: match wa_jget(v.clone(), "rtkDisabled") {
+                            .Some(b) => wa_jbool(b) ?? false,
+                            .None => false,
+                        },
+                        switchboard_mode: wa_jget(v.clone(), "switchboardMode"),
+                        savings_mode: wa_jget(v.clone(), "savingsMode"),
+                    }
+                    wa_normalize_state(st)
+                }
+            }
+        }
+    }
+}
+
+fn wa_kvmap_json(xs: Vec<WaKV>) -> WaJVal {
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        ms.push(move WaJMember { key: xs[i].key.clone(), val: WaJVal.Str(xs[i].val.clone()) })
+        continue(i + 1)
+    }
+    WaJVal.Obj(ms)
+}
+
+fn wa_shellmap_json(xs: Vec<WaShellKV>) -> WaJVal {
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        let arr: Vec<WaJVal> = Vec.new<WaJVal>()
+        loop (k: u64 = 0) {
+            if k >= xs[i].files.len() { break }
+            arr.push(move WaJVal.Str(xs[i].files[k].clone()))
+            continue(k + 1)
+        }
+        ms.push(move WaJMember { key: xs[i].key.clone(), val: WaJVal.Arr(arr) })
+        continue(i + 1)
+    }
+    WaJVal.Obj(ms)
+}
+
+pub fn wa_state_json(s: WaState) -> str {
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    ms.push(move WaJMember { key: "configuredClients".clone(), val: wa_kvmap_json(s.configured) })
+    ms.push(move WaJMember { key: "rememberedClients".clone(), val: wa_kvmap_json(s.remembered) })
+    ms.push(move WaJMember { key: "managedShellFiles".clone(), val: wa_shellmap_json(s.managed_shell) })
+    ms.push(move WaJMember { key: "rememberedShellFiles".clone(), val: wa_shellmap_json(s.remembered_shell) })
+    ms.push(move WaJMember { key: "rtkDisabled".clone(), val: WaJVal.Bool(s.rtk_disabled) })
+    let sbm = match s.switchboard_mode {
+        .Some(v) => wa_jclone(v),
+        .None => WaJVal.Null,
+    }
+    let svm = match s.savings_mode {
+        .Some(v) => wa_jclone(v),
+        .None => WaJVal.Null,
+    }
+    ms.push(move WaJMember { key: "switchboardMode".clone(), val: sbm })
+    ms.push(move WaJMember { key: "savingsMode".clone(), val: svm })
+    wa_jpretty(WaJVal.Obj(ms))
+}
+
+pub fn wa_write_setup_state(s: WaState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let path = wa_setup_state_path()
+    let payload = wa_state_json(s)
+    let tmp = "${path}.tmp"
+    let ok = try {
+        std.sys.write_text(tmp.clone(), payload)?
+        true
+    } catch { e => false }
+    if !ok { return .Some("writing ${tmp}") }
+    let renamed = try {
+        std.os.rename_bytes(std.bytes.of_str(tmp.clone()).view_of(), std.bytes.of_str(path.clone()).view_of())?
+        true
+    } catch { e => false }
+    if !renamed { return .Some("renaming ${tmp} -> ${path}") }
+    .None
+}
+
+pub fn wa_normalized_setup_id(client_id: str) -> str {
+    if client_id == "codex" || client_id == "codex_gui" { return "codex_cli".clone() }
+    if client_id == "vscode" { return "claude_code".clone() }
+    wa_dup_str(client_id)
+}
+
+pub fn wa_state_get(map: Vec<WaKV>, key: str) -> Option<str> {
+    loop (i: u64 = 0) {
+        if i >= map.len() { break }
+        if map[i].key == key { return .Some(map[i].val.clone()) }
+        continue(i + 1)
+    }
+    .None
+}
+
+pub fn wa_state_contains(map: Vec<WaKV>, key: str) -> bool {
+    wa_state_get(map, key) is .Some(_)
+}
+
+pub fn wa_state_set(move map: Vec<WaKV>, key: str, value: str) -> Vec<WaKV> {
+    loop (i: u64 = 0) {
+        if i >= map.len() { break }
+        if map[i].key == key {
+            map[i].val = value.clone()
+            return move map
+        }
+        continue(i + 1)
+    }
+    map.push(move WaKV { key: key.clone(), val: value.clone() })
+    wa_kv_sort(move map)
+}
+
+pub fn wa_state_remove(map: Vec<WaKV>, key: str) -> Vec<WaKV> {
+    let out: Vec<WaKV> = Vec.new<WaKV>()
+    loop (i: u64 = 0) {
+        if i >= map.len() { break }
+        if map[i].key != key { out.push(move WaKV { key: map[i].key.clone(), val: map[i].val.clone() }) }
+        continue(i + 1)
+    }
+    wa_kv_sort(move out)
+}
+
+pub fn wa_shellmap_get(map: Vec<WaShellKV>, key: str) -> Option<Vec<str>> {
+    loop (i: u64 = 0) {
+        if i >= map.len() { break }
+        if map[i].key == key { return .Some(map[i].files.clone()) }
+        continue(i + 1)
+    }
+    .None
+}
+
+pub fn wa_shellmap_remove(map: Vec<WaShellKV>, key: str) -> Vec<WaShellKV> {
+    let out: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    loop (i: u64 = 0) {
+        if i >= map.len() { break }
+        if map[i].key != key {
+            out.push(move WaShellKV { key: map[i].key.clone(), files: wa_dedupe_strs(map[i].files.clone()) })
+        }
+        continue(i + 1)
+    }
+    wa_shell_kv_sort(move out)
+}
+
+pub fn wa_shellmap_set(move map: Vec<WaShellKV>, key: str, files: Vec<str>) -> Vec<WaShellKV> {
+    let deduped = wa_dedupe_strs(files)
+    loop (i: u64 = 0) {
+        if i >= map.len() { break }
+        if map[i].key == key {
+            map[i].files = deduped
+            return move map
+        }
+        continue(i + 1)
+    }
+    map.push(move WaShellKV { key: key.clone(), files: deduped })
+    wa_shell_kv_sort(move map)
+}
+
+// ---- shell target resolution ----
+
+pub fn wa_is_profile_file(path: str) -> bool {
+    let n = wa_basename(path)
+    n == ".zprofile" || n == ".bash_profile" || n == ".bash_login" || n == ".profile"
+}
+
+pub fn wa_shell_path(name: str) -> str needs { std.sys.Env } {
+    wa_joinp(wa_home_dir(), name)
+}
+
+pub fn wa_all_shell_paths() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    let names = wa_all_shell_names()
+    loop (i: u64 = 0) {
+        if i >= names.len() { break }
+        out.push(wa_shell_path(names[i]))
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_dedupe_paths(paths: Vec<str>) -> Vec<str> {
+    wa_dedupe_strs(paths)
+}
+
+pub fn wa_file_has_managed_block(path: str, block_id: str) -> bool needs { std.sys.Fs } {
+    if !wa_path_exists(path.clone()) { return false }
+    match wa_read_text(path) {
+        .Some(c) => wa_sidecar_marker_present(c, block_id),
+        .None => false,
+    }
+}
+
+pub fn wa_discover_managed_shell_targets(block_ids: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let files = wa_all_shell_paths()
+    loop (i: u64 = 0) {
+        if i >= files.len() { break }
+        let file = wa_dup_str(files[i])
+        let found = false
+        loop (k: u64 = 0) {
+            if k >= block_ids.len() { break }
+            if wa_file_has_managed_block(file.clone(), block_ids[k]) {
+                found = true
+                break
+            }
+            continue(k + 1)
+        }
+        if found { out.push(move file) }
+        continue(i + 1)
+    }
+    wa_dedupe_paths(out)
+}
+
+pub fn wa_detect_shell_family() -> str needs { std.sys.Env, std.sys.Fs } {
+    match wa_env_opt("SHELL") {
+        .Some(sh) => {
+            let base = wa_basename(sh)
+            let lower = wa_ascii_lower(base)
+            if wa_contains(lower.clone(), "zsh") { return "zsh".clone() }
+            if wa_contains(lower.clone(), "bash") { return "bash".clone() }
+            if lower == "sh" { return "posix".clone() }
+        }
+        .None => {}
+    }
+    let has_zsh = wa_path_exists(wa_shell_path(".zprofile")) || wa_path_exists(wa_shell_path(".zshrc"))
+    let has_bash = wa_path_exists(wa_shell_path(".bash_profile")) || wa_path_exists(wa_shell_path(".bash_login")) || wa_path_exists(wa_shell_path(".profile")) || wa_path_exists(wa_shell_path(".bashrc"))
+    if has_zsh && !has_bash { return "zsh".clone() }
+    if !has_zsh && has_bash { return "bash".clone() }
+    "bash".clone()
+}
+
+pub fn wa_preferred_bash_profile_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(wa_shell_path(".bash_profile"))
+    candidates.push(wa_shell_path(".bash_login"))
+    candidates.push(wa_shell_path(".profile"))
+    loop (i: u64 = 0) {
+        if i >= candidates.len() { break }
+        if wa_path_exists(candidates[i].clone()) { return candidates[i].clone() }
+        continue(i + 1)
+    }
+    wa_shell_path(".bash_profile")
+}
+
+pub fn wa_default_shell_targets_for_family(family: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if family == "zsh" {
+        out.push(wa_shell_path(".zprofile"))
+        out.push(wa_shell_path(".zshrc"))
+    } else if family == "posix" {
+        out.push(wa_shell_path(".profile"))
+    } else {
+        out.push(wa_preferred_bash_profile_path())
+        out.push(wa_shell_path(".bashrc"))
+    }
+    wa_dedupe_paths(out)
+}
+
+pub fn wa_serialize_paths(paths: Vec<str>) -> Vec<str> {
+    wa_dedupe_strs(paths)
+}
+
+pub fn wa_resolve_client_shell_targets(state: WaState, client_id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let state_id = wa_normalized_setup_id(client_id)
+    let targets: Vec<str> = Vec.new<str>()
+    match wa_shellmap_get(state.managed_shell.clone(), state_id.clone()) {
+        .Some(fs) => {
+            if fs.len() > 0 {
+                loop (i: u64 = 0) {
+                    if i >= fs.len() { break }
+                    targets.push(fs[i].clone())
+                    continue(i + 1)
+                }
+            } else {
+                match wa_shellmap_get(state.remembered_shell.clone(), state_id.clone()) {
+                    .Some(rf) => {
+                        loop (i: u64 = 0) {
+                            if i >= rf.len() { break }
+                            targets.push(rf[i].clone())
+                            continue(i + 1)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {
+            match wa_shellmap_get(state.remembered_shell.clone(), state_id.clone()) {
+                .Some(rf) => {
+                    loop (i: u64 = 0) {
+                        if i >= rf.len() { break }
+                        targets.push(rf[i].clone())
+                        continue(i + 1)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let ids: Vec<str> = Vec.new<str>()
+    ids.push("claude_code")
+    ids.push("managed_rtk")
+    ids.push("codex_cli")
+    let disc = wa_discover_managed_shell_targets(ids)
+    loop (i: u64 = 0) {
+        if i >= disc.len() { break }
+        targets.push(disc[i].clone())
+        continue(i + 1)
+    }
+    let defaults = wa_default_shell_targets_for_family(wa_detect_shell_family())
+    if targets.len() == 0u64 {
+        loop (i: u64 = 0) {
+            if i >= defaults.len() { break }
+            targets.push(defaults[i].clone())
+            continue(i + 1)
+        }
+    } else {
+        loop (i: u64 = 0) {
+            if i >= defaults.len() { break }
+            if wa_is_profile_file(defaults[i].clone()) { targets.push(defaults[i].clone()) }
+            continue(i + 1)
+        }
+    }
+    wa_dedupe_paths(targets)
+}
+
+pub fn wa_resolve_client_shell_targets_for_cleanup(state: WaState, client_id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let targets = wa_resolve_client_shell_targets(state, client_id)
+    let all = wa_all_shell_paths()
+    loop (i: u64 = 0) {
+        if i >= all.len() { break }
+        targets.push(all[i].clone())
+        continue(i + 1)
+    }
+    wa_dedupe_paths(targets)
+}

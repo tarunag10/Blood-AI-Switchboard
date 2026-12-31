@@ -1,0 +1,942 @@
+namespace switchboard
+
+// Doctor subsystem port: pure checks, deterministic report builder, repair plan
+// and repair execution. Mirrors src-tauri/src/doctor.rs and doctor/connector_issues.rs.
+
+@derive(Copy)
+pub enum WdMode { Off, Rtk, Headroom, Full }
+
+@derive(Copy)
+pub enum WdSeverity { Ok, Warning, Error }
+
+pub struct WdIssue {
+    pub id: str,
+    pub title: str,
+    pub body: str,
+    pub severity: WdSeverity,
+    pub repair_action: Option<str>,
+}
+
+pub struct WdReport {
+    pub status: WdSeverity,
+    pub summary: str,
+    pub issues: Vec<WdIssue>,
+}
+
+pub struct WdRuntime {
+    pub installed: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub auto_paused: bool,
+    pub proxy_reachable: bool,
+    pub proxy_bind_address: str,
+    pub proxy_auth_status: str,
+    pub kompress_enabled: Option<bool>,
+    pub startup_error: Option<str>,
+    pub startup_error_hint: Option<str>,
+    pub repo_memory_mcp_configured: Option<bool>,
+    pub repo_memory_mcp_error: Option<str>,
+    pub repo_memory_mcp_supervision_status: str,
+    pub rtk_installed: bool,
+    pub rtk_enabled: bool,
+    pub rtk_path_configured: bool,
+    pub rtk_hook_configured: bool,
+}
+
+pub struct WdConnector {
+    pub client_id: str,
+    pub name: str,
+    pub support_status: str,
+    pub installed: bool,
+    pub enabled: bool,
+    pub verified: bool,
+    pub detection_sources: Vec<str>,
+    pub detection_evidence: Vec<str>,
+    pub config_locations: Vec<str>,
+    pub automation_gates: Vec<str>,
+    pub manual_workflow: Vec<str>,
+    pub config_creation_steps: Vec<str>,
+}
+
+pub struct WdTool {
+    pub id: str,
+    pub enabled: bool,
+    pub healthy: bool,
+}
+
+pub struct WdIndexMeta {
+    pub file_fingerprints: Vec<str>,
+    pub cache_state: str,
+    pub parser_version: str,
+}
+
+pub struct WdRepoSummary {
+    pub repo_root: str,
+    pub indexed_at: str,
+    pub indexer_version: Option<str>,
+    pub index_metadata: Option<WdIndexMeta>,
+}
+
+pub struct WdUpstreamIssue {
+    pub id: str,
+    pub title: str,
+    pub body: str,
+}
+
+pub struct WdDoctorInput {
+    pub runtime: WdRuntime,
+    pub codex_direct_bypass: bool,
+    pub provider_auth_error: Option<str>,
+    pub semantic_cache_enabled: bool,
+    pub connectors: Vec<WdConnector>,
+    pub tools: Vec<WdTool>,
+    pub caveman_receipt_exists: bool,
+    pub caveman_level: str,
+    pub caveman_guidance_matches: Option<bool>,
+    pub ponytail_receipt_exists: bool,
+    pub ponytail_hosts: Vec<str>,
+    pub desired_mode: Option<WdMode>,
+    pub retagging_enabled: bool,
+    pub codex_provider_block_matches: bool,
+    pub repo_summary: Option<WdRepoSummary>,
+    pub repo_corrupt: bool,
+    pub upstream_issue: Option<WdUpstreamIssue>,
+    pub byok_issue: Option<WdUpstreamIssue>,
+}
+
+pub fn wd_issue(id: str, title: str, body: str, severity: WdSeverity, action: Option<str>) -> WdIssue {
+    WdIssue { id: id.clone(), title: title.clone(), body: body.clone(), severity: severity, repair_action: action.clone() }
+}
+
+pub fn wd_mode_label(mode: WdMode) -> str {
+    match mode {
+        WdMode.Off => "Off".clone(),
+        WdMode.Rtk => "RTK only".clone(),
+        WdMode.Headroom => "Headroom only".clone(),
+        WdMode.Full => "Full optimization".clone(),
+    }
+}
+
+pub fn wd_mode_snake(mode: WdMode) -> str {
+    match mode {
+        WdMode.Off => "off".clone(),
+        WdMode.Rtk => "rtk".clone(),
+        WdMode.Headroom => "headroom".clone(),
+        WdMode.Full => "full".clone(),
+    }
+}
+
+pub fn wd_mode_parse(s: str) -> Option<WdMode> {
+    if s == "off" { return .Some(WdMode.Off) }
+    if s == "rtk" { return .Some(WdMode.Rtk) }
+    if s == "headroom" { return .Some(WdMode.Headroom) }
+    if s == "full" { return .Some(WdMode.Full) }
+    .None
+}
+
+pub fn wd_severity_snake(sev: WdSeverity) -> str {
+    match sev {
+        WdSeverity.Ok => "ok".clone(),
+        WdSeverity.Warning => "warning".clone(),
+        WdSeverity.Error => "error".clone(),
+    }
+}
+
+
+pub fn wd_switchboard_mode_wants_headroom(mode: Option<WdMode>) -> bool {
+    match mode {
+        .Some(m) => match m { WdMode.Headroom => true, WdMode.Full => true, _ => false },
+        .None => true,
+    }
+}
+
+pub fn wd_switchboard_mode_wants_rtk(mode: Option<WdMode>) -> bool {
+    match mode {
+        .Some(m) => match m { WdMode.Rtk => true, WdMode.Full => true, _ => false },
+        .None => true,
+    }
+}
+
+pub fn wd_ensure_doctor_client_repair_verified(client_id: str, verified: bool, failures: Vec<str>) -> Option<str> {
+    if verified { return .None }
+    let details = if failures.len() == 0u64 { "post-repair verification returned no passing evidence".clone() } else { wd_join(failures, "; ") }
+    .Some("${client_id} repair applied but verification still failed: ${details}")
+}
+pub fn wd_doctor_repair_action_restores_headroom(action: str) -> bool {
+    if action == "repair_runtime" || action == "repair_client_setups" || action == "repair_codex_setup" || action == "repair_all" {
+        return true
+    }
+    wd_starts_with(action, "repair_client_setup:")
+}
+
+pub fn wd_switchboard_mode_blocks_doctor_repair(mode: Option<WdMode>, action: str) -> bool {
+    let wants_headroom = match mode {
+        .Some(m) => match m { WdMode.Headroom => true, WdMode.Full => true, _ => false },
+        .None => true,
+    }
+    !wants_headroom && wd_doctor_repair_action_restores_headroom(action.clone())
+}
+
+pub fn wd_optional_tool_needs_repair(receipt_exists: bool, enabled: bool, healthy: bool) -> bool {
+    receipt_exists && enabled && !healthy
+}
+
+pub fn wd_infer_switchboard_mode(rt: WdRuntime, enabled_client_count: u64) -> (WdMode, bool, bool) {
+    let rtk_enabled = rt.rtk_installed && rt.rtk_enabled
+    let headroom_enabled = rt.running && rt.proxy_reachable && !rt.paused && enabled_client_count > 0u64
+    let mode = if headroom_enabled && rtk_enabled { WdMode.Full }
+        else if headroom_enabled { WdMode.Headroom }
+        else if rtk_enabled { WdMode.Rtk }
+        else { WdMode.Off }
+    (mode, rtk_enabled, headroom_enabled)
+}
+
+pub fn wd_off_mode_violations(rt: WdRuntime, enabled_client_count: u64) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if rt.running || rt.proxy_reachable { v.push("Headroom engine is still reachable".clone()) }
+    if enabled_client_count > 0u64 { v.push("managed clients are still routed".clone()) }
+    if rt.rtk_installed && rt.rtk_enabled { v.push("RTK is still enabled".clone()) }
+    v
+}
+
+pub fn wd_push_off_mode_issue(move issues: Vec<WdIssue>, rt: WdRuntime, enabled_client_count: u64) -> Vec<WdIssue> {
+    let violations = wd_off_mode_violations(rt, enabled_client_count)
+    if violations.len() == 0u64 { return issues }
+    let joined = wd_join(violations, ", ")
+    let body = "Off mode requested, but ${joined}. Disable routing or restart affected shells, then run Doctor again."
+    issues.push(wd_issue("off_mode_not_clean".clone(), "Off mode still has active routing evidence".clone(), body, WdSeverity.Warning, .Some("verify_off_mode".clone())))
+    issues
+}
+
+pub fn wd_exact_cache_recommended_issue(desired_mode: WdMode, rt: WdRuntime, enabled: bool) -> Option<WdIssue> {
+    if enabled { return .None }
+    let wanted = match desired_mode { WdMode.Full => true, WdMode.Headroom => true, _ => false }
+    if !wanted { return .None }
+    if !rt.proxy_reachable { return .None }
+    .Some(wd_issue(
+        "exact_cache_recommended".clone(),
+        "Exact Response Cache is eligible but disabled".clone(),
+        "Full or Headroom mode is healthy enough to recommend the Exact Response Cache. Enable it from Add-ons or Doctor; exact response-cache hits remain separate from compression savings.".clone(),
+        WdSeverity.Warning,
+        .Some("enable_semantic_cache".clone()),
+    ))
+}
+
+pub fn wd_repo_intelligence_saved_paths_missing(summary: WdRepoSummary) -> bool needs { std.sys.Fs } {
+    let meta = match summary.index_metadata.clone() {
+        .Some(m) => m,
+        .None => return false,
+    }
+    if meta.file_fingerprints.len() == 0u64 { return false }
+    let all_missing = true
+    let i: u64 = 0
+    loop {
+        if i >= meta.file_fingerprints.len() { break }
+        let p = wd_joinp(summary.repo_root.clone(), meta.file_fingerprints[i].clone())
+        if wd_path_exists(p) { all_missing = false }
+        i += 1
+    }
+    all_missing
+}
+
+pub fn wd_repo_intelligence_issue(summary: WdRepoSummary, now_ns: i64) -> Option<WdIssue> needs { std.sys.Fs } {
+    if !wd_is_dir(summary.repo_root.clone()) {
+        let body = "The last indexed repo path is no longer available: ${summary.repo_root}. Repair will clear this saved index; then re-index an available local repository from the Repo Intelligence add-on card."
+        return .Some(wd_issue("repo_intelligence_repo_missing".clone(), "Repo Intelligence index points to a missing folder".clone(), body, WdSeverity.Warning, .Some("clear_repo_intelligence_index".clone())))
+    }
+    if wd_repo_intelligence_saved_paths_missing(summary.clone()) {
+        let body = "The saved Repo Intelligence file map no longer matches files under ${summary.repo_root}. The repo may have moved, been replaced, or been cleaned. Repair will clear this saved index; then re-index the current local repository before copying packs or agent handoffs."
+        return .Some(wd_issue("repo_intelligence_repo_moved".clone(), "Repo Intelligence index no longer matches this folder".clone(), body, WdSeverity.Warning, .Some("clear_repo_intelligence_index".clone())))
+    }
+    let meta = summary.index_metadata.clone()
+    let index_health = match meta.clone() {
+        .None => "metadata_missing".clone(),
+        .Some(m) => m.cache_state.clone(),
+    }
+    let parser_health = match meta.clone() {
+        .None => "unavailable".clone(),
+        .Some(m) => { if m.parser_version == "tree-sitter-graph-v2" { "current".clone() } else { "version_mismatch".clone() } },
+    }
+    let indexer_health = match summary.indexer_version.clone() {
+        .Some(v) => { if v == "path-graph-v13" { "current".clone() } else { "version_mismatch".clone() } },
+        .None => "version_mismatch".clone(),
+    }
+    if parser_health == "version_mismatch" || index_health == "metadata_missing" || indexer_health == "version_mismatch" {
+        let body = "The saved Repo Intelligence index for ${summary.repo_root} reports index health '${index_health}', parser health '${parser_health}', and indexer health '${indexer_health}'. Repair will clear this saved index; then re-index the current local repository so Doctor and agent handoffs use the current parser/index contract."
+        return .Some(wd_issue("repo_intelligence_index_health".clone(), "Repo Intelligence parser/index health needs refresh".clone(), body, WdSeverity.Warning, .Some("clear_repo_intelligence_index".clone())))
+    }
+    let stale = wd_rfc3339_days_old(summary.indexed_at.clone(), now_ns) >= 7i64
+    if stale {
+        let body = "The last Repo Intelligence index for ${summary.repo_root} is more than 7 days old. Repair will clear the stale saved index; then re-index it before relying on context packs for agent handoff."
+        return .Some(wd_issue("repo_intelligence_stale".clone(), "Repo Intelligence index is stale".clone(), body, WdSeverity.Warning, .Some("clear_repo_intelligence_index".clone())))
+    }
+    .None
+}
+
+pub fn wd_repo_memory_mcp_issue(rt: WdRuntime) -> Option<WdIssue> {
+    match rt.repo_memory_mcp_configured {
+        .Some(false) => {
+            let body = match rt.repo_memory_mcp_error.clone() {
+                .Some(e) => e,
+                .None => "Repo Memory MCP is required before supported agents can request read-only Repo Intelligence packs through MCP. Repair will install the app-managed read-only repo-memory server, then run the start/smoke check before marking it active.".clone(),
+            }
+            return .Some(wd_issue("repo_memory_mcp_not_configured".clone(), "Repo Memory MCP is not configured".clone(), body, WdSeverity.Warning, .Some("install_repo_memory_mcp".clone())))
+        }
+        _ => {}
+    }
+    let st = rt.repo_memory_mcp_supervision_status.clone()
+    if st == "smoke_failed" {
+        return .Some(wd_issue("repo_memory_mcp_smoke_failed".clone(), "Repo Memory MCP smoke check failed".clone(), "Repo Memory MCP is configured, but the read-only smoke check failed. Repair will reinstall the app-managed descriptor, start the MCP session, and re-run the smoke contract before supported agents rely on repo context.".clone(), WdSeverity.Warning, .Some("install_repo_memory_mcp".clone())))
+    }
+    if st == "stale_config" {
+        return .Some(wd_issue("repo_memory_mcp_stale_config".clone(), "Repo Memory MCP config is stale".clone(), "Repo Memory MCP was marked active, but the app-managed MCP descriptor is missing or unsafe. Repair will restore the read-only descriptor and re-run the start/smoke check.".clone(), WdSeverity.Warning, .Some("install_repo_memory_mcp".clone())))
+    }
+    if st == "service_unhealthy" {
+        return .Some(wd_issue("repo_memory_mcp_service_unhealthy".clone(), "Repo Memory MCP service is unhealthy".clone(), "Repo Memory MCP is configured, but the current descriptor, script, or Node runtime evidence is not healthy. Repair will restore the app-managed read-only descriptor and re-run the start/smoke check.".clone(), WdSeverity.Warning, .Some("install_repo_memory_mcp".clone())))
+    }
+    if st == "restart_required" || st == "unknown_active" || st == "active" || st == "relaunch_pending" {
+        let body = if st == "relaunch_pending" {
+            "Repo Memory MCP was active before this app relaunch. Switchboard is re-running the read-only smoke check before agents consume repo-memory tools.".clone()
+        } else {
+            "Repo Memory MCP has active session state without current app-process smoke proof. Repair will run the app-managed Prepare MCP flow before agents consume repo-memory tools.".clone()
+        }
+        return .Some(wd_issue("repo_memory_mcp_needs_verification".clone(), "Repo Memory MCP needs verification".clone(), body, WdSeverity.Warning, .Some("install_repo_memory_mcp".clone())))
+    }
+    if st == "relaunch_failed" {
+        return .Some(wd_issue("repo_memory_mcp_relaunch_failed".clone(), "Repo Memory MCP failed relaunch verification".clone(), "Repo Memory MCP was active before relaunch, but the read-only smoke check failed in this app session. Repair will restore the app-managed descriptor and re-run Prepare MCP before agent handoffs.".clone(), WdSeverity.Warning, .Some("install_repo_memory_mcp".clone())))
+    }
+    .None
+}
+
+pub fn wd_codex_routing_issue(connectors: Vec<WdConnector>, desired_mode: WdMode, provider_block_matches: bool) -> Option<WdIssue> {
+    let wanted = match desired_mode { WdMode.Full => true, WdMode.Headroom => true, _ => false }
+    if !wanted { return .None }
+    let codex_opt: Option<WdConnector> = .None
+    let i: u64 = 0
+    loop {
+        if i >= connectors.len() { break }
+        if connectors[i].client_id == "codex" { codex_opt = .Some(connectors[i].clone()); break }
+        i += 1
+    }
+    let codex = match codex_opt { .Some(c) => c, .None => return .None }
+    if !codex.installed { return .None }
+    if codex.verified && provider_block_matches { return .None }
+    let body = if codex.enabled {
+        "Codex routing is repair ready: its model provider, shell export, or proxy URL no longer matches the managed Headroom setup. This can cause direct routing, empty model-provider errors, or unsupported-model errors. Repair will re-apply the reversible Codex setup and verify the managed provider evidence.".clone()
+    } else {
+        "Codex routing is repair ready: Codex is detected on this Mac, but Switchboard has not applied its reversible managed setup. Repair will add the reversible OPENAI_BASE_URL shell export and Headroom-managed provider block, then verify the setup.".clone()
+    }
+    .Some(wd_issue("codex_provider_mismatch".clone(), "Codex routing config needs repair".clone(), body, WdSeverity.Warning, .Some("repair_codex_setup".clone())))
+}
+
+pub fn wd_unrouted_managed_connector_issues(connectors: Vec<WdConnector>, desired_mode: WdMode) -> Vec<WdIssue> {
+    let out: Vec<WdIssue> = Vec.new<WdIssue>()
+    let wanted = match desired_mode { WdMode.Full => true, WdMode.Headroom => true, _ => false }
+    if !wanted { return out }
+    let i: u64 = 0
+    loop {
+        if i >= connectors.len() { break }
+        let c = connectors[i].clone()
+        if c.client_id != "codex" && c.installed && !c.enabled && c.support_status == "managed" {
+            let id = "${c.client_id}_routing_not_configured"
+            let title = "${c.name} routing is repair ready"
+            let body = "${c.name} is installed on this Mac, but Switchboard has not applied its reversible managed routing setup. Repair will re-apply this managed client setup, preserve user-owned config outside Switchboard markers, and verify routing evidence."
+            out.push(wd_issue(id, title, body, WdSeverity.Warning, .Some("repair_client_setup:${c.client_id}")))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_unverified_managed_connector_issues(connectors: Vec<WdConnector>) -> Vec<WdIssue> {
+    let out: Vec<WdIssue> = Vec.new<WdIssue>()
+    let i: u64 = 0
+    loop {
+        if i >= connectors.len() { break }
+        let c = connectors[i].clone()
+        if c.enabled && !c.verified && c.client_id != "codex" && c.support_status == "managed" {
+            let id = "${c.client_id}_routing_config_mismatch"
+            let title = "${c.name} routing config needs repair"
+            let body = "${c.name} is marked as connected, but its managed routing config no longer verifies. Repair will re-apply the reversible managed setup and preserve user-owned config outside Switchboard markers."
+            out.push(wd_issue(id, title, body, WdSeverity.Warning, .Some("repair_client_setup:${c.client_id}")))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_planned_connector_body(connectors: Vec<WdConnector>) -> str {
+    let names_v: Vec<str> = Vec.new<str>()
+    let sources: Vec<str> = Vec.new<str>()
+    let locations: Vec<str> = Vec.new<str>()
+    let evidence: Vec<str> = Vec.new<str>()
+    let gates: Vec<str> = Vec.new<str>()
+    let manual: Vec<str> = Vec.new<str>()
+    let steps: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= connectors.len() { break }
+        let c = connectors[i].clone()
+        names_v.push(c.name.clone())
+        wd_push_take(mut sources, c.detection_sources, 4u64)
+        wd_push_take(mut locations, c.config_locations, 3u64)
+        wd_push_take(mut evidence, c.detection_evidence, 3u64)
+        wd_push_take(mut gates, c.automation_gates, 3u64)
+        wd_push_take(mut manual, c.manual_workflow, 3u64)
+        wd_push_take(mut steps, c.config_creation_steps, 7u64)
+        i += 1
+    }
+    let parts: Vec<str> = Vec.new<str>()
+    let names = wd_join(names_v, ", ")
+    parts.push("${names} detected, but automatic provider routing is not enabled for these tools yet. AI Switchboard can identify them and show setup evidence, while provider/model settings remain manual until backup, verify, rollback, and Off mode cleanup coverage is promoted.".clone())
+    if sources.len() > 0u64 {
+        let sl = wd_join(sources, ", ")
+        parts.push("Backend checks: ${sl}.".clone())
+    }
+    if locations.len() > 0u64 {
+        let ll = wd_join(locations, ", ")
+        parts.push("Config locations watched: ${ll}.".clone())
+    }
+    if evidence.len() > 0u64 {
+        let el = wd_join(evidence, " | ")
+        parts.push("Detection evidence: ${el}.".clone())
+    }
+    if manual.len() > 0u64 {
+        let ml = wd_join(manual, " | ")
+        parts.push("Manual workflow: ${ml}.".clone())
+    }
+    if gates.len() > 0u64 || steps.len() > 0u64 {
+        parts.push("Why setup is gated: Switchboard must first prove exact backups, consented apply, Doctor verification, safe rollback, and Off mode cleanup for these native settings.".clone())
+    }
+    parts.push("Safe today: use RTK-only mode or Repo Intelligence packs; review provider and model settings manually.".clone())
+    wd_join(parts, " ")
+}
+
+pub fn wd_normalized_repair_all_actions(report: WdReport) -> Vec<str> {
+    let has_all_client_repair = false
+    let k: u64 = 0
+    loop {
+        if k >= report.issues.len() { break }
+        match report.issues[k].repair_action.clone() {
+            .Some(a) => { if a == "repair_client_setups" { has_all_client_repair = true } }
+            .None => {}
+        }
+        k += 1
+    }
+    let actions: Vec<str> = Vec.new<str>()
+    let client_ids: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= report.issues.len() { break }
+        match report.issues[i].repair_action.clone() {
+            .None => {}
+            .Some(action) => {
+                if action != "verify_off_mode" {
+                    let skip = false
+                    if wd_starts_with(action.clone(), "repair_client_setup:") {
+                        if has_all_client_repair {
+                            skip = true
+                        } else {
+                            let cid = action.replace("repair_client_setup:", "")
+                            if client_ids.contains(cid.clone()) {
+                                skip = true
+                            } else {
+                                client_ids.push(cid)
+                            }
+                        }
+                    }
+                    if !skip {
+                        if actions.contains(action.clone()) { skip = true }
+                    }
+                    if !skip { actions.push(action) }
+                }
+            }
+        }
+        i += 1
+    }
+    actions
+}
+
+pub fn wd_summarize_repair_all_failures(failures: Vec<str>) -> Option<str> {
+    if failures.len() == 0u64 { return .None }
+    let joined = wd_join(failures, " | ")
+    .Some("repair_all completed with failures: ${joined}")
+}
+
+pub fn wd_summarize_managed_client_repair_batch(repaired: u64, failures: Vec<str>) -> Option<str> {
+    if repaired == 0u64 && failures.len() == 0u64 {
+        return .Some("no installed supported clients found to repair".clone())
+    }
+    if failures.len() == 0u64 { return .None }
+    let prefix = if repaired == 0u64 {
+        "managed client repair failed".clone()
+    } else {
+        "repaired ${repaired} managed client(s), but some repairs failed"
+    }
+    let joined = wd_join(failures, " | ")
+    .Some("${prefix}: ${joined}")
+}
+
+// ---- report builder ----
+
+pub fn wd_connector_count_managed(connectors: Vec<WdConnector>, want_enabled: bool, want_installed: bool) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= connectors.len() { break }
+        let c = connectors[i].clone()
+        if c.support_status == "managed" {
+            let ok_en = !want_enabled || c.enabled
+            let ok_in = !want_installed || c.installed
+            if ok_en && ok_in { n += 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn wd_build_doctor_report(input: WdDoctorInput, now_ns: i64, linux_issues: Vec<WdIssue>) -> WdReport needs { std.sys.Fs } {
+    let rt = input.runtime
+    let issues: Vec<WdIssue> = Vec.new<WdIssue>()
+    match input.provider_auth_error.clone() {
+        .Some(e) => {
+            if e == "provider_auth_scope_missing" {
+                issues.push(wd_issue("provider_auth_scope_missing".clone(), "Provider authorization is missing Responses: Write".clone(), "The upstream provider rejected a Codex Responses request because the active credential or its organization/project authorization is missing api.responses.write. This is not a token-compression failure. Use a project key with Responses: Write or ChatGPT/Codex OAuth; Switchboard will not read, print, or change your secret.".clone(), WdSeverity.Error, .None))
+            }
+        }
+        .None => {}
+    }
+    if input.caveman_receipt_exists {
+        match input.caveman_guidance_matches {
+            .Some(false) => {
+                let body = "Caveman is installed at `${input.caveman_level}`, but the managed Claude/Codex guidance does not match that profile. Use the Addons Caveman level control or Doctor repair before relying on Compact Chinese or Caveman savings in this session."
+                issues.push(wd_issue("caveman_profile_mismatch".clone(), "Caveman profile is not active in agent guidance".clone(), body, WdSeverity.Warning, .Some("set_caveman_level".clone())))
+            }
+            .None => {
+                let body = "Caveman is installed, but Switchboard could not verify the managed Claude/Codex guidance: ${input.caveman_level}"
+                issues.push(wd_issue("caveman_profile_check_failed".clone(), "Caveman profile could not be verified".clone(), body, WdSeverity.Warning, .Some("set_caveman_level".clone())))
+            }
+            .Some(true) => {}
+        }
+    }
+    let connectors = input.connectors
+    let enabled_clients = wd_connector_count_managed(connectors.clone(), true, false)
+    let installed_clients = wd_connector_count_managed(connectors.clone(), false, true)
+    let planned_installed: Vec<WdConnector> = Vec.new<WdConnector>()
+    let pi: u64 = 0
+    loop {
+        if pi >= connectors.len() { break }
+        let c = connectors[pi].clone()
+        if c.installed && c.support_status == "planned" { planned_installed.push(c) }
+        pi += 1
+    }
+    let inf = wd_infer_switchboard_mode(rt.clone(), enabled_clients)
+    let inferred_mode = inf.0
+    let desired_mode = match input.desired_mode { .Some(m) => m, .None => inferred_mode }
+
+    match desired_mode {
+        WdMode.Off => { issues = wd_push_off_mode_issue(issues, rt.clone(), enabled_clients) }
+        _ => {}
+    }
+    match wd_repo_memory_mcp_issue(rt.clone()) {
+        .Some(issue) => issues.push(issue),
+        .None => {}
+    }
+    match input.upstream_issue.clone() {
+        .Some(u) => issues.push(wd_issue(u.id, u.title, u.body, WdSeverity.Error, .None)),
+        .None => {}
+    }
+    let enabled_managed_clients = wd_connector_count_managed(connectors.clone(), true, false)
+    match input.byok_issue.clone() {
+        .Some(u) => { let _ = enabled_managed_clients; issues.push(wd_issue(u.id, u.title, u.body, WdSeverity.Warning, .None)) }
+        .None => {}
+    }
+    match wd_exact_cache_recommended_issue(desired_mode, rt.clone(), input.semantic_cache_enabled) {
+        .Some(issue) => issues.push(issue),
+        .None => {}
+    }
+    let modes_differ = !wd_mode_eq(desired_mode, inferred_mode)
+    if modes_differ {
+        let body = "${wd_mode_label(desired_mode)} is requested, but ${wd_mode_label(inferred_mode)} is active. Doctor lists missing local pieces below; repair managed connector items, then keep only retained connector native-routing gates manual until their backup, verify, rollback, and Off cleanup evidence is promoted."
+        issues.push(wd_issue("switchboard_mode_degraded".clone(), "Requested optimization is degraded".clone(), body, WdSeverity.Warning, .None))
+    }
+    let wants_headroom = match desired_mode { WdMode.Full => true, WdMode.Headroom => true, _ => false }
+    if wants_headroom && rt.installed && (!rt.running || !rt.proxy_reachable || rt.auto_paused) {
+        let body = match rt.startup_error_hint.clone() {
+            .Some(h) => h,
+            .None => match rt.startup_error.clone() {
+                .Some(e) => e,
+                .None => "The local proxy is not answering. Repair will restart the Headroom runtime and refresh switchboard status.".clone(),
+            },
+        }
+        issues.push(wd_issue("headroom_runtime_unreachable".clone(), "Headroom runtime is not reachable".clone(), body, WdSeverity.Error, .Some("repair_runtime".clone())))
+    }
+    if input.codex_direct_bypass && wants_headroom {
+        issues.push(wd_issue("codex_direct_bypass".clone(), "Codex is in fallback direct routing".clone(), "Codex is using direct routing after a fallback bypass. Oversized Codex turns now auto-route before Headroom refusal; reset this only after confirming the conversation is compact enough for optimized routing.".clone(), WdSeverity.Warning, .Some("reset_codex_bypass".clone())))
+    }
+    if rt.proxy_reachable && (rt.proxy_auth_status == "loopback_validated_unauthenticated" || rt.proxy_auth_status == "session_token_enforced") {
+        let (title, body) = if rt.proxy_auth_status == "session_token_enforced" {
+            ("Proxy session auth is enforced but unvalidated".clone(),
+             "The local proxy on ${rt.proxy_bind_address} requires `x-headroom-session-token`, but no validated requests have arrived yet. Managed clients still default to advisory mode; enable shims or disable enforcement until clients send the session header.".clone())
+        } else {
+            ("Proxy is loopback-only, not authenticated".clone(),
+             "The local proxy is bound to ${rt.proxy_bind_address} and rejects browser Origin/non-loopback Host requests, but managed clients do not yet send a per-session auth token. Treat localhost as local-process trust, not a security boundary.".clone())
+        }
+        issues.push(wd_issue("proxy_loopback_unauthenticated".clone(), title, body, WdSeverity.Warning, .None))
+    }
+    let kompress = match rt.kompress_enabled { .Some(true) => true, _ => false }
+    if wants_headroom && rt.running && rt.proxy_reachable && !kompress {
+        issues.push(wd_issue("headroom_native_compressor_unavailable".clone(), "Headroom native ML compressor is not enabled".clone(), "Headroom is reachable, but its native Kompress compressor has not reported as enabled. Provider routing remains live; Doctor recommends repairing or prefetching the managed runtime before treating native ML savings as measured.".clone(), WdSeverity.Warning, .Some("repair_runtime".clone())))
+    }
+    match wd_codex_routing_issue(connectors.clone(), desired_mode, input.codex_provider_block_matches) {
+        .Some(issue) => issues.push(issue),
+        .None => {}
+    }
+    let unrouted = wd_unrouted_managed_connector_issues(connectors.clone(), desired_mode)
+    wd_extend_issues(mut issues, unrouted)
+    let codex_enabled = wd_connector_enabled(connectors.clone(), "codex")
+    if codex_enabled && wants_headroom && !input.retagging_enabled {
+        issues.push(wd_issue("codex_thread_retagging_opt_in_required".clone(), "Codex history retagging needs consent".clone(), "Codex is routed through Headroom, but Switchboard will not edit Codex SQLite history until retagging is explicitly enabled. History may appear split between native and Headroom providers; enable retagging only after reviewing the backup and restore notes.".clone(), WdSeverity.Warning, .None))
+    }
+    let unverified = wd_unverified_managed_connector_issues(connectors.clone())
+    wd_extend_issues(mut issues, unverified)
+    if planned_installed.len() > 0u64 {
+        let body = wd_planned_connector_body(planned_installed.clone())
+        issues.push(wd_issue("planned_connectors_detected".clone(), "Gated coding tools detected".clone(), body, WdSeverity.Warning, .None))
+    }
+    if wants_headroom && enabled_clients == 0u64 && installed_clients == 0u64 {
+        issues.push(wd_issue("no_headroom_clients".clone(), "No clients are routed through Headroom".clone(), "No supported coding clients were detected yet. Install or open Codex, Claude Code, or a supported editor, then return to connect it.".clone(), WdSeverity.Warning, .None))
+    }
+    if input.repo_corrupt {
+        issues.push(wd_issue("repo_intelligence_storage_corrupt".clone(), "Repo Intelligence index cannot be read".clone(), "The saved Repo Intelligence index could not be parsed or read: corrupt summary. Repair will clear the saved index; then re-index a local repository before copying packs or agent handoffs.".clone(), WdSeverity.Warning, .Some("clear_repo_intelligence_index".clone())))
+    } else {
+        match input.repo_summary.clone() {
+            .Some(summary) => {
+                match wd_repo_intelligence_issue(summary, now_ns) {
+                    .Some(issue) => issues.push(issue),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let wants_rtk = match desired_mode { WdMode.Full => true, WdMode.Rtk => true, _ => false }
+    if wants_rtk && (!rt.rtk_installed || !rt.rtk_enabled) {
+        let body = if rt.rtk_installed {
+            "RTK is installed but turned off. Repair will enable local RTK shell compression.".clone()
+        } else {
+            "RTK is required for the requested switchboard mode. Repair will install RTK into Headroom-managed storage and enable local shell compression.".clone()
+        }
+        issues.push(wd_issue("rtk_not_active".clone(), "RTK is not active".clone(), body, WdSeverity.Warning, .Some("repair_rtk_runtime".clone())))
+    }
+    if wants_rtk && rt.rtk_installed && rt.rtk_enabled && (!rt.rtk_path_configured || !rt.rtk_hook_configured) {
+        issues.push(wd_issue("rtk_integration_incomplete".clone(), "RTK integration is incomplete".clone(), "RTK is enabled, but its shell PATH export or Claude Code hook is missing. Repair will re-apply the local RTK integration.".clone(), WdSeverity.Warning, .Some("repair_rtk_integrations".clone())))
+    }
+    let caveman_tool_needs = wd_tool_needs_repair(input.tools.clone(), "caveman")
+    let caveman_enabled = wd_tool_enabled(input.tools.clone(), "caveman")
+    let caveman_matches = match input.caveman_guidance_matches { .Some(b) => b, .None => false }
+    let caveman_drifted = input.caveman_receipt_exists && caveman_enabled && !caveman_matches
+    if caveman_tool_needs || caveman_drifted {
+        issues.push(wd_issue("caveman_guidance_inactive".clone(), "Caveman guidance is not active".clone(), "Caveman should keep a managed guidance block in Claude Code and Codex instruction files. Repair will recreate its local receipt and rewrite the Switchboard-owned guidance block.".clone(), WdSeverity.Warning, .Some("repair_caveman_guidance".clone())))
+    }
+    let ponytail_tool = wd_tool_find(input.tools.clone(), "ponytail")
+    let ponytail_needs = match ponytail_tool {
+        .Some(t) => wd_optional_tool_needs_repair(input.ponytail_receipt_exists, t.enabled, t.healthy),
+        .None => false,
+    }
+    if ponytail_needs {
+        issues.push(wd_issue("ponytail_plugin_inactive".clone(), "Ponytail bundled guidance is not active".clone(), "Ponytail should have an exact Switchboard-managed guidance block in each configured Claude Code or Codex instruction file. Repair revalidates the bundle and restores missing receipt-owned blocks for configured clients; changed blocks are preserved and reported.".clone(), WdSeverity.Warning, .Some("repair_ponytail_plugin".clone())))
+    }
+    if rt.paused && !rt.auto_paused && wants_headroom {
+        issues.push(wd_issue("headroom_paused".clone(), "Headroom engine is paused".clone(), "The proxy is intentionally off. Use Full optimization or Headroom only to restart routing through the Headroom engine.".clone(), WdSeverity.Warning, .None))
+    }
+    wd_extend_issues(mut issues, linux_issues)
+    return wd_doctor_finalize(issues)
+}
+
+pub fn wd_doctor_finalize(move issues: Vec<WdIssue>) -> WdReport {
+    let has_error = false
+    let i: u64 = 0
+    loop {
+        if i >= issues.len() { break }
+        match issues[i].severity {
+            WdSeverity.Error => { has_error = true }
+            _ => {}
+        }
+        i += 1
+    }
+    let status = if has_error { WdSeverity.Error } else if issues.len() == 0u64 { WdSeverity.Ok } else { WdSeverity.Warning }
+    let summary = match status {
+        WdSeverity.Ok => "No switchboard issues detected. Headroom and RTK look ready for normal use.".clone(),
+        WdSeverity.Warning => "Doctor found switchboard items that may need attention.".clone(),
+        WdSeverity.Error => "Doctor found a blocking switchboard issue.".clone(),
+    }
+    WdReport { status: status, summary: summary, issues: issues }
+}
+
+pub fn wd_doctor_report_json(report: WdReport) -> str {
+    let items: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= report.issues.len() { break }
+        let it = report.issues[i].clone()
+        let action = match it.repair_action.clone() {
+            .Some(a) => WdJVal.Str(a),
+            .None => WdJVal.Null,
+        }
+        let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+        wd_jm_push(mut ms, "id", WdJVal.Str(it.id.clone()))
+        wd_jm_push(mut ms, "title", WdJVal.Str(it.title.clone()))
+        wd_jm_push(mut ms, "body", WdJVal.Str(it.body.clone()))
+        wd_jm_push(mut ms, "severity", WdJVal.Str(wd_severity_snake(it.severity)))
+        wd_jm_push(mut ms, "repairAction", action)
+        items.push(WdJVal.Obj(ms))
+        i += 1
+    }
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "status", WdJVal.Str(wd_severity_snake(report.status)))
+    wd_jm_push(mut root, "summary", WdJVal.Str(report.summary.clone()))
+    wd_jm_push(mut root, "issues", WdJVal.Arr(items))
+    wd_jpretty(WdJVal.Obj(root))
+}
+
+pub fn wd_issue_list_json(report: WdReport) -> str {
+    let items: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= report.issues.len() { break }
+        let it = report.issues[i].clone()
+        let action = match it.repair_action.clone() { .Some(a) => WdJVal.Str(a), .None => WdJVal.Null }
+        let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+        wd_jm_push(mut ms, "id", WdJVal.Str(it.id.clone()))
+        wd_jm_push(mut ms, "title", WdJVal.Str(it.title.clone()))
+        wd_jm_push(mut ms, "body", WdJVal.Str(it.body.clone()))
+        wd_jm_push(mut ms, "severity", WdJVal.Str(wd_severity_snake(it.severity)))
+        wd_jm_push(mut ms, "repairAction", action)
+        items.push(WdJVal.Obj(ms))
+        i += 1
+    }
+    wd_jpretty(WdJVal.Arr(items))
+}
+
+// ---- Linux platform checks ----
+
+pub fn wd_parse_desktop_exec_path(contents: str) -> Option<str> {
+    let lines = contents.lines()
+    let found: Option<str> = .None
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        let line = lines[i].trim()
+        if wd_starts_with(line.clone(), "Exec=") {
+            found = .Some(line.replace("Exec=", ""))
+            break
+        }
+        i += 1
+    }
+    match found {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.len() == 0u64 { return .None }
+            let exe = if wd_starts_with(trimmed.clone(), "\"") {
+                let rest = trimmed[1..trimmed.len()]
+                match wd_find_opt(rest.clone(), "\"") {
+                    .Some(idx) => rest[0..idx].clone(),
+                    .None => rest.clone(),
+                }
+            } else {
+                match wd_find_opt(trimmed.clone(), " ") {
+                    .Some(idx) => trimmed[0..idx].clone(),
+                    .None => trimmed.clone(),
+                }
+            }
+            if exe.len() == 0u64 { .None } else { .Some(exe) }
+        }
+    }
+}
+
+pub fn wd_command_in_dirs(name: str, dirs: Vec<str>) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let i: u64 = 0
+    loop {
+        if i >= dirs.len() { break }
+        let cand = wd_joinp(dirs[i].clone(), name.clone())
+        if wd_is_exec_file(cand) { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_command_on_path(name: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.Fs } {
+    let dirs: Vec<str> = Vec.new<str>()
+    match wd_env_opt("PATH") {
+        .Some(pathv) => {
+            let parts = pathv.split(":")
+            let i: u64 = 0
+            loop {
+                if i >= parts.len() { break }
+                if parts[i].len() > 0u64 { dirs.push(parts[i].clone()) }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    dirs.push(wd_joinp(wd_joinp(wd_home_dir(), ".local"), "bin"))
+    dirs.push("/usr/local/bin".clone())
+    dirs.push("/usr/bin".clone())
+    dirs.push("/bin".clone())
+    dirs.push("/snap/bin".clone())
+    wd_command_in_dirs(name, dirs)
+}
+
+pub fn wd_linux_autostart_entry_path() -> Option<str> needs { std.sys.Env } {
+    let config_home = match wd_env_nonempty("XDG_CONFIG_HOME") {
+        .Some(v) => v,
+        .None => wd_joinp(wd_home_dir(), ".config"),
+    }
+    .Some(wd_joinp(wd_joinp(config_home, "autostart"), "ai-switchboard.desktop"))
+}
+
+pub fn wd_linux_platform_issues() -> Vec<WdIssue> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let issues: Vec<WdIssue> = Vec.new<WdIssue>()
+    let opener_found = false
+    if wd_command_on_path("xdg-open".clone()) { opener_found = true }
+    if wd_command_on_path("gio".clone()) { opener_found = true }
+    if wd_command_on_path("kde-open5".clone()) { opener_found = true }
+    if wd_command_on_path("wslview".clone()) { opener_found = true }
+    if !opener_found {
+        issues.push(wd_issue("linux_xdg_open_missing".clone(), "No external opener found (xdg-open)".clone(), "Switchboard uses xdg-open (or gio/kde-open5) to open the Headroom dashboard and local paths. Install the xdg-utils package so dashboard and folder buttons work.".clone(), WdSeverity.Warning, .None))
+    }
+    match wd_linux_autostart_entry_path() {
+        .Some(entry) => {
+            if wd_path_exists(entry.clone()) {
+                let contents = wd_read_text(entry.clone()) ?? ""
+                match wd_parse_desktop_exec_path(contents) {
+                    .Some(exec_path) => {
+                        if !wd_path_exists(exec_path.clone()) {
+                            let body = "${entry} starts ${exec_path} at login, but that file no longer exists (an AppImage may have been moved or replaced). Toggle Launch at login off and on again, or disable autostart and re-enable it from the installed app."
+                            issues.push(wd_issue("linux_autostart_stale".clone(), "Autostart entry points to a missing executable".clone(), body, WdSeverity.Warning, .None))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    issues
+}
+
+// ---- helper utilities (doctor) ----
+
+pub fn wd_starts_with(s: str, prefix: str) -> bool {
+    wd_starts_at(s, 0, prefix)
+}
+
+pub fn wd_mode_eq(a: WdMode, b: WdMode) -> bool {
+    wd_mode_snake(a) == wd_mode_snake(b)
+}
+
+pub fn wd_join(xs: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        if i > 0u64 { out.push_str(sep.clone()) }
+        out.push_str(xs[i].clone())
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn wd_push_take(mut out: Vec<str>, xs: Vec<str>, cap: u64) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        if out.len() >= cap { break }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    true
+}
+
+pub fn wd_extend_issues(mut out: Vec<WdIssue>, xs: Vec<WdIssue>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    true
+}
+
+pub fn wd_connector_enabled(connectors: Vec<WdConnector>, id: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= connectors.len() { break }
+        if connectors[i].client_id == id && connectors[i].enabled { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_tool_find(tools: Vec<WdTool>, id: str) -> Option<WdTool> {
+    let i: u64 = 0
+    loop {
+        if i >= tools.len() { break }
+        if tools[i].id == id { return .Some(tools[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_tool_needs_repair(tools: Vec<WdTool>, id: str) -> bool {
+    match wd_tool_find(tools, id) {
+        .Some(t) => !t.enabled || !t.healthy,
+        .None => false,
+    }
+}
+
+pub fn wd_tool_enabled(tools: Vec<WdTool>, id: str) -> bool {
+    match wd_tool_find(tools, id) {
+        .Some(t) => t.enabled,
+        .None => false,
+    }
+}
+
+pub fn wd_clone_connector(move c: WdConnector) -> WdConnector {
+    c
+}
+
+pub fn wd_clone_tool(move t: WdTool) -> WdTool { t }
+
+pub fn wd_clone_issue(move i: WdIssue) -> WdIssue {
+    WdIssue { id: i.id.clone(), title: i.title.clone(), body: i.body.clone(), severity: i.severity, repair_action: i.repair_action }
+}
+
+pub fn wd_jm_push(mut ms: Vec<WdJMember>, key: str, move val: WdJVal) -> bool {
+    ms.push(move WdJMember { key: key.clone(), val: val })
+    true
+}
+
+pub fn wd_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(p.clone())?; true } catch { e => false }
+}
+
+pub fn wd_is_exec_file(p: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    // std.fs metadata mode via libc stat would be heavier; check exists and not dir
+    // plus executable bits through stat when available.
+    if !wd_path_exists(p.clone()) { return false }
+    if wd_is_dir(p.clone()) { return false }
+    try {
+        let st = std.os.stat_bytes(std.bytes.of_str(p.clone()).view_of())?
+        (std.sys.stat_mode(st) & 73u16) != 0u16
+    } catch { e => false }
+}
+
+pub fn wd_rfc3339_days_old(s: str, now_ns: i64) -> i64 {
+    let parsed = try { std.time.parse_rfc3339(s.clone())? } catch { e => { return 0i64 } }
+    let diff = now_ns - parsed.ns
+    if diff <= 0i64 { return 0i64 }
+    diff / 86400000000000i64
+}

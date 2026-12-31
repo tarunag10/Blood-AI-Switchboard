@@ -198,12 +198,16 @@ pub fn main() -> u8 {
             ri = ri + 1
         }
         // Desktop headless engine flags, in cli_entry.rs dispatch order.
-        if has_arg(args, "--purge-logs") { return cmd_purge_logs() }
-        if has_arg(args, "--doctor-reset") { return cmd_purge_logs() }
+        if has_arg(args, "--disable-routing") || has_arg(args, "--disable-rtk") || has_arg(args, "--disable-markitdown") || has_arg(args, "--disable-caveman") || has_arg(args, "--uninstall-managed-config") || has_arg(args, "--purge-logs") || has_arg(args, "--doctor-reset") {
+            return wa_main(args)
+        }
         if has_arg(args, "--restore-codex-thread-db-backup") { return cmd_restore_backup(args) }
         if has_arg(args, "--print-compression-engine-info") { return cmd_engine_info() }
         if has_arg(args, "--compress-text") { return cmd_compress_text(args) }
         if has_export_flag(raw) { return run_exports_cli(raw) }
+        if has_arg(args, "--print-token-xray") || has_arg(args, "--semantic-cache-experiment") || has_arg(args, "--exact-cache-inspect") || has_arg(args, "--key-hash") {
+            return wb_main(args)
+        }
         let n = args.len()
         if n == 0 { return emit_outcome(.Usage("a command is required")) }
         let first = args[0].clone()
@@ -231,6 +235,18 @@ pub fn main() -> u8 {
         }
         if first == "optimize" {
             return ri_main(repo_session_args(args, 1))
+        }
+        if first == "gate" || first == "--gate" || first == "--gate-lmcache" || first == "--gate-plugin" || first == "--gate-gateway" || first == "--gate-semantic" {
+            return wc_main(args)
+        }
+        if first == "mcp" || first == "--mcp-print" || first == "--mcp-install" || first == "--mcp-uninstall" || first == "--mcp-verify" || first == "--mcp-registry" {
+            return wc_main(args)
+        }
+        if first == "doctor" || first == "doctor-pure" || first == "rollback" {
+            return wd_main(args)
+        }
+        if first == "insights" || first == "briefing" || first == "savings" || first == "activity" {
+            return we_main(args)
         }
         if first == "router" && n >= 2 && args[1] != "endpoint" && !(n == 3 && args[2] == "plan") {
             return ri_main(repo_session_args(args, 1))

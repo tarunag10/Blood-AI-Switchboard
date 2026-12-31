@@ -1,0 +1,196 @@
+namespace switchboard
+
+// Pure doctor-check evaluation surface used for differential parity with the
+// Rust oracle harness (parity/doctor_oracle) and for scripting.
+
+pub fn wd_eval_json_strs(arr: Vec<WdJVal>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= arr.len() { break }
+        match wd_jstr(arr[i].clone()) {
+            .Some(s) => out.push(s),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_eval_connectors(j: WdJVal) -> Vec<WdConnector> {
+    let out: Vec<WdConnector> = Vec.new<WdConnector>()
+    let arr = wd_jarr(j.clone())
+    let i: u64 = 0
+    loop {
+        if i >= arr.len() { break }
+        out.push(wd_connector_from_json(arr[i].clone()))
+        i += 1
+    }
+    out
+}
+
+pub fn wd_eval_summary(j: WdJVal) -> WdRepoSummary {
+    let idx_ver = wd_jget_str(j.clone(), "indexerVersion".clone())
+    let meta_opt: Option<WdIndexMeta> = match wd_jget(j.clone(), "indexMetadata".clone()) {
+        .Some(WdJVal.Null) => Option<WdIndexMeta>.None,
+        .Some(m) => {
+            let fps: Vec<str> = Vec.new<str>()
+            let arr = wd_jget_arr(m.clone(), "fileFingerprints".clone())
+            let i: u64 = 0
+            loop {
+                if i >= arr.len() { break }
+                match wd_jget_str(arr[i].clone(), "path".clone()) { .Some(p) => fps.push(p), .None => {} }
+                i += 1
+            }
+            Option<WdIndexMeta>.Some(WdIndexMeta {
+                file_fingerprints: fps,
+                cache_state: wd_jget_str(m.clone(), "cacheState".clone()) ?? "new".clone(),
+                parser_version: wd_jget_str(m, "parserVersion".clone()) ?? "".clone(),
+            })
+        }
+        .None => Option<WdIndexMeta>.None,
+    }
+    WdRepoSummary {
+        repo_root: wd_jget_str(j.clone(), "repoRoot".clone()) ?? "".clone(),
+        indexed_at: wd_jget_str(j.clone(), "indexedAt".clone()) ?? "".clone(),
+        indexer_version: idx_ver,
+        index_metadata: meta_opt,
+    }
+}
+
+pub fn wd_eval_issue_json(i: WdIssue) -> str {
+    wd_doctor_report_json(WdReport { status: WdSeverity.Warning, summary: "".clone(), issues: wd_v1_issue(i.clone()) })
+}
+
+fn wd_v1_issue(i: WdIssue) -> Vec<WdIssue> {
+    let v: Vec<WdIssue> = Vec.new<WdIssue>()
+    v.push(i.clone())
+    v
+}
+
+pub fn wd_eval_issue_obj(i: WdIssue) -> WdJVal {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "id", WdJVal.Str(i.id.clone()))
+    wd_jm_push(mut ms, "title", WdJVal.Str(i.title.clone()))
+    wd_jm_push(mut ms, "body", WdJVal.Str(i.body.clone()))
+    wd_jm_push(mut ms, "severity", WdJVal.Str(wd_severity_snake(i.severity)))
+    match i.repair_action.clone() {
+        .Some(a) => wd_jm_push(mut ms, "repairAction", WdJVal.Str(a)),
+        .None => wd_jm_push(mut ms, "repairAction", WdJVal.Null),
+    }
+    WdJVal.Obj(ms)
+}
+
+pub fn wd_eval_issue_or_null(i: Option<WdIssue>) -> str {
+    match i {
+        .Some(x) => wd_jpretty(wd_eval_issue_obj(x)),
+        .None => "null".clone(),
+    }
+}
+
+pub fn wd_eval_issue_list(xs: Vec<WdIssue>) -> str {
+    let arr: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        arr.push(wd_eval_issue_obj(xs[i].clone()))
+        i += 1
+    }
+    wd_jpretty(WdJVal.Arr(arr))
+}
+
+pub fn wd_bool01(b: bool) -> str { if b { "1".clone() } else { "0".clone() } }
+
+pub fn wd_eval_doctor_pure(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if args.len() < 2u64 { return "null".clone() }
+    let op = args[1].clone()
+    if op == "platform" {
+        return wd_eval_issue_list(wd_linux_platform_issues())
+    }
+    if op == "autostart-path" {
+        match wd_linux_autostart_entry_path() {
+            .Some(p) => return p,
+            .None => return "null".clone(),
+        }
+    }
+    if args.len() < 3u64 { return "null".clone() }
+    if op == "restores" {
+        return wd_bool01(wd_doctor_repair_action_restores_headroom(args[2].clone()))
+    }
+    if op == "blocks" {
+        let m: Option<WdMode> = if args[2] == "none" { Option<WdMode>.None } else { wd_mode_parse(args[2].clone()) }
+        return wd_bool01(wd_switchboard_mode_blocks_doctor_repair(m, args[3].clone()))
+    }
+    if op == "infer" {
+        let rt = t_eval_runtime()
+        rt.running = args[2] == "1"
+        rt.proxy_reachable = args[3] == "1"
+        rt.rtk_installed = args[4] == "1"
+        rt.rtk_enabled = args[4] == "1"
+        let cnt = std.num.parse_u64(args[5].clone()) ?? 0u64
+        let (m, rtk, hr) = wd_infer_switchboard_mode(rt, cnt)
+        return "${wd_mode_snake(m)}|${rtk}|${hr}"
+    }
+    if op == "repo-memory" {
+        let rt = t_eval_runtime()
+        rt.repo_memory_mcp_configured = if args[2] == "none" { Option<bool>.None } else if args[2] == "true" { Option<bool>.Some(true) } else { Option<bool>.Some(false) }
+        rt.repo_memory_mcp_supervision_status = args[3].clone()
+        if args.len() >= 5u64 && args[4] != "-" { rt.repo_memory_mcp_error = Option<str>.Some(args[4].clone()) }
+        return wd_eval_issue_or_null(wd_repo_memory_mcp_issue(rt))
+    }
+    if op == "repo-intel" {
+        // args[2] summary json, args[3] now rfc3339
+        let j = match wd_json_parse(args[2].clone()) { .Some(v) => v, .None => return "null".clone() }
+        let sum = wd_eval_summary(j)
+        let now_ns = try { std.time.parse_rfc3339(args[3].clone())?.ns } catch { e => 0i64 }
+        return wd_eval_issue_or_null(wd_repo_intelligence_issue(sum, now_ns))
+    }
+    if op == "codex-issue" {
+        let j = match wd_json_parse(args[2].clone()) { .Some(v) => v, .None => return "null".clone() }
+        let cs = wd_eval_connectors(j)
+        let m = wd_mode_parse(args[3].clone()) ?? WdMode.Full
+        return wd_eval_issue_or_null(wd_codex_routing_issue(cs, m, args[4] == "1"))
+    }
+    if op == "unrouted" {
+        let j = match wd_json_parse(args[2].clone()) { .Some(v) => v, .None => return "[]".clone() }
+        let cs = wd_eval_connectors(j)
+        let m = wd_mode_parse(args[3].clone()) ?? WdMode.Full
+        return wd_eval_issue_list(wd_unrouted_managed_connector_issues(cs, m))
+    }
+    if op == "unverified" {
+        let j = match wd_json_parse(args[2].clone()) { .Some(v) => v, .None => return "[]".clone() }
+        return wd_eval_issue_list(wd_unverified_managed_connector_issues(wd_eval_connectors(j)))
+    }
+    if op == "planned-body" {
+        let j = match wd_json_parse(args[2].clone()) { .Some(v) => v, .None => return "".clone() }
+        return wd_planned_connector_body(wd_eval_connectors(j))
+    }
+    if op == "desktop" {
+        match wd_parse_desktop_exec_path(args[2].clone()) {
+            .Some(p) => return p,
+            .None => return "null".clone(),
+        }
+    }
+    if op == "platform" {
+        return wd_eval_issue_list(wd_linux_platform_issues())
+    }
+    if op == "autostart-path" {
+        match wd_linux_autostart_entry_path() {
+            .Some(p) => return p,
+            .None => return "null".clone(),
+        }
+    }
+    "null".clone()
+}
+
+pub fn t_eval_runtime() -> WdRuntime {
+    WdRuntime {
+        installed: true, running: false, paused: false, auto_paused: false,
+        proxy_reachable: false, proxy_bind_address: "127.0.0.1:6767".clone(),
+        proxy_auth_status: "loopback_validated_unauthenticated".clone(),
+        kompress_enabled: Option<bool>.None, startup_error: Option<str>.None,
+        startup_error_hint: Option<str>.None, repo_memory_mcp_configured: Option<bool>.None,
+        repo_memory_mcp_error: Option<str>.None, repo_memory_mcp_supervision_status: "unknown".clone(),
+        rtk_installed: false, rtk_enabled: false, rtk_path_configured: false, rtk_hook_configured: false,
+    }
+}

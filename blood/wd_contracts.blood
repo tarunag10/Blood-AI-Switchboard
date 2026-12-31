@@ -1,0 +1,281 @@
+namespace switchboard
+
+// JSON contracts + text formatters for managedChanges.ts (plans, execution
+// previews, undo-all preview, dry-run diff preview, apply plan, block helpers).
+
+pub struct WdDiffPreview {
+    pub record_id: str,
+    pub owner: str,
+    pub target_path: str,
+    pub marker_id: str,
+    pub backup_path: str,
+    pub confirmation_phrase: str,
+    pub apply_blocked_reason: str,
+    pub off_mode_cleanup_boundary: str,
+    pub current_managed_block: Option<str>,
+    pub proposed_managed_block: str,
+    pub rollback: str,
+    pub unmanaged_config_policy: str,
+    pub safety_notes: Vec<str>,
+}
+
+pub struct WdApplyPlan {
+    pub record_id: str,
+    pub owner: str,
+    pub target_path: str,
+    pub marker_id: str,
+    pub backup_path: str,
+    pub confirmation_phrase: str,
+    pub next_text: str,
+    pub changed: bool,
+    pub rollback: str,
+    pub off_mode_cleanup_boundary: str,
+    pub unmanaged_config_policy: str,
+    pub safety_notes: Vec<str>,
+}
+
+pub fn wd_plan_members(p: WdRollbackPlan) -> Vec<WdJMember> {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "recordId", WdJVal.Str(p.record_id.clone()))
+    wd_jm_push(mut ms, "owner", WdJVal.Str(p.owner.clone()))
+    wd_jm_push(mut ms, "kind", WdJVal.Str(p.kind.clone()))
+    wd_jm_push(mut ms, "managedChange", WdJVal.Str(p.managed_change.clone()))
+    wd_jm_push(mut ms, "mode", WdJVal.Str(p.mode.clone()))
+    wd_jm_push(mut ms, "status", WdJVal.Str(p.status.clone()))
+    wd_jm_push(mut ms, "targetSummary", WdJVal.Str(p.target_summary.clone()))
+    wd_jm_push(mut ms, "markerId", WdJVal.Str(p.marker_id.clone()))
+    wd_jm_push(mut ms, "backupPath", wd_jopt(p.backup_path.clone()))
+    wd_jm_push(mut ms, "rollback", WdJVal.Str(p.rollback.clone()))
+    wd_jm_push(mut ms, "verification", WdJVal.Str(p.verification.clone()))
+    wd_jm_push(mut ms, "evidenceRequired", wd_jstrs(p.evidence_required.clone()))
+    wd_jm_push(mut ms, "unmanagedConfigPolicy", WdJVal.Str(p.unmanaged_config_policy.clone()))
+    wd_jm_push(mut ms, "offModeCleanupBoundary", WdJVal.Str(p.off_mode_cleanup_boundary.clone()))
+    wd_jm_push(mut ms, "safetyNotes", wd_jstrs(p.safety_notes.clone()))
+    ms
+}
+
+pub fn wd_exec_preview_members(p: WdExecPreview) -> Vec<WdJMember> {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "plan", WdJVal.Obj(wd_plan_members(p.plan.clone())))
+    wd_jm_push(mut ms, "executionStatus", WdJVal.Str(p.execution_status.clone()))
+    wd_jm_push(mut ms, "confirmationPhrase", WdJVal.Str(p.confirmation_phrase.clone()))
+    wd_jm_push(mut ms, "orderedSteps", wd_jstrs(p.ordered_steps.clone()))
+    wd_jm_push(mut ms, "undoAllOrder", WdJVal.Num("${p.undo_all_order}"))
+    wd_jm_push(mut ms, "backendAction", WdJVal.Str(p.backend_action.clone()))
+    wd_jm_push(mut ms, "nativeWriteStatus", WdJVal.Str(p.native_write_status.clone()))
+    wd_jm_push(mut ms, "blockedReason", WdJVal.Str(p.blocked_reason.clone()))
+    ms
+}
+
+pub fn wd_inventory_json(records: Vec<WdChangeRecord>) -> str {
+    let plans = wd_build_rollback_plans(records)
+    let arr: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= plans.len() { break }
+        arr.push(WdJVal.Obj(wd_plan_members(plans[i].clone())))
+        i += 1
+    }
+    wd_jpretty(WdJVal.Arr(arr))
+}
+
+pub fn wd_exec_previews_json(records: Vec<WdChangeRecord>) -> str {
+    let previews = wd_build_exec_previews(records)
+    let arr: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= previews.len() { break }
+        arr.push(WdJVal.Obj(wd_exec_preview_members(previews[i].clone())))
+        i += 1
+    }
+    wd_jpretty(WdJVal.Arr(arr))
+}
+
+pub fn wd_undo_all_ts_json(records: Vec<WdChangeRecord>) -> str {
+    let previews = wd_build_exec_previews(records)
+    let ex: Vec<WdJVal> = Vec.new<WdJVal>()
+    let man: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= previews.len() { break }
+        let p = previews[i].clone()
+        if wd_supports_native_record(p.plan.record_id.clone()) {
+            ex.push(WdJVal.Obj(wd_exec_preview_members(p)))
+        } else {
+            man.push(WdJVal.Obj(wd_exec_preview_members(p)))
+        }
+        i += 1
+    }
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "executable", WdJVal.Arr(ex))
+    wd_jm_push(mut root, "manual", WdJVal.Arr(man))
+    wd_jm_push(mut root, "blockedReason", WdJVal.Str("Native undo-all can execute only backend-allowlisted ready rows through the confirmation flow; dedicated cleanup rows use their own exact-confirmation cleanup actions.".clone()))
+    wd_jm_push(mut root, "orderedSteps", wd_jstrs(wd_undo_all_steps()))
+    wd_jm_push(mut root, "safetyNotes", wd_jstrs(wd_undo_all_safety_notes()))
+    wd_jpretty(WdJVal.Obj(root))
+}
+
+pub fn wd_build_diff_preview(record_id: str, target_path: str, current_block: Option<str>, proposed: str) -> Result<WdDiffPreview, str> {
+    let rec = match wd_find_record(record_id.clone()) { .Some(r) => r, .None => return .Err("unknown managed change record: ${record_id}".clone()) }
+    let backup_path = match rec.backup_path.clone() { .Some(b) => b, .None => return .Err("${rec.id} does not require a config backup.".clone()) }
+    let trimmed_path = target_path.trim()
+    if trimmed_path.len() == 0u64 { return .Err("targetPath is required for managed config diff preview.".clone()) }
+    let trimmed_block = proposed.trim()
+    if trimmed_block.len() == 0u64 { return .Err("proposedManagedBlock is required.".clone()) }
+    let current = wd_trim_opt(current_block.clone())
+    let notes: Vec<str> = Vec.new<str>()
+    notes.push("This dry-run report does not modify files.".clone())
+    notes.push("Review this dry-run diff before applying changes.".clone())
+    notes.push("Back up the target config before writing the proposed managed block.".clone())
+    notes.push("Off mode must remove only Switchboard-owned marked changes.".clone())
+    notes.push("Unmanaged user config outside the marker must remain untouched.".clone())
+    let confirmation = "Apply ${rec.marker_id} to ${trimmed_path}"
+    .Ok(WdDiffPreview {
+        record_id: rec.id.clone(), owner: rec.owner.clone(), target_path: trimmed_path.clone(),
+        marker_id: rec.marker_id.clone(), backup_path: backup_path,
+        confirmation_phrase: confirmation, apply_blocked_reason: "Apply is blocked until the user confirms this exact target, backup path, marker, rollback plan, and Off-mode cleanup boundary.".clone(),
+        off_mode_cleanup_boundary: "Off mode cleanup may remove only the marked Switchboard block and must preserve unrelated user config.".clone(),
+        current_managed_block: current, proposed_managed_block: trimmed_block.clone(), rollback: rec.rollback.clone(),
+        unmanaged_config_policy: "Preserve unmanaged user config outside the marked Switchboard block.".clone(),
+        safety_notes: notes,
+    })
+}
+
+pub fn wd_diff_preview_members(p: WdDiffPreview) -> Vec<WdJMember> {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "recordId", WdJVal.Str(p.record_id.clone()))
+    wd_jm_push(mut ms, "owner", WdJVal.Str(p.owner.clone()))
+    wd_jm_push(mut ms, "targetPath", WdJVal.Str(p.target_path.clone()))
+    wd_jm_push(mut ms, "markerId", WdJVal.Str(p.marker_id.clone()))
+    wd_jm_push(mut ms, "backupPath", WdJVal.Str(p.backup_path.clone()))
+    wd_jm_push(mut ms, "dryRunOnly", WdJVal.Bool(true))
+    wd_jm_push(mut ms, "requiresExplicitConfirmation", WdJVal.Bool(true))
+    wd_jm_push(mut ms, "confirmationPhrase", WdJVal.Str(p.confirmation_phrase.clone()))
+    wd_jm_push(mut ms, "applyBlockedReason", WdJVal.Str(p.apply_blocked_reason.clone()))
+    wd_jm_push(mut ms, "writePathStatus", WdJVal.Str("blocked".clone()))
+    wd_jm_push(mut ms, "offModeCleanupBoundary", WdJVal.Str(p.off_mode_cleanup_boundary.clone()))
+    wd_jm_push(mut ms, "currentManagedBlock", wd_jopt(p.current_managed_block.clone()))
+    wd_jm_push(mut ms, "proposedManagedBlock", WdJVal.Str(p.proposed_managed_block.clone()))
+    wd_jm_push(mut ms, "rollback", WdJVal.Str(p.rollback.clone()))
+    wd_jm_push(mut ms, "unmanagedConfigPolicy", WdJVal.Str(p.unmanaged_config_policy.clone()))
+    wd_jm_push(mut ms, "safetyNotes", wd_jstrs(p.safety_notes.clone()))
+    ms
+}
+
+pub fn wd_format_diff_preview(p: WdDiffPreview) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Managed config diff: ${p.owner}\n")
+    out.push_str("Target: ${p.target_path}\n")
+    out.push_str("Marker: ${p.marker_id}\n")
+    out.push_str("Backup: ${p.backup_path}\n")
+    out.push_str("Dry run only: yes\n")
+    out.push_str("Requires explicit confirmation: yes\n")
+    out.push_str("Confirmation phrase: ${p.confirmation_phrase}\n")
+    out.push_str("Write path status: blocked\n")
+    out.push_str("Apply blocked: ${p.apply_blocked_reason}\n")
+    out.push_str("Off-mode cleanup boundary: ${p.off_mode_cleanup_boundary}\n")
+    out.push_str("\nCurrent managed block:\n")
+    match p.current_managed_block.clone() {
+        .Some(c) => out.push_str("${c}\n"),
+        .None => out.push_str("(none detected)\n"),
+    }
+    out.push_str("\nProposed managed block:\n${p.proposed_managed_block}\n")
+    out.push_str("\nRollback:\n${p.rollback}\n")
+    out.push_str("\nUnmanaged user config:\n${p.unmanaged_config_policy}\n")
+    out.push_str("\nSafety:\n")
+    let i: u64 = 0
+    loop {
+        if i >= p.safety_notes.len() { break }
+        out.push_str("- ${p.safety_notes[i]}\n")
+        i += 1
+    }
+    wd_trim_end_all(out.to_str() ?? "")
+}
+
+pub fn wd_build_apply_plan(preview: WdDiffPreview, existing: str, confirmation: str) -> Result<WdApplyPlan, str> {
+    if confirmation != preview.confirmation_phrase {
+        return .Err("confirmation phrase does not match managed config preview.".clone())
+    }
+    let next = match wd_apply_block(existing.clone(), preview.marker_id.clone(), preview.proposed_managed_block.clone()) {
+        .Some(t) => t,
+        .None => return .Err("proposedManagedBlock is required.".clone()),
+    }
+    let changed = next != existing
+    let notes: Vec<str> = Vec.new<str>()
+    notes.push("Exact user confirmation phrase matched this preview.".clone())
+    notes.push("Create the backup before writing nextText to the target path.".clone())
+    notes.push("Write only the computed nextText for this target path.".clone())
+    let i: u64 = 0
+    loop {
+        if i >= preview.safety_notes.len() { break }
+        let note = preview.safety_notes[i].clone()
+        if !wd_contains_ci(note.clone(), "dry-run report") { notes.push(note) }
+        i += 1
+    }
+    .Ok(WdApplyPlan {
+        record_id: preview.record_id.clone(), owner: preview.owner.clone(), target_path: preview.target_path.clone(),
+        marker_id: preview.marker_id.clone(), backup_path: preview.backup_path.clone(),
+        confirmation_phrase: preview.confirmation_phrase.clone(), next_text: next, changed: changed,
+        rollback: preview.rollback.clone(), off_mode_cleanup_boundary: preview.off_mode_cleanup_boundary.clone(),
+        unmanaged_config_policy: preview.unmanaged_config_policy.clone(), safety_notes: notes,
+    })
+}
+
+pub fn wd_apply_plan_members(p: WdApplyPlan) -> Vec<WdJMember> {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "recordId", WdJVal.Str(p.record_id.clone()))
+    wd_jm_push(mut ms, "owner", WdJVal.Str(p.owner.clone()))
+    wd_jm_push(mut ms, "targetPath", WdJVal.Str(p.target_path.clone()))
+    wd_jm_push(mut ms, "markerId", WdJVal.Str(p.marker_id.clone()))
+    wd_jm_push(mut ms, "backupPath", WdJVal.Str(p.backup_path.clone()))
+    wd_jm_push(mut ms, "confirmationPhrase", WdJVal.Str(p.confirmation_phrase.clone()))
+    wd_jm_push(mut ms, "confirmed", WdJVal.Bool(true))
+    wd_jm_push(mut ms, "writePathStatus", WdJVal.Str("ready".clone()))
+    wd_jm_push(mut ms, "nextText", WdJVal.Str(p.next_text.clone()))
+    wd_jm_push(mut ms, "changed", WdJVal.Bool(p.changed))
+    wd_jm_push(mut ms, "rollback", WdJVal.Str(p.rollback.clone()))
+    wd_jm_push(mut ms, "offModeCleanupBoundary", WdJVal.Str(p.off_mode_cleanup_boundary.clone()))
+    wd_jm_push(mut ms, "unmanagedConfigPolicy", WdJVal.Str(p.unmanaged_config_policy.clone()))
+    wd_jm_push(mut ms, "safetyNotes", wd_jstrs(p.safety_notes.clone()))
+    ms
+}
+
+pub fn wd_format_apply_plan(p: WdApplyPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Managed config apply plan: ${p.owner}\n")
+    out.push_str("Target: ${p.target_path}\n")
+    out.push_str("Marker: ${p.marker_id}\n")
+    out.push_str("Backup: ${p.backup_path}\n")
+    out.push_str("Confirmed: yes\n")
+    out.push_str("Confirmation phrase: ${p.confirmation_phrase}\n")
+    out.push_str("Write path status: ready\n")
+    if p.changed { out.push_str("Changed: yes\n") } else { out.push_str("Changed: no\n") }
+    out.push_str("Off-mode cleanup boundary: ${p.off_mode_cleanup_boundary}\n")
+    out.push_str("\nRollback:\n${p.rollback}\n")
+    out.push_str("\nUnmanaged user config:\n${p.unmanaged_config_policy}\n")
+    out.push_str("\nSafety:\n")
+    let i: u64 = 0
+    loop {
+        if i >= p.safety_notes.len() { break }
+        out.push_str("- ${p.safety_notes[i]}\n")
+        i += 1
+    }
+    wd_trim_end_all(out.to_str() ?? "")
+}
+
+pub fn wd_trim_opt(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(c) => {
+            let t = c.trim()
+            if t.len() == 0u64 { return Option<str>.None }
+            Option<str>.Some(t.clone())
+        }
+        .None => Option<str>.None,
+    }
+}
+
+pub fn wd_contains_ci(hay: str, needle: str) -> bool {
+    let lh = wd_ascii_lower(hay)
+    let ln = wd_ascii_lower(needle)
+    wd_contains(lh, ln)
+}

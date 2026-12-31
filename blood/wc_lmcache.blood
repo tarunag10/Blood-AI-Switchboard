@@ -1,0 +1,233 @@
+namespace switchboard
+
+// Port of src-tauri/src/lmcache_promotion_gate.rs (benchmark-only LMCache
+// promotion gate). Native prefix caching is the mandatory baseline and live
+// promotion is always false.
+
+pub const WC_LMCACHE_SOURCE_REVISION: str = "LMCache/LMCache@e8f938189d42875abf469f25a34765659e0f9c2d"
+pub const WC_LMCACHE_SOURCE_DATE: str = "2026-08-16T00:51:19Z"
+
+pub struct WcCacheArm {
+    pub measured: bool,
+    pub sample_count: u64,
+    pub native_prefix_cache_enabled: bool,
+    pub median_ttft_micros: u64,
+    pub gpu_prefill_millis: u64,
+    pub successful_task_cost_microusd: u64,
+    pub task_success_rate_basis_points: u64,
+    pub operational_complexity_score: u64,
+}
+
+pub struct WcLmCacheEvidence {
+    pub evidence_version: str,
+    pub source_revision: str,
+    pub native_prefix_only: WcCacheArm,
+    pub native_prefix_plus_lmcache: WcCacheArm,
+}
+
+@derive(Copy)
+pub struct WcLmCachePolicy {
+    pub minimum_samples_per_arm: u64,
+    pub minimum_ttft_gain_basis_points: u64,
+    pub minimum_gpu_prefill_gain_basis_points: u64,
+    pub minimum_successful_task_cost_gain_basis_points: u64,
+    pub maximum_task_success_regression_basis_points: u64,
+    pub maximum_operational_complexity_score: u64,
+    pub maximum_operational_complexity_increase: u64,
+}
+
+pub fn wc_lmcache_default_policy() -> WcLmCachePolicy {
+    WcLmCachePolicy {
+        minimum_samples_per_arm: 100u64,
+        minimum_ttft_gain_basis_points: 1_500u64,
+        minimum_gpu_prefill_gain_basis_points: 1_000u64,
+        minimum_successful_task_cost_gain_basis_points: 1_000u64,
+        maximum_task_success_regression_basis_points: 50u64,
+        maximum_operational_complexity_score: 50u64,
+        maximum_operational_complexity_increase: 20u64,
+    }
+}
+
+pub struct WcLmCacheDecision {
+    pub eligible_for_benchmark_only_promotion: bool,
+    pub eligible_for_live_promotion: bool,
+    pub ttft_gain_basis_points: Option<u64>,
+    pub gpu_prefill_gain_basis_points: Option<u64>,
+    pub successful_task_cost_gain_basis_points: Option<u64>,
+    pub reasons: Vec<str>,
+}
+
+pub fn wc_lmcache_gain_basis_points(baseline: u64, candidate: u64) -> Option<u64> {
+    if baseline == 0u64 || candidate >= baseline {
+        if baseline == 0u64 { return .None }
+        return .Some(0u64)
+    }
+    let diff = baseline - candidate
+    // u128 intermediate in Rust; values are bounded well below u64 overflow.
+    let v = (diff * 10_000u64) / baseline
+    if v > 10_000u64 { .Some(10_000u64) } else { .Some(v) }
+}
+
+pub fn wc_lmcache_evaluate(evidence: WcLmCacheEvidence, policy: WcLmCachePolicy) -> WcLmCacheDecision {
+    let baseline = evidence.native_prefix_only
+    let candidate = evidence.native_prefix_plus_lmcache
+    let reasons: Vec<str> = Vec.new<str>()
+    if evidence.source_revision != WC_LMCACHE_SOURCE_REVISION {
+        reasons.push("unpinned_lmcache_source".clone())
+    }
+    if !baseline.measured || !candidate.measured {
+        reasons.push("paired_benchmark_not_measured".clone())
+    }
+    if !baseline.native_prefix_cache_enabled || !candidate.native_prefix_cache_enabled {
+        reasons.push("native_prefix_cache_baseline_required".clone())
+    }
+    if baseline.sample_count < policy.minimum_samples_per_arm
+        || candidate.sample_count < policy.minimum_samples_per_arm {
+        reasons.push("insufficient_paired_samples".clone())
+    }
+    let ttft_gain = wc_lmcache_gain_basis_points(baseline.median_ttft_micros, candidate.median_ttft_micros)
+    let gpu_gain = wc_lmcache_gain_basis_points(baseline.gpu_prefill_millis, candidate.gpu_prefill_millis)
+    let cost_gain = wc_lmcache_gain_basis_points(
+        baseline.successful_task_cost_microusd,
+        candidate.successful_task_cost_microusd,
+    )
+    if wc_lmcache_below(ttft_gain, policy.minimum_ttft_gain_basis_points) {
+        reasons.push("ttft_gain_not_meaningful".clone())
+    }
+    if wc_lmcache_below(gpu_gain, policy.minimum_gpu_prefill_gain_basis_points) {
+        reasons.push("gpu_prefill_gain_not_meaningful".clone())
+    }
+    if wc_lmcache_below(cost_gain, policy.minimum_successful_task_cost_gain_basis_points) {
+        reasons.push("successful_task_cost_gain_not_meaningful".clone())
+    }
+    let regression = wc_saturating_sub_u64(
+        baseline.task_success_rate_basis_points,
+        candidate.task_success_rate_basis_points,
+    )
+    if regression > policy.maximum_task_success_regression_basis_points {
+        reasons.push("task_success_regression_exceeds_limit".clone())
+    }
+    if candidate.operational_complexity_score > policy.maximum_operational_complexity_score {
+        reasons.push("operational_complexity_exceeds_limit".clone())
+    }
+    let complexity_increase = wc_saturating_sub_u64(
+        candidate.operational_complexity_score,
+        baseline.operational_complexity_score,
+    )
+    if complexity_increase > policy.maximum_operational_complexity_increase {
+        reasons.push("operational_complexity_increase_exceeds_limit".clone())
+    }
+    let eligible = reasons.len() == 0u64
+    if eligible {
+        reasons.push("paired_benchmark_gate_passed".clone())
+        reasons.push("benchmark_only_no_live_promotion".clone())
+    }
+    WcLmCacheDecision {
+        eligible_for_benchmark_only_promotion: eligible,
+        eligible_for_live_promotion: false,
+        ttft_gain_basis_points: ttft_gain,
+        gpu_prefill_gain_basis_points: gpu_gain,
+        successful_task_cost_gain_basis_points: cost_gain,
+        reasons: reasons,
+    }
+}
+
+fn wc_lmcache_below(gain: Option<u64>, threshold: u64) -> bool {
+    match gain {
+        .Some(g) => g < threshold
+        .None => true
+    }
+}
+
+pub fn wc_saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+// ---------------- JSON mapping ----------------
+
+fn wc_arm_from_j(v: WcJ) -> WcCacheArm {
+    WcCacheArm {
+        measured: wc_jbool_field(v.clone(), "measured"),
+        sample_count: wc_jnum_field(v.clone(), "sampleCount"),
+        native_prefix_cache_enabled: wc_jbool_field(v.clone(), "nativePrefixCacheEnabled"),
+        median_ttft_micros: wc_jnum_field(v.clone(), "medianTtftMicros"),
+        gpu_prefill_millis: wc_jnum_field(v.clone(), "gpuPrefillMillis"),
+        successful_task_cost_microusd: wc_jnum_field(v.clone(), "successfulTaskCostMicrousd"),
+        task_success_rate_basis_points: wc_jnum_field(v.clone(), "taskSuccessRateBasisPoints"),
+        operational_complexity_score: wc_jnum_field(v.clone(), "operationalComplexityScore"),
+    }
+}
+
+pub fn wc_lmcache_evidence_from_j(root: WcJ) -> WcLmCacheEvidence {
+    let base = match wc_field_of(root.clone(), "nativePrefixOnly") {
+        .Some(v) => wc_arm_from_j(v)
+        .None => wc_arm_from_j(.Null)
+    }
+    let cand = match wc_field_of(root.clone(), "nativePrefixPlusLmcache") {
+        .Some(v) => wc_arm_from_j(v)
+        .None => wc_arm_from_j(.Null)
+    }
+    WcLmCacheEvidence {
+        evidence_version: wc_jstr_field(root.clone(), "evidenceVersion"),
+        source_revision: wc_jstr_field(root, "sourceRevision"),
+        native_prefix_only: base,
+        native_prefix_plus_lmcache: cand,
+    }
+}
+
+pub fn wc_lmcache_policy_from_j(root: WcJ) -> WcLmCachePolicy {
+    let p = wc_lmcache_default_policy()
+    if root is .Null { return p }
+    WcLmCachePolicy {
+        minimum_samples_per_arm: wc_jnum_field_or(root.clone(), "minimumSamplesPerArm", p.minimum_samples_per_arm),
+        minimum_ttft_gain_basis_points: wc_jnum_field_or(root.clone(), "minimumTtftGainBasisPoints", p.minimum_ttft_gain_basis_points),
+        minimum_gpu_prefill_gain_basis_points: wc_jnum_field_or(root.clone(), "minimumGpuPrefillGainBasisPoints", p.minimum_gpu_prefill_gain_basis_points),
+        minimum_successful_task_cost_gain_basis_points: wc_jnum_field_or(root.clone(), "minimumSuccessfulTaskCostGainBasisPoints", p.minimum_successful_task_cost_gain_basis_points),
+        maximum_task_success_regression_basis_points: wc_jnum_field_or(root.clone(), "maximumTaskSuccessRegressionBasisPoints", p.maximum_task_success_regression_basis_points),
+        maximum_operational_complexity_score: wc_jnum_field_or(root.clone(), "maximumOperationalComplexityScore", p.maximum_operational_complexity_score),
+        maximum_operational_complexity_increase: wc_jnum_field_or(root, "maximumOperationalComplexityIncrease", p.maximum_operational_complexity_increase),
+    }
+}
+
+fn wc_push_opt_u64(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_str("${n}")
+        .None => out.push_str("null")
+    }
+}
+
+pub fn wc_lmcache_decision_json(d: WcLmCacheDecision) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"eligibleForBenchmarkOnlyPromotion\":${d.eligible_for_benchmark_only_promotion}")
+    out.push_str(",\"eligibleForLivePromotion\":${d.eligible_for_live_promotion}")
+    out.push_str(",\"ttftGainBasisPoints\":")
+    wc_push_opt_u64(mut out, d.ttft_gain_basis_points)
+    out.push_str(",\"gpuPrefillGainBasisPoints\":")
+    wc_push_opt_u64(mut out, d.gpu_prefill_gain_basis_points)
+    out.push_str(",\"successfulTaskCostGainBasisPoints\":")
+    wc_push_opt_u64(mut out, d.successful_task_cost_gain_basis_points)
+    out.push_str(",\"reasons\":[")
+    loop (i: u64 = 0) {
+        if i >= d.reasons.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_encode_string(d.reasons[i].clone()))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wc_bt(out)
+}
+
+// Convenience: parse JSON root with optional "policy" overrides and evaluate.
+pub fn wc_lmcache_eval_json_text(raw: str) -> Result<str, str> {
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return .Err("parsing lmcache evidence at ${at}")
+    }
+    let evidence = wc_lmcache_evidence_from_j(root.clone())
+    let policy = match wc_field_of(root, "policy") {
+        .Some(p) => wc_lmcache_policy_from_j(p)
+        .None => wc_lmcache_default_policy()
+    }
+    let d = wc_lmcache_evaluate(evidence, policy)
+    .Ok(wc_lmcache_decision_json(d))
+}

@@ -1,0 +1,636 @@
+namespace switchboard
+
+// Rollback Center inventory + execution-preview contracts ported from
+// src/lib/managedChanges.ts (managedChangeRecords, plans, previews, undo-all,
+// text formatters, dry-run diff/apply/remove block helpers).
+
+pub struct WdChangeRecord {
+    pub id: str,
+    pub kind: str,
+    pub owner: str,
+    pub text: str,
+    pub paths: Vec<str>,
+    pub marker_id: str,
+    pub backup_path: Option<str>,
+    pub last_verified: str,
+    pub rollback: str,
+}
+
+pub struct WdRollbackPlan {
+    pub record_id: str,
+    pub owner: str,
+    pub kind: str,
+    pub managed_change: str,
+    pub mode: str,
+    pub status: str,
+    pub target_summary: str,
+    pub marker_id: str,
+    pub backup_path: Option<str>,
+    pub rollback: str,
+    pub verification: str,
+    pub evidence_required: Vec<str>,
+    pub unmanaged_config_policy: str,
+    pub off_mode_cleanup_boundary: str,
+    pub safety_notes: Vec<str>,
+}
+
+pub struct WdExecPreview {
+    pub plan: WdRollbackPlan,
+    pub execution_status: str,
+    pub confirmation_phrase: str,
+    pub ordered_steps: Vec<str>,
+    pub undo_all_order: u64,
+    pub backend_action: str,
+    pub native_write_status: str,
+    pub blocked_reason: str,
+}
+
+pub fn wd_rec(
+    id: str, kind: str, owner: str, text: str, paths: Vec<str>, marker_id: str,
+    backup_path: Option<str>, last_verified: str, rollback: str,
+) -> WdChangeRecord {
+    WdChangeRecord {
+        id: id.clone(), kind: kind.clone(), owner: owner.clone(), text: text.clone(),
+        paths: paths.clone(), marker_id: marker_id.clone(), backup_path: backup_path.clone(),
+        last_verified: last_verified.clone(), rollback: rollback.clone(),
+    }
+}
+
+fn wd_p1(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v
+}
+
+fn wd_p2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+fn wd_p3(a: str, b: str, c: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v
+}
+
+fn wd_p4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v.push(d.clone())
+    v
+}
+
+pub fn wd_managed_change_records() -> Vec<WdChangeRecord> {
+    let out: Vec<WdChangeRecord> = Vec.new<WdChangeRecord>()
+    out.push(wd_rec("claude-code-routing".clone(), "client_config".clone(), "Claude Code routing".clone(),
+        "Managed ANTHROPIC_BASE_URL shell block and Claude Code settings hook.".clone(),
+        wd_p4("~/.zshrc".clone(), "~/.zprofile".clone(), "~/.claude/settings.json".clone(), "~/.claude/settings.local.json".clone()),
+        "ai-switchboard:claude_code".clone(), .Some("next to edited client config as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove managed Claude Code shell routing, settings env, and Switchboard hook entries.".clone()))
+    out.push(wd_rec("codex-routing".clone(), "client_config".clone(), "Codex routing".clone(),
+        "Managed OPENAI_BASE_URL shell block and Codex provider config.".clone(),
+        wd_p3("~/.codex/config.toml".clone(), "~/.zshrc".clone(), "~/.zprofile".clone()),
+        "ai-switchboard:codex_cli".clone(), .Some("next to edited client config as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove managed Codex shell routing, provider config, AGENTS.md nudge, and thread provider tags.".clone()))
+    out.push(wd_rec("gemini-routing".clone(), "client_config".clone(), "Gemini CLI routing".clone(),
+        "Managed Gemini CLI shell routing exports and rollback cleanup blocks.".clone(),
+        wd_p3("~/.zshrc".clone(), "~/.zprofile".clone(), "~/.gemini/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:gemini_cli".clone(), .Some("next to edited shell profile or sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the Switchboard-owned Gemini shell routing and sidecar blocks.".clone()))
+    out.push(wd_rec("opencode-routing".clone(), "client_config".clone(), "OpenCode routing".clone(),
+        "Managed OpenCode provider config and rollback dossier.".clone(),
+        wd_p2("~/.config/opencode/opencode.json".clone(), "~/.config/opencode/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:opencode".clone(), .Some("next to edited OpenCode config or sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed OpenCode headroom provider and Switchboard sidecar dossier.".clone()))
+    out.push(wd_rec("cursor-routing".clone(), "client_config".clone(), "Cursor routing".clone(),
+        "Managed Cursor Switchboard sidecar dossier.".clone(),
+        wd_p1("~/Library/Application Support/Cursor/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:cursor".clone(), .Some("next to edited Cursor sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Cursor Switchboard sidecar dossier.".clone()))
+    out.push(wd_rec("grok-routing".clone(), "client_config".clone(), "Grok / xAI CLI routing".clone(),
+        "Managed Grok / xAI CLI native endpoint routing in ~/.grok/config.toml.".clone(),
+        wd_p1("~/.grok/config.toml".clone()),
+        "ai-switchboard:grok".clone(), .Some("next to ~/.grok/config.toml as config.toml.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Restore the managed Grok / xAI endpoint config from the selected sibling backup.".clone()))
+    out.push(wd_rec("grok-sidecar-routing".clone(), "client_config".clone(), "Grok / xAI CLI routing sidecar".clone(),
+        "Managed Grok / xAI CLI Switchboard sidecar dossier.".clone(),
+        wd_p1("~/.config/xai/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:grok_cli".clone(), .Some("next to edited Grok / xAI sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Grok / xAI CLI Switchboard sidecar dossier.".clone()))
+    out.push(wd_rec("aider-provider-routing".clone(), "client_config".clone(), "Aider provider routing".clone(),
+        "Managed Aider openai-api-base routing in ~/.aider.conf.yml.".clone(),
+        wd_p1("~/.aider.conf.yml".clone()),
+        "ai-switchboard:aider-provider".clone(), .Some("next to Aider config as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Restore only the selected Aider config backup; API keys and unrelated settings remain untouched.".clone()))
+    out.push(wd_rec("aider-routing".clone(), "client_config".clone(), "Aider routing".clone(),
+        "Managed Aider Switchboard sidecar dossier.".clone(),
+        wd_p1("~/.config/aider/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:aider".clone(), .Some("next to edited Aider sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Aider Switchboard sidecar dossier.".clone()))
+    out.push(wd_rec("continue-routing".clone(), "client_config".clone(), "Continue routing".clone(),
+        "Managed Continue Switchboard sidecar dossier.".clone(),
+        wd_p1("~/.continue/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:continue".clone(), .Some("next to edited Continue sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Continue Switchboard sidecar dossier.".clone()))
+    out.push(wd_rec("continue-provider-routing".clone(), "client_config".clone(), "Continue provider routing".clone(),
+        "Managed Continue Headroom model entry in ~/.continue/config.yaml.".clone(),
+        wd_p1("~/.continue/config.yaml".clone()),
+        "ai-switchboard:continue-provider".clone(), .Some("next to Continue config.yaml as config.yaml.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Restore only the selected Continue config backup; apiKey values, credentials, and unrelated models remain untouched.".clone()))
+    out.push(wd_rec("goose-routing".clone(), "client_config".clone(), "Goose routing".clone(),
+        "Managed Goose Repo Memory MCP bridge dossier.".clone(),
+        wd_p1("~/.config/goose/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:goose".clone(), .Some("next to edited Goose MCP bridge dossier as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Goose Repo Memory MCP bridge dossier.".clone()))
+    out.push(wd_rec("goose-provider-routing".clone(), "client_config".clone(), "Goose provider routing".clone(),
+        "Managed Goose allowlisted OpenAI/Anthropic endpoint fields in config.yaml.".clone(),
+        wd_p2("~/Library/Application Support/Block/goose/config.yaml".clone(), "~/.config/goose/config.yaml".clone()),
+        "ai-switchboard:goose-provider".clone(), .Some("next to Goose config.yaml as config.yaml.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Restore only the selected Goose config backup; credentials, account state, and model selection remain untouched.".clone()))
+    out.push(wd_rec("qwen-code-routing".clone(), "client_config".clone(), "Qwen Code routing".clone(),
+        "Managed Qwen Code Switchboard sidecar dossier.".clone(),
+        wd_p1("~/.qwen/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:qwen_code".clone(), .Some("next to edited Qwen Code sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Qwen Code Switchboard sidecar dossier.".clone()))
+    out.push(wd_rec("amazon-q-routing".clone(), "client_config".clone(), "Amazon Q Developer CLI routing".clone(),
+        "Managed Amazon Q Developer CLI Switchboard sidecar dossier.".clone(),
+        wd_p1("~/.aws/amazonq/ai-switchboard-routing.md".clone()),
+        "ai-switchboard:amazon_q".clone(), .Some("next to edited Amazon Q sidecar as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Remove only the managed Amazon Q sidecar; AWS credentials, SSO cache, and profiles are not modified.".clone()))
+    out.push(wd_rec("windsurf-routing".clone(), "client_config".clone(), "Windsurf routing".clone(),
+        "Managed Windsurf editor settings routing.".clone(),
+        wd_p1("~/Library/Application Support/Windsurf/User/settings.json".clone()),
+        "ai-switchboard:windsurf".clone(), .Some("next to edited Windsurf settings as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Restore the sibling Windsurf settings backup or remove only the managed Windsurf routing keys and markers.".clone()))
+    out.push(wd_rec("zed-ai-routing".clone(), "client_config".clone(), "Zed AI routing".clone(),
+        "Managed Zed AI editor settings routing.".clone(),
+        wd_p1("~/.config/zed/settings.json".clone()),
+        "ai-switchboard:zed".clone(), .Some("next to edited Zed settings as *.headroom-backup-*".clone()),
+        "Verified by Doctor connector checks".clone(),
+        "Restore the sibling Zed settings backup or remove only the managed Zed routing keys and markers.".clone()))
+    out.push(wd_rec("managed-hooks".clone(), "shell_hook".clone(), "RTK shell compression".clone(),
+        "Managed hook scripts and shell-profile blocks created by the app.".clone(),
+        wd_p3("~/.claude/hooks/headroom-rtk-rewrite.sh".clone(), "~/.zshrc".clone(), "~/.zprofile".clone()),
+        "ai-switchboard:rtk".clone(), .Some("next to edited shell profile as *.headroom-backup-*".clone()),
+        "Verified by RTK path and hook checks".clone(),
+        "Delete managed hook scripts and shell-profile blocks created by the app.".clone()))
+    out.push(wd_rec("managed-storage".clone(), "managed_storage".clone(), "AI Switchboard runtime".clone(),
+        "Managed runtime storage, logs, caches, receipts, setup state, and legacy runtime folders.".clone(),
+        wd_p2("~/Library/Application Support/Headroom".clone(), "~/.headroom".clone()),
+        "managed storage path".clone(), .None,
+        "Verified by release and uninstall checks".clone(),
+        "Delete managed runtime storage, logs, caches, receipts, setup state, Repo Intelligence summaries, and legacy runtime folders.".clone()))
+    out.push(wd_rec("repo-intelligence".clone(), "repo_index".clone(), "Repo Intelligence".clone(),
+        "Saved Repo Intelligence local index metadata. User repositories are not modified.".clone(),
+        wd_p1("~/Library/Application Support/Headroom/config/repo-intelligence-latest.json".clone()),
+        "repo-intelligence-latest.json".clone(), .None,
+        "Verified when latest summary loads".clone(),
+        "Remove saved Repo Intelligence local index metadata. User repositories are not modified.".clone()))
+    out.push(wd_rec("login-item".clone(), "launch_agent".clone(), "Launch at login".clone(),
+        "App-managed LaunchAgent files and launch-at-login state.".clone(),
+        wd_p1("~/Library/LaunchAgents/".clone()),
+        "com.tarunagarwal.mac-ai-switchboard".clone(), .None,
+        "Verified by autostart status check".clone(),
+        "Disable launch-at-login and remove app-managed LaunchAgent files.".clone()))
+    out.push(wd_rec("app-state".clone(), "app_state".clone(), "AI Switchboard app state".clone(),
+        "App preferences, caches, logs, and known Keychain entries.".clone(),
+        wd_p2("~/Library/Preferences/com.tarunagarwal.mac-ai-switchboard*".clone(), "~/Library/Caches/com.tarunagarwal.mac-ai-switchboard".clone()),
+        "com.tarunagarwal.mac-ai-switchboard".clone(), .None,
+        "Verified by uninstall disclosure".clone(),
+        "Delete app preferences, caches, logs, and known Keychain entries.".clone()))
+    out.push(wd_rec("plugins-backups".clone(), "plugin".clone(), "Add-ons".clone(),
+        "Ponytail bundled-guidance receipt and managed client blocks.".clone(),
+        Vec.new<str>(),
+        "headroom:addon".clone(), .Some("add-on backups are inventoried only; automatic sweeping waits for a stricter allowlist".clone()),
+        "Verified by add-on health checks".clone(),
+        "Remove the Switchboard-receipted Ponytail guidance blocks; leave unrelated client instructions and user-owned plugins untouched, and keep backup-file sweeping manual until a stricter allowlist exists.".clone()))
+    out
+}
+
+pub fn wd_native_record_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("codex-routing".clone()); v.push("gemini-routing".clone()); v.push("opencode-routing".clone())
+    v.push("cursor-routing".clone()); v.push("grok-routing".clone()); v.push("aider-routing".clone())
+    v.push("aider-provider-routing".clone()); v.push("continue-routing".clone()); v.push("continue-provider-routing".clone())
+    v.push("goose-routing".clone()); v.push("goose-provider-routing".clone()); v.push("qwen-code-routing".clone())
+    v.push("amazon-q-routing".clone()); v.push("windsurf-routing".clone()); v.push("zed-ai-routing".clone())
+    v
+}
+
+pub fn wd_dedicated_record_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("managed-storage".clone()); v.push("repo-intelligence".clone()); v.push("login-item".clone())
+    v.push("app-state".clone()); v.push("plugins-backups".clone())
+    v
+}
+
+pub fn wd_rollback_mode(rec: WdChangeRecord) -> str {
+    match rec.backup_path.clone() {
+        .Some(_) => {
+            if rec.kind == "plugin" { "managed_block_removal".clone() } else { "backup_restore".clone() }
+        }
+        .None => "cleanup_inventory".clone(),
+    }
+}
+
+pub fn wd_build_rollback_plan(rec: WdChangeRecord) -> WdRollbackPlan {
+    let mode = wd_rollback_mode(rec.clone())
+    let target_summary = if rec.paths.len() > 0u64 { wd_join(rec.paths.clone(), ", ") } else { "Managed footprint discovered by add-on health checks".clone() }
+    let evidence: Vec<str> = Vec.new<str>()
+    if mode == "backup_restore" {
+        evidence.push("Confirm the target file still contains the Switchboard marker.".clone())
+        evidence.push("Confirm the timestamped backup exists before restoring.".clone())
+        evidence.push("Verify the post-restore diff leaves unmanaged user config unchanged.".clone())
+    } else if mode == "managed_block_removal" {
+        evidence.push("Confirm the managed add-on marker or registration exists.".clone())
+        evidence.push("Remove only Switchboard-owned plugin or backup artifacts.".clone())
+        evidence.push("Verify add-on health checks no longer report the managed footprint.".clone())
+    } else {
+        evidence.push("Confirm this footprint is Switchboard-owned managed state.".clone())
+        evidence.push("Use cleanup inventory instead of a config-file restore.".clone())
+        evidence.push("Verify user repositories and unmanaged configs are not modified.".clone())
+    }
+    let notes: Vec<str> = Vec.new<str>()
+    notes.push("This rollback plan does not modify files.".clone())
+    if mode == "cleanup_inventory" {
+        notes.push("Cleanup-only rows must run through their dedicated cleanup or uninstall flow.".clone())
+    } else {
+        notes.push("Executable rollback rows require a backend preview, exact confirmation phrase, and post-restore verification before any write.".clone())
+    }
+    notes.push("Copy this plan before restoring so target, backup, marker, and verification evidence stay visible.".clone())
+    WdRollbackPlan {
+        record_id: rec.id.clone(),
+        owner: rec.owner.clone(),
+        kind: rec.kind.clone(),
+        managed_change: rec.text.clone(),
+        mode: mode.clone(),
+        status: if mode == "cleanup_inventory" { "cleanup_only".clone() } else { "ready_for_review".clone() },
+        target_summary: target_summary,
+        marker_id: rec.marker_id.clone(),
+        backup_path: rec.backup_path.clone(),
+        rollback: rec.rollback.clone(),
+        verification: rec.last_verified.clone(),
+        evidence_required: evidence,
+        unmanaged_config_policy: "Rollback may touch only Switchboard-owned markers, backups, or managed storage listed for this record.".clone(),
+        off_mode_cleanup_boundary: "Off mode cleanup must remove only Switchboard-owned changes and must not recreate routing, hooks, or agent config.".clone(),
+        safety_notes: notes,
+    }
+}
+
+pub fn wd_build_rollback_plans(records: Vec<WdChangeRecord>) -> Vec<WdRollbackPlan> {
+    let out: Vec<WdRollbackPlan> = Vec.new<WdRollbackPlan>()
+    let i: u64 = 0
+    loop {
+        if i >= records.len() { break }
+        out.push(wd_build_rollback_plan(records[i].clone()))
+        i += 1
+    }
+    out
+}
+
+pub fn wd_build_exec_preview(rec: WdChangeRecord, index: u64) -> WdExecPreview {
+    let plan = wd_build_rollback_plan(rec.clone())
+    let cleanup_only = plan.mode == "cleanup_inventory"
+    let confirmation = "Restore ${rec.marker_id} for ${rec.owner}"
+    let steps: Vec<str> = Vec.new<str>()
+    if cleanup_only {
+        steps.push("Show the cleanup inventory and managed ownership boundary.".clone())
+        steps.push("Require the user to choose the dedicated cleanup or uninstall flow.".clone())
+        steps.push("Verify user repositories and unmanaged configs were not modified.".clone())
+    } else {
+        steps.push("Load the target file and confirm the Switchboard marker is still present.".clone())
+        steps.push("Locate the timestamped backup or compute managed-marker removal.".clone())
+        steps.push("Require the exact confirmation phrase before any write.".clone())
+        steps.push("Restore from backup or remove only the marked Switchboard block.".clone())
+        steps.push("Run connector verification and show the post-restore evidence.".clone())
+    }
+    WdExecPreview {
+        plan: plan,
+        execution_status: if cleanup_only { "cleanup_inventory_only".clone() } else { "blocked_until_confirmed".clone() },
+        confirmation_phrase: confirmation,
+        ordered_steps: steps,
+        undo_all_order: index + 1u64,
+        backend_action: if cleanup_only { "cleanup_inventory_review".clone() } else { "restore_backup_or_remove_marker".clone() },
+        native_write_status: "not_executed".clone(),
+        blocked_reason: if cleanup_only {
+            "This record represents managed storage or app state; native cleanup must run through the dedicated uninstall or Doctor repair path.".clone()
+        } else {
+            "Native restore is blocked until the user confirms the exact marker, target summary, rollback mode, and verification evidence.".clone()
+        },
+    }
+}
+
+pub fn wd_build_exec_previews(records: Vec<WdChangeRecord>) -> Vec<WdExecPreview> {
+    let out: Vec<WdExecPreview> = Vec.new<WdExecPreview>()
+    let i: u64 = 0
+    loop {
+        if i >= records.len() { break }
+        out.push(wd_build_exec_preview(records[i].clone(), i))
+        i += 1
+    }
+    out
+}
+
+pub fn wd_supports_native_record(id: str) -> bool {
+    wd_native_record_ids().contains(id)
+}
+
+pub fn wd_supports_dedicated_record(id: str) -> bool {
+    wd_dedicated_record_ids().contains(id)
+}
+
+// ---- formatting (byte-compatible with managedChanges.ts) ----
+
+pub fn wd_format_rollback_plan(plan: WdRollbackPlan) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("AI Switchboard rollback plan: ${plan.owner}\n")
+    out.push_str("Kind: ${plan.kind}\n")
+    out.push_str("Mode: ${plan.mode}\n")
+    out.push_str("Status: ${plan.status}\n")
+    out.push_str("Targets: ${plan.target_summary}\n")
+    out.push_str("Marker: ${plan.marker_id}\n")
+    match plan.backup_path.clone() {
+        .Some(b) => out.push_str("Backup: ${b}\n"),
+        .None => out.push_str("Backup: not required\n"),
+    }
+    out.push_str("Verified by: ${plan.verification}\n")
+    out.push_str("\nRollback:\n${plan.rollback}\n")
+    out.push_str("\nEvidence required:\n")
+    let i: u64 = 0
+    loop {
+        if i >= plan.evidence_required.len() { break }
+        out.push_str("- ${plan.evidence_required[i]}\n")
+        i += 1
+    }
+    out.push_str("\nUnmanaged user config:\n${plan.unmanaged_config_policy}\n")
+    out.push_str("\nOff-mode cleanup boundary:\n${plan.off_mode_cleanup_boundary}\n")
+    out.push_str("\nSafety:\n")
+    let j: u64 = 0
+    loop {
+        if j >= plan.safety_notes.len() { break }
+        out.push_str("- ${plan.safety_notes[j]}\n")
+        j += 1
+    }
+    wd_trim_end_all(out.to_str() ?? "")
+}
+
+pub fn wd_format_exec_preview(p: WdExecPreview) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("AI Switchboard rollback execution preview: ${p.plan.owner}\n")
+    out.push_str("Native write status: ${p.native_write_status}\n")
+    out.push_str("Execution status: ${p.execution_status}\n")
+    out.push_str("Undo-all order: ${p.undo_all_order}\n")
+    out.push_str("Backend action: ${p.backend_action}\n")
+    out.push_str("Confirmation phrase: ${p.confirmation_phrase}\n")
+    out.push_str("Blocked reason: ${p.blocked_reason}\n")
+    out.push_str("\n${wd_format_rollback_plan(p.plan)}\n")
+    out.push_str("\nOrdered restore steps:\n")
+    let i: u64 = 0
+    loop {
+        if i >= p.ordered_steps.len() { break }
+        out.push_str("${i + 1u64}. ${p.ordered_steps[i]}\n")
+        i += 1
+    }
+    wd_trim_end_all(out.to_str() ?? "")
+}
+
+pub fn wd_format_inventory(records: Vec<WdChangeRecord>) -> str {
+    let plans = wd_build_rollback_plans(records)
+    let out = std.bytes.Bytes.new()
+    out.push_str("AI Switchboard Rollback Center inventory\nNo files are changed by this report.\n\n")
+    let i: u64 = 0
+    loop {
+        if i >= plans.len() { break }
+        let p = plans[i].clone()
+        out.push_str("## ${p.owner}\n")
+        out.push_str("Kind: ${p.kind}\n")
+        out.push_str("Mode: ${p.mode}\n")
+        out.push_str("Status: ${p.status}\n")
+        out.push_str("Managed change: ${p.managed_change}\n")
+        out.push_str("Targets: ${p.target_summary}\n")
+        out.push_str("Marker: ${p.marker_id}\n")
+        match p.backup_path.clone() {
+            .Some(b) => out.push_str("Backup: ${b}\n"),
+            .None => out.push_str("Backup: not required\n"),
+        }
+        out.push_str("Verified by: ${p.verification}\n")
+        out.push_str("Rollback: ${p.rollback}\n")
+        let ev = wd_join(p.evidence_required.clone(), " | ")
+        out.push_str("Evidence required: ${ev}\n\n")
+        i += 1
+    }
+    out.push_str("Review dry-run diffs before applying config changes. Dry-run reports do not modify files and every apply requires explicit user confirmation. Off mode must remove only Switchboard-owned marked changes.\n")
+    let s = out.to_str() ?? ""
+    wd_trim_end_all(s)
+}
+
+pub fn wd_format_undo_all_preview(records: Vec<WdChangeRecord>) -> str {
+    let previews = wd_build_exec_previews(records)
+    let executable: Vec<WdExecPreview> = Vec.new<WdExecPreview>()
+    let manual: Vec<WdExecPreview> = Vec.new<WdExecPreview>()
+    let i: u64 = 0
+    loop {
+        if i >= previews.len() { break }
+        let p = previews[i].clone()
+        if wd_supports_native_record(p.plan.record_id.clone()) { executable.push(p) } else { manual.push(p) }
+        i += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("AI Switchboard undo-all rollback preview\n")
+    out.push_str("Native write status: not_executed\n")
+    out.push_str("Executable native rows: ${executable.len()}\n")
+    out.push_str("Manual or cleanup rows: ${manual.len()}\n")
+    out.push_str("Blocked reason: Native undo-all can execute only backend-allowlisted ready rows through the confirmation flow; dedicated cleanup rows use their own exact-confirmation cleanup actions.\n\n")
+    out.push_str("Executable native order:\n")
+    let j: u64 = 0
+    loop {
+        if j >= executable.len() { break }
+        let it = executable[j].clone()
+        out.push_str("${j + 1u64}. ${it.plan.owner} (${it.plan.record_id}) — ${it.confirmation_phrase}\n")
+        j += 1
+    }
+    out.push_str("\nManual or cleanup rows:\n")
+    let k: u64 = 0
+    loop {
+        if k >= manual.len() { break }
+        let it = manual[k].clone()
+        out.push_str("- ${it.plan.owner} (${it.plan.record_id}) — ${it.execution_status}\n")
+        k += 1
+    }
+    out.push_str("\nOrdered undo-all steps:\n")
+    let steps: Vec<str> = wd_undo_all_steps()
+    let m: u64 = 0
+    loop {
+        if m >= steps.len() { break }
+        out.push_str("${m + 1u64}. ${steps[m]}\n")
+        m += 1
+    }
+    out.push_str("\nSafety:\n")
+    let notes: Vec<str> = wd_undo_all_safety_notes()
+    let n: u64 = 0
+    loop {
+        if n >= notes.len() { break }
+        out.push_str("- ${notes[n]}\n")
+        n += 1
+    }
+    wd_trim_end_all(out.to_str() ?? "")
+}
+
+pub fn wd_undo_all_steps() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("Preview every managed rollback row in stable inventory order.".clone())
+    v.push("Execute only allowlisted native rows after the backend preview reports them ready and the exact undo-all confirmation phrase matches.".clone())
+    v.push("Leave unsupported rows in manual review or dedicated cleanup flows.".clone())
+    v.push("Refresh Doctor and connector verification after each native restore.".clone())
+    v.push("Stop before any row whose marker, backup, or ownership evidence is missing.".clone())
+    v
+}
+
+pub fn wd_undo_all_safety_notes() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("This copyable undo-all preview does not modify files; use the native undo-all control to execute ready rows.".clone())
+    v.push("Executable rows are limited to backend-allowlisted Codex, Gemini, OpenCode, Aider, Continue, Windsurf, Zed, and retained managed connector sidecar rollback paths.".clone())
+    v.push("Cleanup-only app state, storage, launch agents, repo indexes, and plugin footprints must use their dedicated flows.".clone())
+    v.push("Unmanaged user config outside Switchboard markers remains out of scope.".clone())
+    v
+}
+
+pub fn wd_trim_end_all(s: str) -> str {
+    let n = s.len()
+    let e = n
+    loop {
+        if e == 0u64 { break }
+        let b = s.byte(e - 1u64)
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 { e -= 1u64; continue }
+        break
+    }
+    s[0..e].clone()
+}
+
+// ---- managedChanges.ts block helpers ----
+
+pub fn wd_marker_prefixes() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("ai-switchboard".clone())
+    v.push("mac-ai-switchboard".clone())
+    v.push("headroom".clone())
+    v
+}
+
+struct WdMarkerLoc {
+    start: str,
+    end: str,
+    start_index: u64,
+    marker_id: str,
+}
+
+pub fn wd_find_marker_bounds(existing: str, marker_id: str) -> Option<WdMarkerLoc> {
+    let block_id = match wd_find_opt(marker_id.clone(), ":") {
+        .Some(_) => {
+            let parts = marker_id.split(":")
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 1
+            loop {
+                if i >= parts.len() { break }
+                if i > 1u64 { out.push_str(":") }
+                out.push_str(parts[i].clone())
+                i += 1
+            }
+            out.to_str() ?? ""
+        }
+        .None => marker_id.clone(),
+    }
+    let prefixes = wd_marker_prefixes()
+    let i: u64 = 0
+    loop {
+        if i >= prefixes.len() { break }
+        let cand = "${prefixes[i]}:${block_id}"
+        let start = "# >>> ${cand} >>>"
+        let end = "# <<< ${cand} <<<"
+        match wd_find_opt(existing.clone(), start.clone()) {
+            .Some(si) => return .Some(WdMarkerLoc { start: start, end: end, start_index: si, marker_id: cand }),
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_apply_block(existing: str, marker_id: str, proposed: str) -> Option<str> {
+    let trimmed_block = proposed.trim()
+    if trimmed_block.len() == 0u64 { return .None }
+    let normalized = "${trimmed_block}\n"
+    match wd_find_marker_bounds(existing.clone(), marker_id.clone()) {
+        .None => {
+            let sep = if existing.len() > 0u64 && existing.byte(existing.len() - 1u64) != 10u8 { "\n".clone() } else { "".clone() }
+            .Some("${existing}${sep}${normalized}")
+        }
+        .Some(loc) => {
+            let end_idx = match wd_find_from(existing.clone(), loc.end.clone(), loc.start_index) {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            let end_with = end_idx + loc.end.len()
+            let suffix = wd_replace_leading_newlines(existing[end_with..existing.len()].clone())
+            let next = "${existing[0..loc.start_index]}${normalized}${suffix}"
+            .Some(next)
+        }
+    }
+}
+
+pub fn wd_remove_block(existing: str, marker_id: str) -> Option<str> {
+    match wd_find_marker_bounds(existing.clone(), marker_id) {
+        .None => .Some(existing.clone()),
+        .Some(loc) => {
+            let end_idx = match wd_find_from(existing.clone(), loc.end.clone(), loc.start_index) {
+                .Some(e) => e,
+                .None => return .None,
+            }
+            let end_with = end_idx + loc.end.len()
+            let suffix = wd_replace_leading_newlines(existing[end_with..existing.len()].clone())
+            .Some("${existing[0..loc.start_index]}${suffix}")
+        }
+    }
+}
+
+pub fn wd_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let tail = s[from..s.len()]
+    match wd_find_opt(tail.clone(), needle) {
+        .Some(off) => .Some(from + off),
+        .None => .None,
+    }
+}
+
+pub fn wd_replace_leading_newlines(tail: str) -> str {
+    let n = tail.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if tail.byte(i) != 10u8 { break }
+        i += 1u64
+    }
+    if i == 0u64 { return tail.clone() }
+    "\n${tail[i..n]}".clone()
+}

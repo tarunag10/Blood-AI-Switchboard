@@ -1,0 +1,413 @@
+namespace switchboard
+
+// Client setup disable/clear, RTK toggle, full cleanup and purge.
+
+fn wa_remove_kv_keys(map: Vec<WaKV>, keys: Vec<str>) -> Vec<WaKV> {
+    let cur = wa_copy_kvmap(map)
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        cur = wa_state_remove(cur, keys[i])
+        continue(i + 1)
+    }
+    cur
+}
+
+fn wa_remove_shell_keys(map: Vec<WaShellKV>, keys: Vec<str>) -> Vec<WaShellKV> {
+    let cur = wa_copy_shellmap(map)
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        cur = wa_shellmap_remove(cur, keys[i])
+        continue(i + 1)
+    }
+    cur
+}
+
+pub fn wa_planned_client_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("gemini_cli")
+    v.push("opencode")
+    v.push("cursor")
+    v.push("grok_cli")
+    v.push("aider")
+    v.push("continue")
+    v.push("goose")
+    v.push("qwen_code")
+    v.push("amazon_q")
+    v.push("windsurf")
+    v.push("zed_ai")
+    v
+}
+
+pub fn wa_disable_client_setup(client_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let state = wa_load_setup_state()
+    if client_id == "codex" || client_id == "codex_cli" {
+        wa_disable_codex_cli()
+        wa_remove_codex_gui_env()
+    } else if client_id == "codex_gui" {
+        wa_remove_codex_gui_env()
+    } else if client_id == "claude_code" {
+        let targets = wa_resolve_client_shell_targets_for_cleanup(state, "claude_code")
+        let _ = wa_remove_shell_block(targets.clone(), "claude_code")
+        let _ = wa_remove_shell_block(targets, "managed_rtk")
+        let _ = wa_remove_claude_settings_env("ANTHROPIC_BASE_URL", HEADROOM_BASE_URL)
+        let _ = wa_remove_legacy_vscode_base_url_keys()
+        let cands = wa_claude_settings_candidates()
+        loop (i: u64 = 0) {
+            if i >= cands.len() { break }
+            let _ = wa_strip_headroom_hook_from_settings(cands[i].clone())
+            continue(i + 1)
+        }
+        let hook_path = wa_headroom_rtk_hook_path()
+        if wa_path_exists(hook_path.clone()) {
+            let _ = wa_remove_file(hook_path)
+        }
+    } else if client_id == "vscode" {
+        let _ = wa_remove_claude_settings_env("ANTHROPIC_BASE_URL", HEADROOM_BASE_URL)
+        let _ = wa_remove_legacy_vscode_base_url_keys()
+    } else if client_id == "gemini_cli" {
+        let targets = wa_resolve_client_shell_targets_for_cleanup(state, "gemini_cli")
+        let _ = wa_remove_shell_block(targets, "gemini_cli")
+        match wa_planned_sidecar_routing_path("gemini_cli") {
+            .Some(p) => { let _ = wa_remove_managed_block(p, "gemini_cli") }
+            .None => {}
+        }
+    } else if client_id == "opencode" {
+        wa_remove_opencode_provider_config()
+        match wa_planned_sidecar_routing_path("opencode") {
+            .Some(p) => { let _ = wa_remove_managed_block(p, "opencode") }
+            .None => {}
+        }
+    } else if client_id == "goose" {
+        wa_remove_goose_provider_config()
+        match wa_planned_sidecar_routing_path("goose") {
+            .Some(p) => { let _ = wa_remove_managed_block(p, "goose") }
+            .None => {}
+        }
+    } else if client_id == "grok_cli" {
+        wa_remove_grok_provider_config()
+        match wa_planned_sidecar_routing_path("grok_cli") {
+            .Some(p) => { let _ = wa_remove_managed_block(p, "grok_cli") }
+            .None => {}
+        }
+    } else if client_id == "windsurf" {
+        wa_remove_windsurf_provider_config()
+    } else if client_id == "zed_ai" {
+        wa_remove_zed_provider_config()
+    } else if client_id == "continue" {
+        wa_remove_continue_provider_config()
+        match wa_planned_sidecar_routing_path("continue") {
+            .Some(p) => { let _ = wa_remove_managed_block(p, "continue") }
+            .None => {}
+        }
+    } else if client_id == "aider" {
+        wa_remove_aider_provider_config()
+        match wa_planned_sidecar_routing_path("aider") {
+            .Some(p) => { let _ = wa_remove_managed_block(p, "aider") }
+            .None => {}
+        }
+    } else if wa_is_planned_sidecar_id(client_id) {
+        match wa_planned_sidecar_routing_path(client_id) {
+            .Some(p) => { let _ = wa_remove_managed_block(p, client_id) }
+            .None => {}
+        }
+    } else {
+        return .Some("Automatic setup disable is not supported yet for ${client_id}.".clone())
+    }
+
+    let st = wa_load_setup_state()
+    if client_id == "codex" || client_id == "codex_cli" {
+        let keys: Vec<str> = Vec.new<str>()
+        keys.push("codex")
+        keys.push("codex_cli")
+        keys.push("codex_gui")
+        st.configured = wa_remove_kv_keys(st.configured, keys.clone())
+        st.remembered = wa_remove_kv_keys(st.remembered, keys.clone())
+        st.managed_shell = wa_remove_shell_keys(st.managed_shell, keys.clone())
+        st.remembered_shell = wa_remove_shell_keys(st.remembered_shell, keys)
+    } else {
+        let sid = wa_normalized_setup_id(client_id)
+        let keys: Vec<str> = Vec.new<str>()
+        keys.push(sid)
+        st.configured = wa_remove_kv_keys(st.configured, keys.clone())
+        st.remembered = wa_remove_kv_keys(st.remembered, keys.clone())
+        st.managed_shell = wa_remove_shell_keys(st.managed_shell, keys.clone())
+        st.remembered_shell = wa_remove_shell_keys(st.remembered_shell, keys)
+    }
+    wa_write_setup_state(st)
+}
+
+fn wa_is_planned_sidecar_id(id: str) -> bool {
+    let ids = wa_planned_client_ids()
+    loop (i: u64 = 0) {
+        if i >= ids.len() { break }
+        if ids[i] == id { return true }
+        continue(i + 1)
+    }
+    false
+}
+
+fn wa_copy_kvmap(xs: Vec<WaKV>) -> Vec<WaKV> {
+    let out: Vec<WaKV> = Vec.new<WaKV>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        out.push(move WaKV { key: xs[i].key.clone(), val: xs[i].val.clone() })
+        continue(i + 1)
+    }
+    out
+}
+
+fn wa_copy_shellmap(xs: Vec<WaShellKV>) -> Vec<WaShellKV> {
+    let out: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        out.push(move WaShellKV { key: xs[i].key.clone(), files: wa_dedupe_strs(xs[i].files.clone()) })
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_clear_client_setups() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let pre = wa_load_setup_state()
+    let snapshot_clients = wa_copy_kvmap(pre.configured)
+    let snapshot_shell = wa_copy_shellmap(pre.managed_shell)
+    let _ = wa_disable_client_setup("claude_code")
+    let _ = wa_disable_client_setup("codex")
+    let _ = wa_disable_client_setup("codex_gui")
+    let planned = wa_planned_client_ids()
+    loop (i: u64 = 0) {
+        if i >= planned.len() { break }
+        let id = planned[i]
+        if wa_state_contains(pre.configured.clone(), id.clone()) {
+            let _ = wa_disable_client_setup(id)
+        }
+        continue(i + 1)
+    }
+    if snapshot_clients.len() > 0u64 {
+        let state = wa_load_setup_state()
+        state.remembered = snapshot_clients
+        state.remembered_shell = snapshot_shell
+        return wa_write_setup_state(state)
+    }
+    .None
+}
+
+pub fn wa_set_rtk_disabled() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let state = wa_load_setup_state()
+    state.rtk_disabled = true
+    match wa_write_setup_state(state) {
+        .Some(err) => { return .Some(err) }
+        .None => {}
+    }
+    let targets = wa_resolve_client_shell_targets_for_cleanup(state, "claude_code")
+    let _ = wa_remove_shell_block(targets, "managed_rtk")
+    let cands = wa_claude_settings_candidates()
+    loop (i: u64 = 0) {
+        if i >= cands.len() { break }
+        let _ = wa_strip_headroom_hook_from_settings(cands[i].clone())
+        continue(i + 1)
+    }
+    let hook_path = wa_headroom_rtk_hook_path()
+    if wa_path_exists(hook_path.clone()) { let _ = wa_remove_file(hook_path) }
+    let agents = wa_rtk_codex_agents_path()
+    let _ = wa_remove_managed_block(agents, "rtk")
+    .None
+}
+
+pub fn wa_remove_linux_launch_agents() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let out: Vec<str> = Vec.new<str>()
+    let autostart = wa_joinp(wa_config_home(), "autostart")
+    let names: Vec<str> = Vec.new<str>()
+    names.push("ai-switchboard.desktop")
+    names.push("AI Switchboard.desktop")
+    loop (i: u64 = 0) {
+        if i >= names.len() { break }
+        let path = wa_joinp(autostart.clone(), names[i])
+        if wa_path_exists(path.clone()) {
+            if wa_remove_file(path.clone()) { out.push(move path) }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_remove_managed_runtime_storage() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let out: Vec<str> = Vec.new<str>()
+    let data_local = wa_data_local_dir()
+    let app_dir = wa_joinp(data_local.clone(), "ai-switchboard")
+    let prev_dir = wa_joinp(data_local.clone(), "Mac AI Switchboard")
+    let legacy_dir = wa_joinp(data_local, "Headroom")
+    let dot_hr = wa_joinp(wa_home_dir(), ".headroom")
+    let targets: Vec<str> = Vec.new<str>()
+    targets.push(app_dir)
+    targets.push(prev_dir)
+    targets.push(legacy_dir)
+    targets.push(dot_hr)
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        if wa_path_exists(targets[i].clone()) {
+            if wa_remove_dir_all(targets[i].clone()) { out.push(move targets[i].clone()) }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_remove_linux_app_state() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let out: Vec<str> = Vec.new<str>()
+    let agents = wa_remove_linux_launch_agents()
+    loop (i: u64 = 0) {
+        if i >= agents.len() { break }
+        out.push(move agents[i].clone())
+        continue(i + 1)
+    }
+    let data_home = wa_data_local_dir()
+    let cache_home = wa_cache_home()
+    let targets: Vec<str> = Vec.new<str>()
+    targets.push(wa_joinp(data_home.clone(), "com.tarunagarwal.mac-ai-switchboard"))
+    targets.push(wa_joinp(cache_home, "com.tarunagarwal.mac-ai-switchboard"))
+    targets.push(wa_joinp(data_home, "headroom"))
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        if wa_path_exists(targets[i].clone()) {
+            if wa_remove_dir_all(targets[i].clone()) { out.push(move targets[i].clone()) }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_managed_backup_targets() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    let cands = wa_claude_settings_candidates()
+    loop (i: u64 = 0) {
+        if i >= cands.len() { break }
+        out.push(cands[i].clone())
+        continue(i + 1)
+    }
+    out.push(wa_headroom_rtk_hook_path())
+    out.push(wa_headroom_markitdown_hook_path())
+    out.push(wa_codex_config_path())
+    out.push(wa_grok_config_path())
+    out.push(wa_vscode_settings_path())
+    let shells = wa_all_shell_paths()
+    loop (i: u64 = 0) {
+        if i >= shells.len() { break }
+        out.push(shells[i].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_sweep_managed_backups(target: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<str> = Vec.new<str>()
+    let parent = match wa_path_parent(target.clone()) { .Some(p) => p, .None => return out }
+    let fname = wa_basename(target.clone())
+    if fname.len() == 0u64 { return out }
+    let hp = "${fname}.headroom-backup-"
+    let np = "${fname}.nommer-backup-"
+    let names = wa_list_names(parent.clone())
+    loop (i: u64 = 0) {
+        if i >= names.len() { break }
+        let n = names[i]
+        if wa_starts_at(n, 0, hp.clone()) || wa_starts_at(n, 0, np.clone()) {
+            let p = wa_joinp(parent.clone(), n)
+            if wa_remove_file(p.clone()) { out.push(move p) }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wa_perform_full_cleanup() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let removed: Vec<str> = Vec.new<str>()
+    let _ = wa_clear_client_setups()
+    let cands = wa_claude_settings_candidates()
+    loop (i: u64 = 0) {
+        if i >= cands.len() { break }
+        if wa_strip_headroom_hook_from_settings(cands[i].clone()) {
+            removed.push(cands[i].clone())
+        }
+        continue(i + 1)
+    }
+    let hooks: Vec<str> = Vec.new<str>()
+    hooks.push(wa_headroom_rtk_hook_path())
+    hooks.push(wa_headroom_markitdown_hook_path())
+    loop (i: u64 = 0) {
+        if i >= hooks.len() { break }
+        if wa_path_exists(hooks[i].clone()) {
+            if wa_remove_file(hooks[i].clone()) { removed.push(hooks[i].clone()) }
+        }
+        continue(i + 1)
+    }
+    let _ = wa_remove_managed_block(wa_rtk_codex_agents_path(), "rtk")
+    let _ = wa_disable_caveman_integration()
+    let ss = wa_setup_state_path()
+    if wa_path_exists(ss.clone()) { let _ = wa_remove_file(ss) }
+    let rs = wa_remove_managed_runtime_storage()
+    loop (i: u64 = 0) {
+        if i >= rs.len() { break }
+        removed.push(rs[i].clone())
+        continue(i + 1)
+    }
+    let la = wa_remove_linux_launch_agents()
+    loop (i: u64 = 0) {
+        if i >= la.len() { break }
+        removed.push(la[i].clone())
+        continue(i + 1)
+    }
+    let las = wa_remove_linux_app_state()
+    loop (i: u64 = 0) {
+        if i >= las.len() { break }
+        removed.push(las[i].clone())
+        continue(i + 1)
+    }
+    let targets = wa_managed_backup_targets()
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        let swept = wa_sweep_managed_backups(targets[i].clone())
+        loop (k: u64 = 0) {
+            if k >= swept.len() { break }
+            removed.push(swept[k].clone())
+            continue(k + 1)
+        }
+        continue(i + 1)
+    }
+    removed
+}
+
+fn wa_purge_report_json(removed: Vec<str>) -> str {
+    let notes: Vec<WaJVal> = Vec.new<WaJVal>()
+    notes.push(move WaJVal.Str("Persisted Activity feed facts were reset.".clone()))
+    notes.push(move WaJVal.Str("App-owned proxy logs were removed when a runtime log directory was provided.".clone()))
+    notes.push(move WaJVal.Str("Live proxy memory is not changed; restart the runtime after disabling full message logging.".clone()))
+    let rem: Vec<WaJVal> = Vec.new<WaJVal>()
+    loop (i: u64 = 0) {
+        if i >= removed.len() { break }
+        rem.push(move WaJVal.Str(removed[i].clone()))
+        continue(i + 1)
+    }
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    ms.push(move WaJMember { key: "purged".clone(), val: WaJVal.Bool(true) })
+    ms.push(move WaJMember { key: "removedPaths".clone(), val: WaJVal.Arr(rem) })
+    ms.push(move WaJMember { key: "notes".clone(), val: WaJVal.Arr(notes) })
+    wa_jpretty(WaJVal.Obj(ms))
+}
+
+pub fn wa_purge_message_logs(activity_facts_path: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let removed: Vec<str> = Vec.new<str>()
+    if wa_path_exists(activity_facts_path.clone()) {
+        if wa_remove_file(activity_facts_path.clone()) {
+            removed.push(move activity_facts_path.clone())
+        }
+    }
+    wa_purge_report_json(removed)
+}
+
+pub fn wa_log_init() needs { std.sys.Fs, std.sys.Env } {
+    let dir = wa_joinp(wa_data_local_dir(), "headroom")
+    let _ = wa_make_dir_all(dir.clone())
+    let path = wa_joinp(dir, "mac-ai-switchboard.log")
+    if !wa_path_exists(path.clone()) {
+        let _ = wa_write_text(path, "".clone())
+    }
+}

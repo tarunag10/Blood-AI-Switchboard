@@ -1,0 +1,320 @@
+namespace switchboard
+
+// Planned-sidecar provider config cleanup (OpenCode, Windsurf, Zed, Grok,
+// Continue, Aider, Goose).
+
+const OPENCODE_EXPECTED: str = "{\"npm\":\"@ai-sdk/openai\",\"name\":\"AI Switchboard\",\"options\":{\"baseURL\":\"http://127.0.0.1:6767/v1\"},\"models\":{\"headroom\":{\"name\":\"Headroom Router\"}}}"
+
+fn wa_json_remove_marker_keys(root: WaJVal, suffix: str) -> (WaJVal, bool) {
+    let cur = wa_jclone(root)
+    let changed = false
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let slug = prefixes[i]
+        let ks = "// >>> ${slug}:${suffix} >>>"
+        let ke = "// <<< ${slug}:${suffix} <<<"
+        if wa_jget(cur.clone(), ks.clone()) is .Some(_) {
+            cur = wa_jremove(cur, ks)
+            changed = true
+        }
+        if wa_jget(cur.clone(), ke.clone()) is .Some(_) {
+            cur = wa_jremove(cur, ke)
+            changed = true
+        }
+        continue(i + 1)
+    }
+    (wa_jclone(cur), changed)
+}
+
+pub fn wa_remove_opencode_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_opencode_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root0 = match wa_parse_json_object(raw) { .Some(v) => v, .None => return }
+    match wa_jget(root0.clone(), "provider") {
+        .None => return,
+        .Some(pv) => {
+            if !wa_jis_obj(pv.clone()) { return }
+            let pms = wa_jobj_members(wa_jclone(pv))
+            let actual = wa_jget(pv, "headroom")
+            match actual {
+                .None => return,
+                .Some(av) => {
+                    let expected = wa_json_parse(OPENCODE_EXPECTED.clone()) ?? WaJVal.Null
+                    if wa_jpretty(av) != wa_jpretty(expected) { return }
+                }
+            }
+            let pnew = wa_jremove(WaJVal.Obj(pms), "headroom")
+            let pms2 = wa_jobj_members(wa_jclone(pnew.clone()))
+            let root = root0
+            if pms2.len() == 0u64 {
+                root = wa_jremove(root, "provider")
+            } else {
+                root = wa_jset(root, "provider", move pnew)
+            }
+            let _ = wa_backup_if_exists(path.clone())
+            let _ = wa_write_json_pretty(path, root)
+        }
+    }
+}
+
+fn wa_remove_marker_settings(path: str, suffix: str) -> (WaJVal, bool) needs { std.sys.Fs } {
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root = match wa_parse_json_object(raw) { .Some(v) => v, .None => return (WaJVal.Null, false) }
+    let (after_markers, ch1) = wa_json_remove_marker_keys(root, suffix)
+    let changed = ch1
+    let cur = after_markers
+    match wa_jget(cur.clone(), "anthropic.baseUrl") {
+        .Some(v) => {
+            if wa_jstr(v) is .Some(s) {
+                if s == HEADROOM_BASE_URL {
+                    cur = wa_jremove(cur, "anthropic.baseUrl")
+                    changed = true
+                }
+            }
+        }
+        .None => {}
+    }
+    (wa_jclone(cur), changed)
+}
+
+pub fn wa_remove_windsurf_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_windsurf_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let (root, changed) = wa_remove_marker_settings(path.clone(), "windsurf")
+    if !changed { return }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_json_pretty(path, root)
+}
+
+pub fn wa_remove_zed_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_zed_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let (root, changed) = wa_remove_marker_settings(path.clone(), "zed")
+    if !changed { return }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_json_pretty(path, root)
+}
+
+fn wa_grok_section_bounds(lines: Vec<str>) -> Option<(u64, u64)> {
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= lines.len() { break std.u64.MAX }
+        if lines[i].trim() == "[endpoints]" { break i }
+        continue(i + 1)
+    }
+    if start == std.u64.MAX { return .None }
+    let end: u64 = loop (i: u64 = start + 1u64) {
+        if i >= lines.len() { break lines.len() }
+        let t = lines[i].trim()
+        if wa_starts_at(t, 0, "[") && !wa_starts_at(t, 0, "#") { break i }
+        continue(i + 1)
+    }
+    .Some((start, end))
+}
+
+pub fn wa_remove_grok_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_grok_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let start_marker = "# >>> ai-switchboard:grok >>>"
+    let end_marker = "# <<< ai-switchboard:grok <<<"
+    let endpoint_line = "models_base_url = \"http://127.0.0.1:6767/v1\""
+    let start = match wa_find_opt(raw.clone(), start_marker.clone()) { .Some(v) => v, .None => return }
+    let rel = match wa_find_opt(raw[start..raw.len()], end_marker.clone()) { .Some(v) => v, .None => return }
+    let end = start + rel + end_marker.len()
+    let block = raw[start..end]
+    if !wa_contains(block, endpoint_line) { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str(raw[0..start])
+    out.push_str(raw[end..raw.len()])
+    let next0 = out.to_str() ?? ""
+    let lines = wa_split_lines(next0)
+    let next = wa_dup_str(next0)
+    match wa_grok_section_bounds(lines.clone()) {
+        .Some(bounds) => {
+            let (ss, se) = bounds
+            let has_user = false
+            loop (i: u64 = ss + 1u64) {
+                if i >= se { break }
+                let t = lines[i].trim()
+                if t.len() > 0 && !wa_starts_at(t, 0, "#") { has_user = true; break }
+                continue(i + 1)
+            }
+            if !has_user {
+                let kept: Vec<str> = Vec.new<str>()
+                let l = wa_split_lines(next0)
+                loop (i: u64 = 0) {
+                    if i >= l.len() { break }
+                    if !(i >= ss && i < se) { kept.push(move wa_dup_str(l[i])) }
+                    continue(i + 1)
+                }
+                next = wa_join_raw_lines(kept)
+                if raw.len() > 0 && raw.byte(raw.len() - 1) == 10u8 && (next.len() == 0 || next.byte(next.len() - 1) != 10u8) {
+                    if next.len() > 0 { next = "${next}\n" }
+                }
+            }
+        }
+        .None => {}
+    }
+    // replace "\n\n\n" with "\n\n" once (Rust str::replace replaces all non-overlapping; loop until stable)
+    let cur = wa_dup_str(next)
+    loop {
+        let f = wa_find_opt(cur.clone(), "\n\n\n")
+        match f {
+            .None => break,
+            .Some(at) => {
+                let o = std.bytes.Bytes.new()
+                o.push_str(cur[0..at])
+                o.push_str("\n\n")
+                o.push_str(cur[at + 3u64..cur.len()])
+                cur = o.to_str() ?? ""
+            }
+        }
+    }
+    if cur == raw { return }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_text(path, cur)
+}
+
+fn wa_join_raw_lines(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(xs[i])
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+fn wa_ym_str(ms: Vec<WaYMember>, key: str) -> Option<str> {
+    match wa_ym_get(ms, key) {
+        .Some(v) => {
+            match v {
+                .Str(s) => .Some(s),
+                _ => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+fn wa_continue_entry_matches(entry: WaYVal) -> bool {
+    if !wa_yis_obj(entry.clone()) { return false }
+    let ms = wa_yobj_members(wa_yclone(entry))
+    let n = wa_ym_str(ms.clone(), "name")
+    let p = wa_ym_str(ms.clone(), "provider")
+    let m = wa_ym_str(ms.clone(), "model")
+    let b = wa_ym_str(ms, "apiBase")
+    if n is .Some(ns) {
+        if ns == "AI Switchboard" {
+            if p is .Some(ps) {
+                if ps == "openai" {
+                    if m is .Some(msv) {
+                        if msv == "headroom" {
+                            if b is .Some(bs) {
+                                if bs == HEADROOM_OPENAI_BASE_URL { return true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn wa_yis_obj(v: WaYVal) -> bool {
+    match v {
+        .Obj(_) => true,
+        _ => false,
+    }
+}
+
+pub fn wa_remove_continue_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_continue_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root = match wa_yaml_parse(raw.clone()) { .Some(v) => v, .None => return }
+    if !wa_yis_obj(root.clone()) { return }
+    let rms = wa_yobj_members(wa_yclone(root.clone()))
+    match wa_ym_get(rms.clone(), "models") {
+        .None => return,
+        .Some(mv) => {
+            if !wa_yis_arr(mv.clone()) { return }
+            let arr = wa_yarr_items(wa_yclone(mv))
+            let kept: Vec<WaYVal> = Vec.new<WaYVal>()
+            loop (i: u64 = 0) {
+                if i >= arr.len() { break }
+                if !wa_continue_entry_matches(arr[i].clone()) { kept.push(move wa_ylone(arr[i])) }
+                continue(i + 1)
+            }
+            if kept.len() == arr.len() { return }
+            let ms = rms
+            let _ = wa_ym_set(mut ms, "models", WaYVal.Arr(kept))
+            let next = wa_yaml_serialize(WaYVal.Obj(ms))
+            if next == raw { return }
+            let _ = wa_backup_if_exists(path.clone())
+            let _ = wa_write_text(path, next)
+        }
+    }
+}
+
+fn wa_ylone(v: WaYVal) -> WaYVal {
+    wa_yclone(v)
+}
+
+fn wa_yis_arr(v: WaYVal) -> bool {
+    match v {
+        .Arr(_) => true,
+        _ => false,
+    }
+}
+
+pub fn wa_remove_aider_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_aider_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root = match wa_yaml_parse(raw.clone()) { .Some(v) => v, .None => return }
+    if !wa_yis_obj(root.clone()) { return }
+    let ms = wa_yobj_members(wa_yclone(root))
+    let cur = match wa_ym_str(ms.clone(), "openai-api-base") { .Some(s) => s, .None => return }
+    if cur != HEADROOM_OPENAI_BASE_URL { return }
+    let ms2 = ms
+    let _ = wa_ym_remove(mut ms2, "openai-api-base")
+    let next = wa_yaml_serialize(WaYVal.Obj(ms2))
+    if next == raw { return }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_text(path, next)
+}
+
+pub fn wa_remove_goose_provider_config() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_goose_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root = match wa_yaml_parse(raw) { .Some(v) => v, .None => return }
+    if !wa_yis_obj(root.clone()) { return }
+    let ms = wa_yobj_members(wa_yclone(root))
+    let active = match wa_ym_str(ms.clone(), "active_provider") { .Some(s) => s, .None => return }
+    let kind = wa_ascii_lower(active.trim())
+    if kind != "openai" && kind != "anthropic" { return }
+    let ms2 = ms
+    if kind == "openai" {
+        let url = wa_ym_str(ms2.clone(), "OPENAI_BASE_URL")
+        let pathv = wa_ym_str(ms2.clone(), "OPENAI_BASE_PATH")
+        let ok = match url { .Some(u) => u == HEADROOM_OPENAI_BASE_URL, .None => false }
+        let ok2 = match pathv { .Some(p) => p == "v1/chat/completions", .None => false }
+        if !(ok && ok2) { return }
+        let _ = wa_ym_remove(mut ms2, "OPENAI_BASE_URL")
+        let _ = wa_ym_remove(mut ms2, "OPENAI_BASE_PATH")
+    } else {
+        let host = wa_ym_str(ms2.clone(), "ANTHROPIC_HOST")
+        let ok = match host { .Some(h) => h == HEADROOM_BASE_URL, .None => false }
+        if !ok { return }
+        let _ = wa_ym_remove(mut ms2, "ANTHROPIC_HOST")
+    }
+    let next = wa_yaml_serialize(WaYVal.Obj(ms2))
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_text(path, next)
+}

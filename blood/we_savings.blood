@@ -1,0 +1,1014 @@
+namespace switchboard
+
+// Port of src/lib/savingsCalculator.ts display/ledger helpers.
+// All functions take explicit JSON fixtures plus a deterministic `today` key.
+
+pub fn we_savings_scope_label(scope: str) -> str {
+    match scope {
+        "session" => "current app session".clone(),
+        "repo" => "current repo".clone(),
+        "today" => "today".clone(),
+        "week" => "this week".clone(),
+        "month" => "this month".clone(),
+        "lifetime" => "lifetime".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn we_platform_display_name() -> str {
+    "AI Switchboard for Mac".clone()
+}
+
+pub fn we_savings_scope_definition(scope: str) -> str {
+    match scope {
+        "session" => "Current app session includes live Headroom and backend attribution counters since this ${we_platform_display_name()} launch. It is reset on app restart and is not a repo total.".clone(),
+        "repo" => "Current repo includes Repo Intelligence context-pack estimates for the indexed repository only. Runtime and RTK traffic are excluded until backend repo-scoped history exists.".clone(),
+        "today" => "Today includes saved local daily history for the current UTC date plus same-day RTK counters when available.".clone(),
+        "week" => "This week is the trailing seven-day local history window, including today, plus matching RTK daily rows.".clone(),
+        "month" => "This month includes saved local history for the current UTC month plus matching RTK daily rows.".clone(),
+        "lifetime" => "Lifetime includes all saved local Switchboard history and all-time RTK totals on this Mac.".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn we_source_label(source: str) -> str {
+    match source {
+        "headroom_engine" => "Headroom".clone(),
+        "rtk" => "RTK".clone(),
+        "repo_intelligence" => "Repo Intelligence".clone(),
+        "caveman" => "Caveman".clone(),
+        "ponytail" => "Ponytail".clone(),
+        "markitdown" => "MarkItDown".clone(),
+        "compact_chinese" => "Compact Chinese".clone(),
+        _ => source.clone(),
+    }
+}
+
+pub fn we_source_meta_id(source: str) -> str {
+    match source {
+        "headroom_engine" => "headroom_attribution_events".clone(),
+        "rtk" => "rtk_attribution_events".clone(),
+        "repo_intelligence" => "repo_intelligence_attribution_events".clone(),
+        "caveman" => "caveman_attribution_events".clone(),
+        "ponytail" => "ponytail_attribution_events".clone(),
+        "markitdown" => "markitdown_attribution_events".clone(),
+        "compact_chinese" => "compact_chinese_attribution_events".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn we_source_meta_kind(source: str) -> str {
+    match source {
+        "headroom_engine" => "runtime".clone(),
+        "rtk" => "command_output".clone(),
+        "repo_intelligence" => "repo_context".clone(),
+        "caveman" => "terse_output".clone(),
+        "ponytail" => "change_scope".clone(),
+        "markitdown" => "doc_preprocess".clone(),
+        "compact_chinese" => "terse_output".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn we_source_unit_label(source: str) -> str {
+    if source == "rtk" { return "command".clone() }
+    if source == "repo_intelligence" { return "pack".clone() }
+    if source == "caveman" || source == "compact_chinese" || source == "ponytail" || source == "markitdown" { return "evidence unit".clone() }
+    "request".clone()
+}
+
+pub fn we_source_order() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("headroom_engine".clone())
+    v.push("rtk".clone())
+    v.push("repo_intelligence".clone())
+    v.push("caveman".clone())
+    v.push("ponytail".clone())
+    v.push("markitdown".clone())
+    v.push("compact_chinese".clone())
+    v
+}
+
+pub fn we_fmt_usd(value: f64) -> str {
+    if value < 0.0 {
+        return "-${we_dollar()}${we_intl_fixed(0.0 - value, 2)}"
+    }
+    "${we_dollar()}${we_intl_fixed(value, 2)}"
+}
+
+pub fn we_fmt_tokens_js(value: f64) -> str {
+    we_group_fixed("${we_f64_round(value)}")
+}
+
+pub fn we_fmt_duration_ms(value: f64) -> str {
+    if value < 1000.0 {
+        return "${we_f64_round(value)}ms"
+    }
+    "${we_intl_max1(value / 1000.0)}s"
+}
+
+pub fn we_fmt_percent(value: Option<f64>) -> str {
+    match value {
+        .None => "waiting for usage".clone(),
+        .Some(v) => "${we_intl_fixed(v, 1)}%"
+    }
+}
+
+pub fn we_build_addon_estimate(baseline_in: f64, optimized_in: f64) -> WeJVal {
+    let baseline = if baseline_in > 0.0 { baseline_in } else { 0.0 }
+    let optimized = if optimized_in > 0.0 { optimized_in } else { 0.0 }
+    let tokens_avoided = if baseline - optimized > 0.0 { baseline - optimized } else { 0.0 }
+    let savings_pct = if baseline > 0.0 { (tokens_avoided / baseline) * 100.0 } else { 0.0 }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "baselineTokens".clone(), val: WeJVal.Num(we_js_num(baseline)) })
+    f.push(WeJMember { key: "optimizedTokens".clone(), val: WeJVal.Num(we_js_num(optimized)) })
+    f.push(WeJMember { key: "tokensAvoided".clone(), val: WeJVal.Num(we_js_num(tokens_avoided)) })
+    f.push(WeJMember { key: "savingsPct".clone(), val: WeJVal.Num(we_js_num(savings_pct)) })
+    WeJVal.Obj(f)
+}
+
+// ---------- summary ----------
+
+pub fn we_daily_sum_between(daily: Vec<WeJVal>, scope: str, today: str) -> (f64, f64, f64) {
+    let saved_usd: f64 = 0.0
+    let saved_tokens: f64 = 0.0
+    let sent_tokens: f64 = 0.0
+    let week_start = we_add_days_key(today.clone(), 0i64 - 6i64)
+    let month = if today.len() >= 7 { today[0..7].clone() } else { "".clone() }
+    loop (i: u64 = 0) {
+        if i >= daily.len() { break }
+        let p = daily[i].clone()
+        let date = we_s_or(p.clone(), "date".clone(), "".clone())
+        let ok = if scope == "today" { date == today }
+            else if scope == "week" { date >= week_start && date <= today }
+            else if scope == "month" { we_starts_at(date.clone(), 0, month.clone()) }
+            else { false }
+        if ok {
+            saved_usd = saved_usd + we_f(p.clone(), "estimatedSavingsUsd".clone())
+            saved_tokens = saved_tokens + we_f(p.clone(), "estimatedTokensSaved".clone())
+            sent_tokens = sent_tokens + we_f(p.clone(), "totalTokensSent".clone())
+        }
+        continue(i + 1)
+    }
+    (saved_usd, saved_tokens, sent_tokens)
+}
+
+pub fn we_summary_json(scope: str, requests: f64, saved_tokens: f64, saved_usd: f64, sent_tokens: f64, before_tokens: f64, savings_pct: Option<f64>, data_label: str) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "scope".clone(), val: WeJVal.Str(scope.clone()) })
+    f.push(WeJMember { key: "requests".clone(), val: WeJVal.Num(we_js_num(requests)) })
+    f.push(WeJMember { key: "savedTokens".clone(), val: WeJVal.Num(we_js_num(saved_tokens)) })
+    f.push(WeJMember { key: "savedUsd".clone(), val: WeJVal.Num(we_js_num(saved_usd)) })
+    f.push(WeJMember { key: "conservativeSavedUsd".clone(), val: WeJVal.Num(we_js_num(saved_usd * 0.5)) })
+    f.push(WeJMember { key: "sentTokens".clone(), val: WeJVal.Num(we_js_num(sent_tokens)) })
+    f.push(WeJMember { key: "beforeTokens".clone(), val: WeJVal.Num(we_js_num(before_tokens)) })
+    let pct = match savings_pct {
+        .Some(p) => WeJVal.Num(we_js_num(p)),
+        .None => WeJVal.Null,
+    }
+    f.push(WeJMember { key: "savingsPct".clone(), val: pct })
+    f.push(WeJMember { key: "dataLabel".clone(), val: WeJVal.Str(data_label.clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_build_summary(dashboard: WeJVal, scope: str, today: str) -> WeJVal {
+    if scope == "session" {
+        let usage = we_arr(dashboard.clone(), "recentUsage".clone())
+        let sent_tokens: f64 = 0.0
+        loop (i: u64 = 0) {
+            if i >= usage.len() { break }
+            let ev = usage[i].clone()
+            sent_tokens = sent_tokens + we_f(ev.clone(), "estimatedInputTokens".clone()) + we_f(ev.clone(), "estimatedOutputTokens".clone())
+            continue(i + 1)
+        }
+        let sess_saved = we_f(dashboard.clone(), "sessionEstimatedTokensSaved".clone())
+        let before = sent_tokens + sess_saved
+        let sess_pct = we_f(dashboard.clone(), "sessionSavingsPct".clone())
+        let pct: Option<f64> = if before > 0.0 { .Some((sess_saved / before) * 100.0) }
+            else if sess_pct > 0.0 { .Some(sess_pct) }
+            else { Option<f64>.None }
+        return we_summary_json(scope, we_f(dashboard.clone(), "sessionRequests".clone()), sess_saved, we_f(dashboard.clone(), "sessionEstimatedSavingsUsd".clone()), sent_tokens, before, pct, "Current app session".clone())
+    }
+    if scope == "repo" {
+        return we_summary_json(scope, 0.0, 0.0, 0.0, 0.0, 0.0, Option<f64>.None, "Current repo context estimate".clone())
+    }
+    let daily = we_arr(dashboard.clone(), "dailySavings".clone())
+    let history_ready = we_b(dashboard.clone(), "savingsHistoryLoaded".clone(), false)
+    let (ds_usd, ds_tokens, ds_sent) = we_daily_sum_between(daily.clone(), scope.clone(), today)
+    let use_scoped = scope == "today" || scope == "week" || scope == "month"
+    let lifetime_tokens = we_f(dashboard.clone(), "lifetimeEstimatedTokensSaved".clone())
+    let lifetime_usd = we_f(dashboard.clone(), "lifetimeEstimatedSavingsUsd".clone())
+    let saved_tokens = if use_scoped { ds_tokens } else { if history_ready { lifetime_tokens } else { 0.0 } }
+    let saved_usd = if use_scoped { ds_usd } else { if history_ready { lifetime_usd } else { 0.0 } }
+    let daily_sent: f64 = 0.0
+    loop (j: u64 = 0) {
+        if j >= daily.len() { break }
+        daily_sent = daily_sent + we_f(daily[j].clone(), "totalTokensSent".clone())
+        continue(j + 1)
+    }
+    let sent_tokens = if use_scoped { ds_sent } else { if history_ready { daily_sent } else { 0.0 } }
+    let before = sent_tokens + saved_tokens
+    let pct: Option<f64> = if before > 0.0 { .Some((saved_tokens / before) * 100.0) } else { Option<f64>.None }
+    let requests = if scope == "lifetime" { we_f(dashboard.clone(), "lifetimeRequests".clone()) } else { 0.0 }
+    let label = if scope == "today" { "Tracked switchboard usage today".clone() }
+        else if scope == "week" { "Tracked switchboard usage this week".clone() }
+        else if scope == "month" { "Tracked switchboard usage this month".clone() }
+        else if history_ready { "All tracked switchboard usage".clone() }
+        else { "Waiting for saved local history".clone() }
+    we_summary_json(scope, requests, saved_tokens, saved_usd, sent_tokens, before, pct, label)
+}
+
+// ---------- breakdown ----------
+
+pub fn we_rtk_detail(commands: f64, saved_tokens: f64, input_tokens: f64, output_tokens: f64, total_time_ms: f64, scope_label: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    if commands > 0.0 {
+        parts.push("${we_group_fixed("${we_f64_round(commands)}")} command outputs compressed locally ${scope_label}".clone())
+    } else {
+        parts.push("Command-output tokens compressed locally ${scope_label}".clone())
+    }
+    if input_tokens > 0.0 || output_tokens > 0.0 {
+        parts.push("RTK measured ${we_fmt_tokens_js(input_tokens)} input tokens, ${we_fmt_tokens_js(output_tokens)} output tokens, and ${we_fmt_tokens_js(saved_tokens)} saved tokens".clone())
+    }
+    if input_tokens > 0.0 {
+        let pct = (saved_tokens / input_tokens) * 100.0
+        parts.push("${we_fmt_percent(Option<f64>.Some(pct))} saved vs input".clone())
+    }
+    if total_time_ms > 0.0 {
+        parts.push("${we_fmt_duration_ms(total_time_ms)} total RTK processing time".clone())
+    }
+    let joined = std.text.join(parts, ". ".clone())
+    "${joined}."
+}
+
+pub fn we_breakdown_row_json(id: str, label: str, source: str, kind: str, confidence: str, saved_tokens: f64, saved_usd: Option<f64>, detail: str) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(id.clone()) })
+    f.push(WeJMember { key: "label".clone(), val: WeJVal.Str(label.clone()) })
+    f.push(WeJMember { key: "source".clone(), val: WeJVal.Str(source.clone()) })
+    f.push(WeJMember { key: "kind".clone(), val: WeJVal.Str(kind.clone()) })
+    f.push(WeJMember { key: "confidence".clone(), val: WeJVal.Str(confidence.clone()) })
+    f.push(WeJMember { key: "savedTokens".clone(), val: WeJVal.Num(we_js_num(saved_tokens)) })
+    let usd = match saved_usd { .Some(v) => WeJVal.Num(we_js_num(v)), .None => WeJVal.Null }
+    f.push(WeJMember { key: "savedUsd".clone(), val: usd })
+    f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str(detail.clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_positive_session_events(events: Vec<WeJVal>) -> Vec<WeJVal> {
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= events.len() { break }
+        let ev = events[i].clone()
+        if we_s_or(ev.clone(), "scope".clone(), "".clone()) == "session"
+            && (we_f(ev.clone(), "deltaTokensSaved".clone()) > 0.0 || we_f(ev.clone(), "deltaUsd".clone()) > 0.0 || we_f(ev.clone(), "requestDelta".clone()) > 0.0) {
+            out.push(ev.clone())
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_conf_rank3(c: str) -> i64 {
+    if c == "measured" { 3i64 } else if c == "estimated" { 2i64 } else { 1i64 }
+}
+
+pub fn we_max0(v: f64) -> f64 {
+    if v > 0.0 { v } else { 0.0 }
+}
+
+pub fn we_strongest_confidence(events: Vec<WeJVal>) -> str {
+    let strongest: str = "inferred".clone()
+    loop (i: u64 = 0) {
+        if i >= events.len() { break }
+        let c = we_s_or(events[i].clone(), "confidence".clone(), "inferred".clone())
+        if we_conf_rank3(c.clone()) > we_conf_rank3(strongest.clone()) { strongest = c.clone() }
+        continue(i + 1)
+    }
+    strongest
+}
+
+pub fn we_source_evidence_caveat(confidence: str, source: str) -> str {
+    if confidence == "measured" { return "Observed from local counters for this source.".clone() }
+    if confidence == "estimated" {
+        if source == "repo_intelligence" { return "Estimated from a local Repo Intelligence full-scan vs selected-pack token delta; not provider-spend dollars.".clone() }
+        if source == "markitdown" { return "Estimated from a smoke-tested managed MarkItDown hook or instruction-file change; not a per-document provider bill.".clone() }
+        if source == "ponytail" { return "Estimated from verified Switchboard-managed Ponytail guidance in configured agent clients; not runtime-measured output.".clone() }
+        if source == "caveman" { return "Estimated from changed Caveman-managed instruction files and the audited terse-output template delta.".clone() }
+        if source == "compact_chinese" { return "Estimated from changed Compact Chinese managed instruction files and the audited terse-output template delta.".clone() }
+        return "Estimated from saved history or cost model; not a per-request proof.".clone()
+    }
+    "Modelled from a template, context-pack, or workflow delta.".clone()
+}
+
+pub fn we_breakdown_backend_rows(events: Vec<WeJVal>) -> Vec<WeJVal> {
+    let durable = we_positive_session_events(events)
+    let sources = we_source_order()
+    let rows: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (s: u64 = 0) {
+        if s >= sources.len() { break }
+        let source = sources[s].clone()
+        let src_events: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (i: u64 = 0) {
+            if i >= durable.len() { break }
+            if we_s_or(durable[i].clone(), "source".clone(), "".clone()) == source { src_events.push(durable[i].clone()) }
+            continue(i + 1)
+        }
+        if src_events.len() > 0 {
+            let strongest = we_strongest_confidence(src_events.clone())
+            let saved_tokens: f64 = 0.0
+            let saved_usd: f64 = 0.0
+            let requests: f64 = 0.0
+            let first_ev: str = "".clone()
+            let mut_has_ev = false
+            loop (j: u64 = 0) {
+                if j >= src_events.len() { break }
+                let ev = src_events[j].clone()
+                let dts = we_f(ev.clone(), "deltaTokensSaved".clone())
+                if dts > 0.0 { saved_tokens = saved_tokens + dts }
+                let dusd = we_f(ev.clone(), "deltaUsd".clone())
+                if dusd > 0.0 { saved_usd = saved_usd + dusd }
+                let rd = we_f(ev.clone(), "requestDelta".clone())
+                if rd > 0.0 { requests = requests + rd }
+                let evid = we_arr(ev.clone(), "evidence".clone())
+                loop (k: u64 = 0) {
+                    if k >= evid.len() { break }
+                    let item = match evid[k].clone() { .Str(x) => x, _ => "".clone() }
+                    if item.len() > 0 && !mut_has_ev {
+                        mut_has_ev = true
+                        first_ev = item.clone()
+                    }
+                    continue(k + 1)
+                }
+                continue(j + 1)
+            }
+            let evidence_detail = if mut_has_ev { " Evidence: ${first_ev}" } else { "".clone() }
+            let label = we_source_label(source.clone())
+            let unit = we_source_unit_label(source.clone())
+            let es = if src_events.len() == 1u64 { "" } else { "s" }
+            let rs = if requests == 1.0 { "" } else { "s" }
+            let detail = "${we_group_u64(src_events.len())} ${strongest} ${label} session event${es} across ${we_group_fixed("${we_f64_round(requests)}")} ${unit}${rs}.${evidence_detail}"
+            let usd_opt = if saved_usd > 0.0 { Option<f64>.Some(saved_usd) } else { Option<f64>.None }
+            rows.push(we_breakdown_row_json(we_source_meta_id(source.clone()), label, source.clone(), we_source_meta_kind(source.clone()), strongest.clone(), saved_tokens, usd_opt, detail.clone()))
+        }
+        continue(s + 1)
+    }
+    // sort by label
+    rows.sort_by(|a: WeJVal, b: WeJVal| -> Ordering {
+        let la = we_s_or(a.clone(), "label".clone(), "".clone())
+        let lb = we_s_or(b.clone(), "label".clone(), "".clone())
+        if la < lb { Ordering.Less } else if la > lb { Ordering.Greater } else { Ordering.Equal }
+    })
+    rows
+}
+
+pub fn we_rtk_scoped(daily: Vec<WeJVal>, scope: str, today: str) -> (f64, f64, f64, f64, f64) {
+    let saved: f64 = 0.0
+    let commands: f64 = 0.0
+    let input: f64 = 0.0
+    let output: f64 = 0.0
+    let time: f64 = 0.0
+    let week_start = we_add_days_key(today.clone(), 0i64 - 6i64)
+    let month = if today.len() >= 7 { today[0..7].clone() } else { "".clone() }
+    loop (i: u64 = 0) {
+        if i >= daily.len() { break }
+        let p = daily[i].clone()
+        let date = we_s_or(p.clone(), "date".clone(), "".clone())
+        let ok = if scope == "today" { date == today }
+            else if scope == "week" { date >= week_start && date <= today }
+            else if scope == "month" { we_starts_at(date.clone(), 0, month.clone()) }
+            else { false }
+        if ok {
+            saved = saved + we_f(p.clone(), "savedTokens".clone())
+            commands = commands + we_f(p.clone(), "commands".clone())
+            let inp = we_f_or(p.clone(), "inputTokens".clone(), 0.0)
+            let outp = we_f_or(p.clone(), "outputTokens".clone(), 0.0)
+            let tm = we_f_or(p.clone(), "totalTimeMs".clone(), 0.0)
+            input = input + if inp > 0.0 { inp } else { 0.0 }
+            output = output + if outp > 0.0 { outp } else { 0.0 }
+            time = time + if tm > 0.0 { tm } else { 0.0 }
+        }
+        continue(i + 1)
+    }
+    (saved, commands, input, output, time)
+}
+
+pub fn we_build_breakdown(dashboard: WeJVal, scope: str, options: WeJVal, today: str) -> Vec<WeJVal> {
+    let summary = we_build_summary(dashboard.clone(), scope.clone(), today.clone())
+    let sum_saved_tokens = we_f(summary.clone(), "savedTokens".clone())
+    let sum_saved_usd = we_f(summary.clone(), "savedUsd".clone())
+    let rows: Vec<WeJVal> = Vec.new<WeJVal>()
+    if scope != "repo" || sum_saved_tokens > 0.0 || sum_saved_usd > 0.0 {
+        let conf = if scope == "session" { "measured" } else { "estimated" }
+        let detail = if scope == "session" { "Runtime compression measured in this app session." }
+            else if scope == "repo" { "Runtime savings are not attributed to a repo until backend repo-scoped history ships." }
+            else { "Runtime compression recorded across saved history." }
+        rows.push(we_breakdown_row_json("headroom".clone(), "Headroom".clone(), "headroom_engine".clone(), "runtime".clone(), conf.clone(), sum_saved_tokens, Option<f64>.Some(sum_saved_usd), detail.clone()))
+    }
+    // RTK runtimeStatus
+    let rt = match we_jfield(options.clone(), "runtimeStatus".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let rtk = match we_jfield(rt, "rtk".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let rtk_saved = we_max0(we_f_or(rtk.clone(), "totalSaved".clone(), 0.0))
+    let rtk_commands = we_max0(we_f_or(rtk.clone(), "totalCommands".clone(), 0.0))
+    let rtk_input = we_max0(we_f_or(rtk.clone(), "totalInput".clone(), 0.0))
+    let rtk_output = we_max0(we_f_or(rtk.clone(), "totalOutput".clone(), 0.0))
+    let rtk_time = we_max0(we_f_or(rtk.clone(), "totalTimeMs".clone(), 0.0))
+    if scope == "lifetime" && rtk_saved > 0.0 {
+        let detail = we_rtk_detail(rtk_commands, rtk_saved, rtk_input, rtk_output, rtk_time, "across all recorded RTK history".clone())
+        rows.push(we_breakdown_row_json("rtk".clone(), "RTK".clone(), "rtk".clone(), "command_output".clone(), "measured".clone(), rtk_saved, Option<f64>.None, detail))
+    }
+    let rtk_daily = we_arr(rtk.clone(), "daily".clone())
+    let (sd, sc, si, so, st) = we_rtk_scoped(rtk_daily, scope.clone(), today.clone())
+    let rtk_today = match we_jfield(options.clone(), "rtkToday".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let fb_saved: f64 = 0.0
+    let fb_commands: f64 = 0.0
+    let fb_input: f64 = 0.0
+    let fb_output: f64 = 0.0
+    let fb_time: f64 = 0.0
+    if scope == "today" && sd == 0.0 {
+        fb_saved = we_max0(we_f_or(rtk_today.clone(), "savedTokens".clone(), 0.0))
+        fb_commands = we_max0(we_f_or(rtk_today.clone(), "commands".clone(), 0.0))
+        fb_input = we_max0(we_f_or(rtk_today.clone(), "inputTokens".clone(), 0.0))
+        fb_output = we_max0(we_f_or(rtk_today.clone(), "outputTokens".clone(), 0.0))
+        fb_time = we_max0(we_f_or(rtk_today.clone(), "totalTimeMs".clone(), 0.0))
+    }
+    let ws = sd + fb_saved
+    let wc = sc + fb_commands
+    let wi = si + fb_input
+    let wo = so + fb_output
+    let wt = st + fb_time
+    if (scope == "today" || scope == "week" || scope == "month") && ws > 0.0 {
+        let sl = we_savings_scope_label(scope.clone())
+        let detail = we_rtk_detail(wc, ws, wi, wo, wt, sl.clone())
+        rows.push(we_breakdown_row_json("rtk_${scope}".clone(), "RTK ${sl}".clone(), "rtk".clone(), "command_output".clone(), "measured".clone(), ws, Option<f64>.None, detail))
+    }
+    let repo = match we_jfield(options.clone(), "repoSavings".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let repo_saved = we_max0(we_f_or(repo.clone(), "bestPackTokensAvoided".clone(), 0.0))
+    if repo_saved > 0.0 && scope != "today" && scope != "month" {
+        let pack = match we_jfield(repo.clone(), "bestPack".clone()) { .Some(x) => x, .None => WeJVal.Null }
+        let title = we_s_or(pack, "title".clone(), "Best context pack".clone())
+        let detail = "${title} avoids a broad full-repo scan; graph summary points agents at hubs, entrypoints, and tests."
+        rows.push(we_breakdown_row_json("repo_intelligence".clone(), "Repo Intelligence".clone(), "repo_intelligence".clone(), "repo_context".clone(), "estimated".clone(), repo_saved, Option<f64>.None, detail))
+    }
+    let cav = match we_jfield(options.clone(), "cavemanSavings".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let cav_saved = we_max0(we_f_or(cav, "tokensAvoided".clone(), 0.0))
+    if cav_saved > 0.0 {
+        rows.push(we_breakdown_row_json("caveman".clone(), "Caveman".clone(), "caveman".clone(), "terse_output".clone(), "inferred".clone(), cav_saved, Option<f64>.None, "Terse handoff template vs a verbose baseline (inferred, not yet runtime-measured).".clone()))
+    }
+    let pony = match we_jfield(options.clone(), "ponytailSavings".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let pony_saved = we_max0(we_f_or(pony, "tokensAvoided".clone(), 0.0))
+    if pony_saved > 0.0 {
+        rows.push(we_breakdown_row_json("ponytail".clone(), "Ponytail".clone(), "ponytail".clone(), "change_scope".clone(), "inferred".clone(), pony_saved, Option<f64>.None, "Smaller change slices avoid broad re-reads vs an unbounded rewrite baseline.".clone()))
+    }
+    let md = match we_jfield(options.clone(), "markitdownSavings".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let md_saved = we_max0(we_f_or(md, "tokensAvoided".clone(), 0.0))
+    if md_saved > 0.0 {
+        rows.push(we_breakdown_row_json("markitdown".clone(), "MarkItDown".clone(), "markitdown".clone(), "doc_preprocess".clone(), "estimated".clone(), md_saved, Option<f64>.None, "Markdown extract vs re-attaching the full source document each turn; the managed converter is smoke-tested before integration is enabled.".clone()))
+    }
+    if scope != "session" { return rows }
+    let backend = we_breakdown_backend_rows(we_arr(options.clone(), "attributionEvents".clone()))
+    if backend.len() == 0 { return rows }
+    let merged: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (b: u64 = 0) {
+        if b >= backend.len() { break }
+        merged.push(backend[b].clone())
+        continue(b + 1)
+    }
+    let b_sources: Vec<str> = Vec.new<str>()
+    loop (bs: u64 = 0) {
+        if bs >= backend.len() { break }
+        b_sources.push(we_s_or(backend[bs].clone(), "source".clone(), "".clone()))
+        continue(bs + 1)
+    }
+    loop (r: u64 = 0) {
+        if r >= rows.len() { break }
+        let src = we_s_or(rows[r].clone(), "source".clone(), "".clone())
+        if !b_sources.contains(src) { merged.push(rows[r].clone()) }
+        continue(r + 1)
+    }
+    merged
+}
+
+// ---------- ledger rows ----------
+
+pub fn we_ledger_extend(row: WeJVal, scope: str, recorded_at: str) -> WeJVal {
+    let confidence = we_s_or(row.clone(), "confidence".clone(), "inferred".clone())
+    let source = we_s_or(row.clone(), "source".clone(), "".clone())
+    let caveat = we_source_evidence_caveat(confidence, source)
+    let fields: Vec<WeJMember> = Vec.new<WeJMember>()
+    fields.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_s_or(row.clone(), "id".clone(), "".clone())) })
+    fields.push(WeJMember { key: "label".clone(), val: WeJVal.Str(we_s_or(row.clone(), "label".clone(), "".clone())) })
+    fields.push(WeJMember { key: "source".clone(), val: WeJVal.Str(we_s_or(row.clone(), "source".clone(), "".clone())) })
+    fields.push(WeJMember { key: "kind".clone(), val: WeJVal.Str(we_s_or(row.clone(), "kind".clone(), "".clone())) })
+    fields.push(WeJMember { key: "confidence".clone(), val: WeJVal.Str(confidence.clone()) })
+    fields.push(WeJMember { key: "savedTokens".clone(), val: WeJVal.Num(we_js_num(we_f(row.clone(), "savedTokens".clone()))) })
+    let usd = match we_opt_f(row.clone(), "savedUsd".clone()) { .Some(v) => WeJVal.Num(we_js_num(v)), .None => WeJVal.Null }
+    fields.push(WeJMember { key: "savedUsd".clone(), val: usd })
+    fields.push(WeJMember { key: "detail".clone(), val: WeJVal.Str(we_s_or(row.clone(), "detail".clone(), "".clone())) })
+    fields.push(WeJMember { key: "scope".clone(), val: WeJVal.Str(scope.clone()) })
+    fields.push(WeJMember { key: "recordedAt".clone(), val: WeJVal.Str(recorded_at.clone()) })
+    fields.push(WeJMember { key: "caveat".clone(), val: WeJVal.Str(caveat) })
+    WeJVal.Obj(fields)
+}
+
+pub fn we_ledger_backend_rows(events: Vec<WeJVal>, scope: str, recorded_at: str) -> Vec<WeJVal> {
+    let durable = we_positive_session_events(events)
+    let sources = we_source_order()
+    let rows: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (s: u64 = 0) {
+        if s >= sources.len() { break }
+        let source = sources[s].clone()
+        let src_events: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (i: u64 = 0) {
+            if i >= durable.len() { break }
+            if we_s_or(durable[i].clone(), "source".clone(), "".clone()) == source { src_events.push(durable[i].clone()) }
+            continue(i + 1)
+        }
+        if src_events.len() > 0 {
+            let strongest = we_strongest_confidence(src_events.clone())
+            let saved_tokens: f64 = 0.0
+            let saved_usd: f64 = 0.0
+            let requests: f64 = 0.0
+            let mut_has_ev = false
+            let first_ev: str = "".clone()
+            let latest_obs: str = "".clone()
+            loop (j: u64 = 0) {
+                if j >= src_events.len() { break }
+                let ev = src_events[j].clone()
+                let dts = we_f(ev.clone(), "deltaTokensSaved".clone())
+                if dts > 0.0 { saved_tokens = saved_tokens + dts }
+                let dusd = we_f(ev.clone(), "deltaUsd".clone())
+                if dusd > 0.0 { saved_usd = saved_usd + dusd }
+                let rd = we_f(ev.clone(), "requestDelta".clone())
+                if rd > 0.0 { requests = requests + rd }
+                let obs = we_s_or(ev.clone(), "observedAt".clone(), "".clone())
+                if obs.len() > 0 && (latest_obs.len() == 0u64 || obs > latest_obs) { latest_obs = obs.clone() }
+                let evid = we_arr(ev.clone(), "evidence".clone())
+                loop (k: u64 = 0) {
+                    if k >= evid.len() { break }
+                    let item = match evid[k].clone() { .Str(x) => x, _ => "".clone() }
+                    if item.len() > 0 && !mut_has_ev {
+                        mut_has_ev = true
+                        first_ev = item.clone()
+                    }
+                    continue(k + 1)
+                }
+                continue(j + 1)
+            }
+            let evidence_detail = if mut_has_ev { " Evidence: ${first_ev}" } else { "".clone() }
+            let label = we_source_label(source.clone())
+            let unit = we_source_unit_label(source.clone())
+            let es = if src_events.len() == 1u64 { "" } else { "s" }
+            let rs = if requests == 1.0 { "" } else { "s" }
+            let detail = "${we_group_u64(src_events.len())} ${strongest} ${label} session event${es} across ${we_group_fixed("${we_f64_round(requests)}")} ${unit}${rs}.${evidence_detail}"
+            let final_latest = if latest_obs.len() == 0u64 { recorded_at.clone() } else { latest_obs.clone() }
+            let usd_opt = if saved_usd > 0.0 { Option<f64>.Some(saved_usd) } else { Option<f64>.None }
+            let caveat = if strongest == "measured" { "Observed from append-only backend attribution events.".clone() }
+                else { we_source_evidence_caveat(strongest.clone(), source.clone()) }
+            let f: Vec<WeJMember> = Vec.new<WeJMember>()
+            f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_source_meta_id(source.clone())) })
+            f.push(WeJMember { key: "label".clone(), val: WeJVal.Str(label.clone()) })
+            f.push(WeJMember { key: "source".clone(), val: WeJVal.Str(source.clone()) })
+            f.push(WeJMember { key: "kind".clone(), val: WeJVal.Str(we_source_meta_kind(source.clone())) })
+            f.push(WeJMember { key: "confidence".clone(), val: WeJVal.Str(strongest.clone()) })
+            f.push(WeJMember { key: "savedTokens".clone(), val: WeJVal.Num(we_js_num(saved_tokens)) })
+            let usd = match usd_opt { .Some(v) => WeJVal.Num(we_js_num(v)), .None => WeJVal.Null }
+            f.push(WeJMember { key: "savedUsd".clone(), val: usd })
+            f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str(detail.clone()) })
+            f.push(WeJMember { key: "scope".clone(), val: WeJVal.Str(scope.clone()) })
+            f.push(WeJMember { key: "recordedAt".clone(), val: WeJVal.Str(final_latest.clone()) })
+            f.push(WeJMember { key: "caveat".clone(), val: WeJVal.Str(caveat) })
+            rows.push(WeJVal.Obj(f))
+        }
+        continue(s + 1)
+    }
+    rows.sort_by(|a: WeJVal, b: WeJVal| -> Ordering {
+        let la = we_s_or(a.clone(), "label".clone(), "".clone())
+        let lb = we_s_or(b.clone(), "label".clone(), "".clone())
+        if la < lb { Ordering.Less } else if la > lb { Ordering.Greater } else { Ordering.Equal }
+    })
+    rows
+}
+
+pub fn we_build_ledger_rows(dashboard: WeJVal, scope: str, recorded_at: str, options: WeJVal, today: str) -> Vec<WeJVal> {
+    let breakdown = we_build_breakdown(dashboard, scope.clone(), options.clone(), today)
+    let rows: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= breakdown.len() { break }
+        rows.push(we_ledger_extend(breakdown[i].clone(), scope.clone(), recorded_at.clone()))
+        continue(i + 1)
+    }
+    if scope != "session" { return rows }
+    let backend = we_ledger_backend_rows(we_arr(options.clone(), "attributionEvents".clone()), scope.clone(), recorded_at.clone())
+    if backend.len() == 0 { return rows }
+    let merged: Vec<WeJVal> = Vec.new<WeJVal>()
+    let b_sources: Vec<str> = Vec.new<str>()
+    loop (b: u64 = 0) {
+        if b >= backend.len() { break }
+        merged.push(backend[b].clone())
+        b_sources.push(we_s_or(backend[b].clone(), "source".clone(), "".clone()))
+        continue(b + 1)
+    }
+    loop (r: u64 = 0) {
+        if r >= rows.len() { break }
+        let src = we_s_or(rows[r].clone(), "source".clone(), "".clone())
+        if !b_sources.contains(src) { merged.push(rows[r].clone()) }
+        continue(r + 1)
+    }
+    merged
+}
+
+// ---------- anomaly alerts ----------
+
+pub fn we_alert_json(id: str, source: str, label: str, kind: str, event_count: f64, request_delta: f64, token_increase: f64, latest: str, detail: str) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(id.clone()) })
+    f.push(WeJMember { key: "source".clone(), val: WeJVal.Str(source.clone()) })
+    f.push(WeJMember { key: "label".clone(), val: WeJVal.Str(label.clone()) })
+    f.push(WeJMember { key: "severity".clone(), val: WeJVal.Str("warning".clone()) })
+    f.push(WeJMember { key: "kind".clone(), val: WeJVal.Str(kind.clone()) })
+    f.push(WeJMember { key: "eventCount".clone(), val: WeJVal.Num(we_js_num(event_count)) })
+    f.push(WeJMember { key: "requestDelta".clone(), val: WeJVal.Num(we_js_num(request_delta)) })
+    f.push(WeJMember { key: "tokenIncrease".clone(), val: WeJVal.Num(we_js_num(token_increase)) })
+    f.push(WeJMember { key: "latestObservedAt".clone(), val: WeJVal.Str(latest.clone()) })
+    f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str(detail.clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_build_anomalies(events: Vec<WeJVal>, scope: str, recorded_at: str) -> Vec<WeJVal> {
+    let alerts: Vec<WeJVal> = Vec.new<WeJVal>()
+    let prio: Vec<f64> = Vec.new<f64>()
+    if scope != "session" { return alerts }
+    let sources_seen: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= events.len() { break }
+        let ev = events[i].clone()
+        if we_s_or(ev.clone(), "scope".clone(), "".clone()) == "session" {
+            let src = we_s_or(ev.clone(), "source".clone(), "".clone())
+            if !sources_seen.contains(src.clone()) { sources_seen.push(src) }
+        }
+        continue(i + 1)
+    }
+    let known = we_source_order()
+    let use_sources: Vec<str> = Vec.new<str>()
+    loop (si: u64 = 0) {
+        if si >= sources_seen.len() { break }
+        if known.contains(sources_seen[si].clone()) { use_sources.push(sources_seen[si].clone()) }
+        continue(si + 1)
+    }
+    loop (g: u64 = 0) {
+        if g >= use_sources.len() { break }
+        let source = use_sources[g].clone()
+        let source_events: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (i: u64 = 0) {
+            if i >= events.len() { break }
+            let ev = events[i].clone()
+            if we_s_or(ev.clone(), "scope".clone(), "".clone()) == "session" && we_s_or(ev.clone(), "source".clone(), "".clone()) == source {
+                source_events.push(ev.clone())
+            }
+            continue(i + 1)
+        }
+        let label = we_source_label(source.clone())
+        let latest: str = "".clone()
+        loop (l: u64 = 0) {
+            if l >= source_events.len() { break }
+            let obs = we_s_or(source_events[l].clone(), "observedAt".clone(), "".clone())
+            if obs.len() > 0 && (latest.len() == 0u64 || obs > latest) { latest = obs.clone() }
+            continue(l + 1)
+        }
+        let latest_final = if latest.len() == 0u64 { recorded_at.clone() } else { latest.clone() }
+        let first_ev: str = "".clone()
+        let mut_has_ev = false
+        loop (e: u64 = 0) {
+            if e >= source_events.len() { break }
+            let evid = we_arr(source_events[e].clone(), "evidence".clone())
+            loop (k: u64 = 0) {
+                if k >= evid.len() { break }
+                let item = match evid[k].clone() { .Str(x) => x, _ => "".clone() }
+                if item.len() > 0 && !mut_has_ev {
+                    mut_has_ev = true
+                    first_ev = item.clone()
+                }
+                continue(k + 1)
+            }
+            continue(e + 1)
+        }
+        let evidence_detail = if mut_has_ev { " Evidence: ${first_ev}" } else { "".clone() }
+        let request_delta: f64 = 0.0
+        loop (r: u64 = 0) {
+            if r >= source_events.len() { break }
+            let rd = we_f(source_events[r].clone(), "requestDelta".clone())
+            if rd > 0.0 { request_delta = request_delta + rd }
+            continue(r + 1)
+        }
+        // output growth
+        let out_count: f64 = 0.0
+        let token_increase: f64 = 0.0
+        loop (o: u64 = 0) {
+            if o >= source_events.len() { break }
+            let dts = we_f(source_events[o].clone(), "deltaTokensSaved".clone())
+            if dts < 0.0 {
+                out_count = out_count + 1.0
+                token_increase = token_increase + (0.0 - dts)
+            }
+            continue(o + 1)
+        }
+        if token_increase > 0.0 {
+            let unit = if source == "rtk" { "command" } else { "request" }
+            let ps = if we_f64_round(token_increase) == 1i64 { "" } else { "s" }
+            let rds = if request_delta == 1.0 { "" } else { "s" }
+            let detail = "${label} output grew by ${we_fmt_tokens_js(token_increase)} token${ps} across ${we_group_fixed("${we_f64_round(request_delta)}")} ${unit}${rds}.${evidence_detail}"
+            alerts.push(we_alert_json("${source}_output_growth".clone(), source.clone(), label.clone(), "output_growth".clone(), out_count, request_delta, token_increase, latest_final.clone(), detail))
+            prio.push(token_increase)
+        }
+        // low savings
+        let pos_count: f64 = 0.0
+        let total_sent: f64 = 0.0
+        let total_saved: f64 = 0.0
+        loop (p: u64 = 0) {
+            if p >= source_events.len() { break }
+            let ev = source_events[p].clone()
+            let dts = we_f(ev.clone(), "deltaTokensSaved".clone())
+            if dts >= 0.0 {
+                pos_count = pos_count + 1.0
+                let tts = we_f(ev.clone(), "totalTokensSent".clone())
+                if tts > 0.0 { total_sent = total_sent + tts }
+                if dts > 0.0 { total_saved = total_saved + dts }
+            }
+            continue(p + 1)
+        }
+        let ratio = if total_sent + total_saved > 0.0 { total_saved / (total_sent + total_saved) } else { 0.0 }
+        if total_sent >= 50_000.0 && ratio > 0.0 && ratio < 0.02 {
+            let detail = "${label} saved only ${we_fixed(ratio * 100.0, 1)}% across ${we_fmt_tokens_js(total_sent)} sent tokens. Review thresholds or switch modes before heavier traffic.${evidence_detail}"
+            alerts.push(we_alert_json("${source}_low_savings".clone(), source.clone(), label.clone(), "low_savings".clone(), pos_count, request_delta, total_sent, latest_final.clone(), detail))
+            prio.push(total_sent)
+        }
+        // cost growth
+        let neg_count: f64 = 0.0
+        let negative_usd: f64 = 0.0
+        loop (c: u64 = 0) {
+            if c >= source_events.len() { break }
+            let dusd = we_f(source_events[c].clone(), "deltaUsd".clone())
+            if dusd < 0.0 {
+                neg_count = neg_count + 1.0
+                negative_usd = negative_usd + (0.0 - dusd)
+            }
+            continue(c + 1)
+        }
+        if negative_usd > 0.0 {
+            let ri = we_f64_round(negative_usd * 100.0).to_f64()
+            let detail = "${label} cost estimate increased by ${we_fmt_usd(negative_usd)} in this session. Check provider routing and attribution evidence.${evidence_detail}"
+            alerts.push(we_alert_json("${source}_cost_growth".clone(), source.clone(), label.clone(), "cost_growth".clone(), neg_count, request_delta, ri, latest_final.clone(), detail))
+            prio.push(ri)
+        }
+        continue(g + 1)
+    }
+    // stable sort by tokenIncrease desc
+    let order: Vec<u64> = Vec.new<u64>()
+    loop (ix: u64 = 0) {
+        if ix >= alerts.len() { break }
+        order.push(ix)
+        continue(ix + 1)
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        if prio[a] > prio[b] { Ordering.Less }
+        else if prio[a] < prio[b] { Ordering.Greater }
+        else if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (k: u64 = 0) {
+        if k >= order.len() { break }
+        out.push(alerts[order[k]].clone())
+        continue(k + 1)
+    }
+    out
+}
+
+// ---------- ledger summary / grouping / filters ----------
+
+pub fn we_summary_from_rows(rows: Vec<WeJVal>, scope: str, recorded_at: str) -> WeJVal {
+    let row_count: f64 = 0.0
+    let total_tokens: f64 = 0.0
+    let measured_tokens: f64 = 0.0
+    let estimated_tokens: f64 = 0.0
+    let inferred_tokens: f64 = 0.0
+    let measured_usd: f64 = 0.0
+    let estimated_usd: f64 = 0.0
+    loop (i: u64 = 0) {
+        if i >= rows.len() { break }
+        let row = rows[i].clone()
+        let saved_tokens = we_f(row.clone(), "savedTokens".clone())
+        let usd = match we_opt_f(row.clone(), "savedUsd".clone()) { .Some(v) => v, .None => 0.0 }
+        let conf = we_s_or(row.clone(), "confidence".clone(), "inferred".clone())
+        row_count = row_count + 1.0
+        total_tokens = total_tokens + saved_tokens
+        if conf == "measured" { measured_tokens = measured_tokens + saved_tokens; measured_usd = measured_usd + usd }
+        else if conf == "estimated" { estimated_tokens = estimated_tokens + saved_tokens; estimated_usd = estimated_usd + usd }
+        else { inferred_tokens = inferred_tokens + saved_tokens }
+        continue(i + 1)
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "scope".clone(), val: WeJVal.Str(scope.clone()) })
+    f.push(WeJMember { key: "recordedAt".clone(), val: WeJVal.Str(recorded_at.clone()) })
+    f.push(WeJMember { key: "rowCount".clone(), val: WeJVal.Num(we_js_num(row_count)) })
+    f.push(WeJMember { key: "measuredTokens".clone(), val: WeJVal.Num(we_js_num(measured_tokens)) })
+    f.push(WeJMember { key: "estimatedTokens".clone(), val: WeJVal.Num(we_js_num(estimated_tokens)) })
+    f.push(WeJMember { key: "inferredTokens".clone(), val: WeJVal.Num(we_js_num(inferred_tokens)) })
+    f.push(WeJMember { key: "totalTokens".clone(), val: WeJVal.Num(we_js_num(total_tokens)) })
+    f.push(WeJMember { key: "measuredUsd".clone(), val: WeJVal.Num(we_js_num(measured_usd)) })
+    f.push(WeJMember { key: "estimatedUsd".clone(), val: WeJVal.Num(we_js_num(estimated_usd)) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_group_rows(rows: Vec<WeJVal>, scope: str, recorded_at: str) -> Vec<WeJVal> {
+    let sources: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= rows.len() { break }
+        let src = we_s_or(rows[i].clone(), "source".clone(), "".clone())
+        if !sources.contains(src.clone()) { sources.push(src) }
+        continue(i + 1)
+    }
+    let groups: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (s: u64 = 0) {
+        if s >= sources.len() { break }
+        let source = sources[s].clone()
+        let srows: Vec<WeJVal> = Vec.new<WeJVal>()
+        let mut_has_meas = false
+        let mut_has_est = false
+        let first_label: str = source.clone()
+        let mut_got_label = false
+        loop (j: u64 = 0) {
+            if j >= rows.len() { break }
+            let row = rows[j].clone()
+            if we_s_or(row.clone(), "source".clone(), "".clone()) == source {
+                srows.push(row.clone())
+                let c = we_s_or(row.clone(), "confidence".clone(), "inferred".clone())
+                if c == "measured" { mut_has_meas = true }
+                if c == "estimated" { mut_has_est = true }
+                if !mut_got_label {
+                    mut_got_label = true
+                    first_label = we_s_or(row.clone(), "label".clone(), source.clone())
+                }
+            }
+            continue(j + 1)
+        }
+        let conf = if mut_has_meas { "measured" } else if mut_has_est { "estimated" } else { "inferred" }
+        let sum = we_summary_from_rows(srows, scope.clone(), recorded_at.clone())
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "scope".clone(), val: WeJVal.Str(scope.clone()) })
+        f.push(WeJMember { key: "recordedAt".clone(), val: WeJVal.Str(recorded_at.clone()) })
+        f.push(WeJMember { key: "rowCount".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "rowCount".clone()))) })
+        f.push(WeJMember { key: "measuredTokens".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "measuredTokens".clone()))) })
+        f.push(WeJMember { key: "estimatedTokens".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "estimatedTokens".clone()))) })
+        f.push(WeJMember { key: "inferredTokens".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "inferredTokens".clone()))) })
+        f.push(WeJMember { key: "totalTokens".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "totalTokens".clone()))) })
+        f.push(WeJMember { key: "measuredUsd".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "measuredUsd".clone()))) })
+        f.push(WeJMember { key: "estimatedUsd".clone(), val: WeJVal.Num(we_js_num(we_f(sum.clone(), "estimatedUsd".clone()))) })
+        f.push(WeJMember { key: "source".clone(), val: WeJVal.Str(source.clone()) })
+        f.push(WeJMember { key: "label".clone(), val: WeJVal.Str(first_label.clone()) })
+        f.push(WeJMember { key: "confidence".clone(), val: WeJVal.Str(conf.clone()) })
+        groups.push(WeJVal.Obj(f))
+        continue(s + 1)
+    }
+    groups
+}
+
+pub fn we_filter_rows(rows: Vec<WeJVal>, filter: str) -> Vec<WeJVal> {
+    if filter == "all" { return rows.clone() }
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= rows.len() { break }
+        if we_s_or(rows[i].clone(), "confidence".clone(), "".clone()) == filter { out.push(rows[i].clone()) }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_build_filtered_ledger(rows: Vec<WeJVal>, scope: str, recorded_at: str, filter: str) -> WeJVal {
+    let filtered = we_filter_rows(rows.clone(), filter.clone())
+    let groups = we_group_rows(filtered.clone(), scope.clone(), recorded_at.clone())
+    let summary = we_summary_from_rows(filtered.clone(), scope.clone(), recorded_at.clone())
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "filter".clone(), val: WeJVal.Str(filter.clone()) })
+    let rarr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= filtered.len() { break }
+        rarr.push(filtered[i].clone())
+        continue(i + 1)
+    }
+    f.push(WeJMember { key: "rows".clone(), val: WeJVal.Arr(rarr) })
+    let garr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= groups.len() { break }
+        garr.push(groups[j].clone())
+        continue(j + 1)
+    }
+    f.push(WeJMember { key: "groups".clone(), val: WeJVal.Arr(garr) })
+    f.push(WeJMember { key: "summary".clone(), val: summary })
+    WeJVal.Obj(f)
+}
+
+pub fn we_empty_state_json(all_row_count: u64, filter: str) -> WeJVal {
+    let title = if all_row_count == 0u64 { "No savings ledger rows yet" } else { "No matching ledger rows" }
+    let detail = if all_row_count == 0u64 { "Run a connected agent, index a repo, or enable an add-on estimate to populate measured, estimated, or inferred rows." }
+        else if filter == "all" { "No sources match the current ledger view." }
+        else { "No ${filter} rows match this ledger view. Change the confidence filter to see other sources." }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "title".clone(), val: WeJVal.Str(title.clone()) })
+    f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str(detail.clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_format_confidence_breakdown(measured: f64, estimated: f64, inferred: f64) -> str {
+    "${we_fmt_tokens_js(measured)} measured · ${we_fmt_tokens_js(estimated)} estimated · ${we_fmt_tokens_js(inferred)} inferred"
+}
+
+pub fn we_fmt_share_percent(value: f64, total: f64) -> str {
+    "${we_intl_max1((value / total) * 100.0)}%"
+}
+
+pub fn we_format_attribution_summary(total_tokens: f64, measured: f64, estimated: f64, inferred: f64) -> str {
+    if total_tokens <= 0.0 { return "No attributed savings yet.".clone() }
+    "${we_fmt_share_percent(measured, total_tokens)} measured · ${we_fmt_share_percent(estimated, total_tokens)} estimated · ${we_fmt_share_percent(inferred, total_tokens)} inferred"
+}
+
+pub fn we_format_anomaly_alerts(alerts: Vec<WeJVal>) -> str {
+    if alerts.len() == 0 { return "Anomalies: none detected.".clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Anomalies:")
+    loop (i: u64 = 0) {
+        if i >= alerts.len() { break }
+        let a = alerts[i].clone()
+        out.push_str("\n- ${we_s_or(a.clone(), "source".clone(), "".clone())}: ${we_s_or(a.clone(), "detail".clone(), "".clone())} Latest: ${we_s_or(a.clone(), "latestObservedAt".clone(), "".clone())}")
+        continue(i + 1)
+    }
+    we_bt(out)
+}
+
+pub fn we_ledger_share_text(rows: Vec<WeJVal>, scope: str, recorded_at: str, filter: str, alerts: Vec<WeJVal>) -> str {
+    let out = std.bytes.Bytes.new()
+    let summary = we_summary_from_rows(rows.clone(), scope.clone(), recorded_at.clone())
+    let scope_label = we_savings_scope_label(scope.clone())
+    let filter_label = if filter == "all" { "all rows".clone() } else { filter.clone() }
+    out.push_str("AI Switchboard savings ledger (${scope_label})\n")
+    out.push_str("Recorded: ${recorded_at}\n")
+    out.push_str("Confidence filter: ${filter_label}\n")
+    out.push_str("Scope definition: ${we_savings_scope_definition(scope.clone())}\n")
+    out.push_str("Rows: ${we_fmt_tokens_js(we_f(summary.clone(), "rowCount".clone()))}\n")
+    out.push_str("Total tokens: ${we_fmt_tokens_js(we_f(summary.clone(), "totalTokens".clone()))}\n")
+    out.push_str("Measured tokens: ${we_fmt_tokens_js(we_f(summary.clone(), "measuredTokens".clone()))} / ${we_fmt_usd(we_f(summary.clone(), "measuredUsd".clone()))}\n")
+    out.push_str("Estimated tokens: ${we_fmt_tokens_js(we_f(summary.clone(), "estimatedTokens".clone()))} / ${we_fmt_usd(we_f(summary.clone(), "estimatedUsd".clone()))}\n")
+    out.push_str("Inferred tokens: ${we_fmt_tokens_js(we_f(summary.clone(), "inferredTokens".clone()))}\n")
+    out.push_str("Attribution: ${we_format_attribution_summary(we_f(summary.clone(), "totalTokens".clone()), we_f(summary.clone(), "measuredTokens".clone()), we_f(summary.clone(), "estimatedTokens".clone()), we_f(summary.clone(), "inferredTokens".clone()))}\n")
+    out.push_str("${we_format_anomaly_alerts(alerts)}\n")
+    out.push_str("Equation per row: saved tokens come from each source's before/after or counter delta; see Evidence on each row.\n")
+    out.push_str("Confidence labels are not interchangeable: inferred rows are never reported as measured.\n")
+    out.push_str("Rows:\n")
+    if rows.len() == 0u64 {
+        out.push_str("- No ledger rows yet.\n")
+    } else {
+        loop (i: u64 = 0) {
+            if i >= rows.len() { break }
+            let row = rows[i].clone()
+            let usd_part = match we_opt_f(row.clone(), "savedUsd".clone()) {
+                .Some(v) => " / ${we_fmt_usd(v)}",
+                .None => "".clone(),
+            }
+            out.push_str("- ${we_s_or(row.clone(), "source".clone(), "".clone())}: ${we_s_or(row.clone(), "label".clone(), "".clone())} (${we_s_or(row.clone(), "confidence".clone(), "".clone())}, ${we_savings_scope_label(we_s_or(row.clone(), "scope".clone(), "".clone()))}, ${we_s_or(row.clone(), "recordedAt".clone(), "".clone())}) saved ${we_fmt_tokens_js(we_f(row.clone(), "savedTokens".clone()))} tokens${usd_part}. Evidence: ${we_s_or(row.clone(), "detail".clone(), "".clone())} Caveat: ${we_s_or(row.clone(), "caveat".clone(), "".clone())}\n")
+            continue(i + 1)
+        }
+    }
+    we_bt(out)
+}
+
+pub fn we_calc_share_text(summary: WeJVal, rows: Vec<WeJVal>) -> str {
+    let out = std.bytes.Bytes.new()
+    let scope = we_s_or(summary.clone(), "scope".clone(), "".clone())
+    let scope_label = we_savings_scope_label(scope.clone())
+    out.push_str("AI Switchboard savings (${scope_label})\n")
+    out.push_str("Scope definition: ${we_savings_scope_definition(scope.clone())}\n")
+    out.push_str("Saved: ${we_fmt_tokens_js(we_f(summary.clone(), "savedTokens".clone()))} tokens / ${we_fmt_usd(we_f(summary.clone(), "savedUsd".clone()))}\n")
+    out.push_str("Requests: ${we_fmt_tokens_js(we_f(summary.clone(), "requests".clone()))}\n")
+    out.push_str("Reduction: ${we_fmt_percent(we_opt_f(summary.clone(), "savingsPct".clone()))}\n")
+    out.push_str("Likely at least: ${we_fmt_usd(we_f(summary.clone(), "conservativeSavedUsd".clone()))}\n")
+    out.push_str("Equation: before ${we_fmt_tokens_js(we_f(summary.clone(), "beforeTokens".clone()))} - sent ${we_fmt_tokens_js(we_f(summary.clone(), "sentTokens".clone()))} = saved ${we_fmt_tokens_js(we_f(summary.clone(), "savedTokens".clone()))}\n")
+    out.push_str("Confidence: measured = observed local counters; estimated = saved history or cost estimate; inferred = modelled template or context-pack delta.\n")
+    out.push_str("Sources:\n")
+    if rows.len() == 0u64 {
+        out.push_str("- Waiting for usage\n")
+    } else {
+        loop (i: u64 = 0) {
+            if i >= rows.len() { break }
+            let row = rows[i].clone()
+            let usd_part = match we_opt_f(row.clone(), "savedUsd".clone()) {
+                .Some(v) => " / ${we_fmt_usd(v)}",
+                .None => "".clone(),
+            }
+            out.push_str("- ${we_s_or(row.clone(), "source".clone(), "".clone())}: ${we_s_or(row.clone(), "label".clone(), "".clone())} (${we_s_or(row.clone(), "confidence".clone(), "".clone())}) saved ${we_fmt_tokens_js(we_f(row.clone(), "savedTokens".clone()))} tokens${usd_part}\n")
+            continue(i + 1)
+        }
+    }
+    we_bt(out)
+}

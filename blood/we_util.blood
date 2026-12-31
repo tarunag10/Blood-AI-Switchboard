@@ -1,0 +1,55 @@
+namespace switchboard
+
+// Shared helpers (namespace wave_e, prefix we_).
+
+pub fn we_bt(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+pub fn we_starts_at(s: str, at: u64, needle: str) -> bool {
+    let n = needle.len()
+    if at + n > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        if s.byte(at + i) != needle.byte(i) { return false }
+        continue(i + 1)
+    }
+}
+
+pub fn we_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    we_bt(out)
+}
+
+pub fn we_has_arg(args: Vec<str>, flag: str) -> bool {
+    args.contains(flag)
+}
+
+pub fn we_arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == flag && i + 1u64 < args.len() { return Option<str>.Some(args[i + 1u64].clone()) }
+        i += 1
+    }
+    Option<str>.None
+}
+
+pub fn we_positional(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if !we_starts_at(a.clone(), 0, "--".clone()) { return .Some(a) }
+        i += 1
+    }
+    Option<str>.None
+}
+

@@ -1,0 +1,1163 @@
+namespace switchboard
+
+// Full Token X-Ray snapshot builder ported from src-tauri/src/token_xray.rs
+// and analytics_normalization.rs (content-free read model). Helpers are
+// prefixed wb_ for later merge into the repo package.
+
+@derive(Copy)
+pub struct WbTs {
+    pub secs: i64,
+    pub nanos: u32,
+}
+
+pub fn wb_ts(secs: i64, nanos: u32) -> WbTs {
+    WbTs { secs: secs, nanos: nanos }
+}
+
+priv fn wb_leap(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+}
+
+priv fn wb_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = y0 - if m <= 2i64 { 1i64 } else { 0i64 }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = m + if m > 2i64 { -3i64 } else { 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn wb_civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    (y + if m <= 2i64 { 1i64 } else { 0i64 }, m, d)
+}
+
+// Parses RFC3339 UTC timestamps ("YYYY-MM-DDTHH:MM:SS[.frac][Z|+HH:MM]").
+pub fn wb_parse_ts(text: str) -> Option<WbTs> {
+    let n = text.len()
+    if n < 20u64 { return .None }
+    if text.byte(4) != 45u8 || text.byte(7) != 45u8 || text.byte(10) != 84u8
+        || text.byte(13) != 58u8 || text.byte(16) != 58u8 { return .None }
+    let y = wb_parse_i64_slice(text, 0u64, 4u64)
+    let mo = wb_parse_i64_slice(text, 5u64, 7u64)
+    let d = wb_parse_i64_slice(text, 8u64, 10u64)
+    let h = wb_parse_i64_slice(text, 11u64, 13u64)
+    let mi = wb_parse_i64_slice(text, 14u64, 16u64)
+    let s = wb_parse_i64_slice(text, 17u64, 19u64)
+    if mo < 1i64 || mo > 12i64 || d < 1i64 || d > 31i64 { return .None }
+    let pos: u64 = 19u64
+    let nanos: u32 = 0u32
+    if pos < n && text.byte(pos) == 46u8 {
+        pos += 1u64
+        let start = pos
+        let scale: u32 = 100_000_000u32
+        loop {
+            if pos >= n { break }
+            let b = text.byte(pos)
+            if b < 48u8 || b > 57u8 { break }
+            nanos += (b - 48u8).to_u32() * scale
+            if scale >= 10u32 { scale = scale / 10u32 }
+            pos += 1u64
+        }
+        if pos == start { return .None }
+    }
+    let offset: i64 = 0i64
+    if pos < n {
+        let c = text.byte(pos)
+        if c == 90u8 || c == 122u8 {
+            pos += 1u64
+        } else if c == 43u8 || c == 45u8 {
+            if pos + 6u64 > n { return .None }
+            let oh = wb_parse_i64_slice(text, pos + 1u64, pos + 3u64)
+            let om = wb_parse_i64_slice(text, pos + 4u64, pos + 6u64)
+            offset = oh * 3600i64 + om * 60i64
+            if c == 45u8 { offset = 0i64 - offset }
+            pos += 6u64
+        } else {
+            return .None
+        }
+    }
+    if pos != n { return .None }
+    // Validate day against month length.
+    let mdays = if mo == 2i64 { if wb_leap(y) { 29i64 } else { 28i64 } }
+        else if mo == 4i64 || mo == 6i64 || mo == 9i64 || mo == 11i64 { 30i64 } else { 31i64 }
+    if d > mdays { return .None }
+    let days = wb_days_from_civil(y, mo, d)
+    let secs = days * 86400i64 + h * 3600i64 + mi * 60i64 + s - offset
+    .Some(WbTs { secs: secs, nanos: nanos })
+}
+
+priv fn wb_pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+// chrono's AutoSi RFC3339 output: UTC "Z", fractional only when nanos != 0.
+pub fn wb_format_ts(ts: WbTs) -> str {
+    let (y, mo, d) = wb_civil_from_days(ts.secs / 86400i64 - if ts.secs < 0i64 && ts.secs % 86400i64 != 0i64 { 1i64 } else { 0i64 })
+    let days = wb_days_from_civil(y, mo, d)
+    let rem = ts.secs - days * 86400i64
+    let h = rem / 3600i64
+    let mi = (rem % 3600i64) / 60i64
+    let s = rem % 60i64
+    let base = "${y}-${wb_pad2(mo)}-${wb_pad2(d)}T${wb_pad2(h)}:${wb_pad2(mi)}:${wb_pad2(s)}"
+    if ts.nanos == 0u32 { return "${base}Z" }
+    if ts.nanos % 1_000_000u32 == 0u32 {
+        let v = ts.nanos / 1_000_000u32
+        let pad = if v < 10u32 { "00" } else if v < 100u32 { "0" } else { "" }
+        return "${base}.${pad}${v}Z"
+    }
+    if ts.nanos % 1_000u32 == 0u32 {
+        let v = ts.nanos / 1_000u32
+        let pad = if v < 10u32 { "00000" } else if v < 100u32 { "0000" } else if v < 1000u32 { "000" } else if v < 10000u32 { "00" } else if v < 100000u32 { "0" } else { "" }
+        return "${base}.${pad}${v}Z"
+    }
+    let v = ts.nanos
+    let pad = if v < 10u32 { "00000000" } else if v < 100u32 { "0000000" } else if v < 1000u32 { "000000" } else if v < 10000u32 { "00000" } else if v < 100000u32 { "0000" } else if v < 1000000u32 { "000" } else if v < 10000000u32 { "00" } else if v < 100000000u32 { "0" } else { "" }
+    "${base}.${pad}${v}Z"
+}
+
+pub fn wb_ts_cmp(a: WbTs, b: WbTs) -> i64 {
+    if a.secs != b.secs {
+        if a.secs < b.secs { return -1i64 }
+        return 1i64
+    }
+    if a.nanos != b.nanos {
+        if a.nanos < b.nanos { return -1i64 }
+        return 1i64
+    }
+    0i64
+}
+
+// ---------------- token x-ray pure helpers ----------------
+
+pub struct WbXrayModel {
+    pub id: str,
+    pub context_limit: u64,
+}
+
+// Registry order matters: first entry whose id is a substring wins.
+pub fn wb_xray_known_model(value: str) -> Option<WbXrayModel> {
+    let models: Vec<WbXrayModel> = wb_xray_model_registry()
+    let lowered = wb_ascii_lower(value)
+    let found: Option<WbXrayModel> = .None
+    loop (i: u64 = 0) {
+        if i >= models.len() { break }
+        if found is .None {
+            if lowered.contains(models[i].id) {
+                found = .Some(WbXrayModel { id: models[i].id.clone(), context_limit: models[i].context_limit })
+            }
+        }
+        continue(i + 1)
+    }
+    found
+}
+
+pub fn wb_xray_model_registry() -> Vec<WbXrayModel> {
+    let v: Vec<WbXrayModel> = Vec.new<WbXrayModel>()
+    v.push(WbXrayModel { id: "gemini-2.5-flash-lite".clone(), context_limit: 1_048_576u64 })
+    v.push(WbXrayModel { id: "gemini-2.5-flash".clone(), context_limit: 1_048_576u64 })
+    v.push(WbXrayModel { id: "gemini-2.5-pro".clone(), context_limit: 1_048_576u64 })
+    v.push(WbXrayModel { id: "gemini-2.0-flash".clone(), context_limit: 1_048_576u64 })
+    v.push(WbXrayModel { id: "claude-3-5-sonnet".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "claude-3-5-haiku".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "claude-3-haiku".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "claude-3-7-sonnet".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "claude-sonnet-4".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "claude-opus-4".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "gpt-4.1-mini".clone(), context_limit: 1_047_576u64 })
+    v.push(WbXrayModel { id: "gpt-4.1-nano".clone(), context_limit: 1_047_576u64 })
+    v.push(WbXrayModel { id: "gpt-4.1".clone(), context_limit: 1_047_576u64 })
+    v.push(WbXrayModel { id: "gpt-4o-mini".clone(), context_limit: 128_000u64 })
+    v.push(WbXrayModel { id: "gpt-4o".clone(), context_limit: 128_000u64 })
+    v.push(WbXrayModel { id: "o4-mini".clone(), context_limit: 200_000u64 })
+    v.push(WbXrayModel { id: "o3".clone(), context_limit: 200_000u64 })
+    v
+}
+
+pub struct WbXrayPressure {
+    pub band: str,
+    pub limit_tokens: Option<u64>,
+    pub percent: Option<f64>,
+    pub limit_source: str,
+}
+
+pub fn wb_xray_pressure_band(percent: f64) -> str {
+    if percent >= 85.0 { return "critical".clone() }
+    if percent >= 70.0 { return "high".clone() }
+    if percent >= 50.0 { return "elevated".clone() }
+    "normal".clone()
+}
+
+pub fn wb_xray_context_pressure(used_tokens: u64, model: Option<WbXrayModel>) -> WbXrayPressure {
+    match model {
+        .None => WbXrayPressure {
+            band: "unavailable".clone(),
+            limit_tokens: .None,
+            percent: .None,
+            limit_source: "unavailable".clone(),
+        }
+        .Some(m) => {
+            let percent = (used_tokens.to_f64() / m.context_limit.to_f64()) * 100.0
+            WbXrayPressure {
+                band: wb_xray_pressure_band(percent),
+                limit_tokens: .Some(m.context_limit),
+                percent: .Some(percent),
+                limit_source: "static_model_registry:${m.id}",
+            }
+        }
+    }
+}
+
+pub fn wb_xray_safe_agent_label(value: str) -> str {
+    let v = wb_ascii_lower(value)
+    if v.contains("claude") { return "Claude Code".clone() }
+    if v.contains("codex") { return "Codex".clone() }
+    if v.contains("cursor") { return "Cursor".clone() }
+    if v.contains("windsurf") { return "Windsurf".clone() }
+    "Local agent".clone()
+}
+
+pub fn wb_xray_safe_provider_label(value: str) -> str {
+    let v = wb_ascii_lower(value)
+    if v.contains("anthropic") || v.contains("claude") { return "Anthropic".clone() }
+    if v.contains("openai") || v.contains("gpt-") || v.contains("/o3") { return "OpenAI".clone() }
+    if v.contains("google") || v.contains("gemini") { return "Google".clone() }
+    if v.contains("ollama") { return "Ollama".clone() }
+    "Unknown provider".clone()
+}
+
+pub fn wb_xray_confidence_rank(value: str) -> u8 {
+    if value == "measured" { return 0u8 }
+    if value == "estimated" { return 1u8 }
+    if value == "inferred" { return 2u8 }
+    3u8
+}
+
+pub fn wb_xray_freshness(observed: bool, age_seconds: i64) -> str {
+    if !observed { return "unavailable".clone() }
+    if age_seconds <= 120i64 { return "live".clone() }
+    if age_seconds <= 1800i64 { return "recent".clone() }
+    "stale".clone()
+}
+
+pub fn wb_xray_opaque_event_id(value: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(value).view_of())
+    let digest = h.finish()
+    let hex = std.enc.hex_str(digest)
+    "event-${hex[0..16]}"
+}
+
+// Case-insensitive ASCII lower for label allowlists (all inputs are str).
+pub fn wb_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    wb_bt(out)
+}
+
+// ---------------- input model ----------------
+
+pub struct WbUsageEvent {
+    pub id: str,
+    pub timestamp: WbTs,
+    pub timestamp_text: str,
+    pub client: str,
+    pub workspace: str,
+    pub upstream_target: str,
+    pub stage_saved: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub outcome: str,
+}
+
+pub struct WbAttributionEvent {
+    pub id: str,
+    pub observed_at: WbTs,
+    pub observed_text: str,
+    pub source: str,
+    pub confidence: str,
+    pub delta_tokens_saved: u64,
+    pub delta_usd: f64,
+    pub total_tokens_sent: u64,
+    pub request_delta: u64,
+    pub evidence: Vec<str>,
+}
+
+pub struct WbInsight {
+    pub id: str,
+    pub severity: str,
+    pub title: str,
+    pub evidence: str,
+}
+
+pub struct WbCacheEvidence {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub observed_at: WbTs,
+    pub observed_text: str,
+}
+
+pub struct WbProviderBilled {
+    pub sent: Option<u64>,
+    pub saved: Option<u64>,
+}
+
+pub struct WbContentClass {
+    pub tool_result_tokens: Option<u64>,
+    pub history_tokens: Option<u64>,
+    pub user_message_tokens: Option<u64>,
+}
+
+pub struct WbXrayInput {
+    pub now: WbTs,
+    pub usage: Vec<WbUsageEvent>,
+    pub attribution: Vec<WbAttributionEvent>,
+    pub insights: Vec<WbInsight>,
+    pub cache_metrics: Option<WbCacheEvidence>,
+    pub provider_billed: Option<WbProviderBilled>,
+    pub content_class: Option<WbContentClass>,
+}
+
+// snake_case serialized source -> Rust Debug label used in timeline/grouping.
+pub fn wb_attribution_source_debug(source: str) -> str {
+    if source == "headroom_engine" { return "HeadroomEngine".clone() }
+    if source == "rtk" { return "Rtk".clone() }
+    if source == "repo_intelligence" { return "RepoIntelligence".clone() }
+    if source == "caveman" { return "Caveman".clone() }
+    if source == "ponytail" { return "Ponytail".clone() }
+    if source == "markitdown" { return "Markitdown".clone() }
+    if source == "compact_chinese" { return "CompactChinese".clone() }
+    if source == "agent_memory" { return "AgentMemory".clone() }
+    "Unknown".clone()
+}
+
+pub fn wb_attribution_source_label(source: str) -> str {
+    if source == "headroom_engine" { return "headroom_engine".clone() }
+    if source == "rtk" { return "rtk".clone() }
+    if source == "repo_intelligence" { return "repo_intelligence".clone() }
+    if source == "caveman" { return "caveman".clone() }
+    if source == "ponytail" { return "ponytail".clone() }
+    if source == "markitdown" { return "markitdown".clone() }
+    if source == "compact_chinese" { return "compact_chinese".clone() }
+    if source == "agent_memory" { return "agent_memory".clone() }
+    "unknown".clone()
+}
+
+pub struct WbMetric {
+    pub value: Option<f64>,
+    pub confidence: str,
+    pub source: str,
+    pub observed: bool,
+    pub observed_text: str,
+    pub caveat: Option<str>,
+}
+
+pub fn wb_metric_f64(value: f64, confidence: str, source: str, observed: bool, observed_text: str, caveat: str) -> WbMetric {
+    WbMetric { value: .Some(value), confidence: confidence.clone(), source: source.clone(), observed: observed, observed_text: observed_text.clone(), caveat: .Some(caveat.clone()) }
+}
+
+pub fn wb_metric_unavailable(source: str, caveat: str) -> WbMetric {
+    WbMetric { value: .None, confidence: "unavailable".clone(), source: source.clone(), observed: false, observed_text: "".clone(), caveat: .Some(caveat.clone()) }
+}
+
+pub struct WbImpact {
+    pub source: str,
+    pub confidence: str,
+    pub tokens_saved: u64,
+    pub estimated_savings_usd: f64,
+    pub event_count: u64,
+    pub runtime_evidence_units: u64,
+    pub measured_event_count: u64,
+    pub estimated_event_count: u64,
+    pub inferred_event_count: u64,
+    pub total_tokens_sent: u64,
+    pub evidence: Vec<str>,
+    pub has_last: bool,
+    pub last_observed: WbTs,
+    pub last_observed_text: str,
+}
+
+pub struct WbXrayEvent {
+    pub id: str,
+    pub occurred_at: WbTs,
+    pub occurred_text: str,
+    pub kind: str,
+    pub label: str,
+    pub confidence: str,
+    pub detail: str,
+}
+
+pub struct WbAnomaly {
+    pub id: str,
+    pub severity: str,
+    pub message: str,
+    pub evidence: str,
+}
+
+pub struct WbSnapshot {
+    pub schema_version: u8,
+    pub generated_at: WbTs,
+    pub session_id: str,
+    pub has_agent: bool,
+    pub agent: str,
+    pub has_provider: bool,
+    pub provider: str,
+    pub has_model: bool,
+    pub model: str,
+    pub freshness: str,
+    pub input_tokens: WbMetric,
+    pub output_tokens: WbMetric,
+    pub cache_read_tokens: WbMetric,
+    pub cache_write_tokens: WbMetric,
+    pub saved_tokens: WbMetric,
+    pub avoided_tokens: WbMetric,
+    pub estimated_cost_usd: WbMetric,
+    pub estimated_savings_usd: WbMetric,
+    pub provider_billed_input_tokens: WbMetric,
+    pub provider_billed_baseline_tokens: WbMetric,
+    pub compression_tool_result_tokens: WbMetric,
+    pub compression_history_tokens: WbMetric,
+    pub compression_user_message_tokens: WbMetric,
+    pub pressure_used: u64,
+    pub pressure_has_limit: bool,
+    pub pressure_limit: u64,
+    pub pressure_has_percent: bool,
+    pub pressure_percent: f64,
+    pub pressure_band: str,
+    pub pressure_limit_source: str,
+    pub pressure_caveat: str,
+    pub sources: Vec<WbImpact>,
+    pub timeline: Vec<WbXrayEvent>,
+    pub anomalies: Vec<WbAnomaly>,
+}
+
+fn wb_confidence_map(conf: str) -> str {
+    if conf == "measured" { return "measured".clone() }
+    if conf == "estimated" { return "estimated".clone() }
+    if conf == "inferred" { return "inferred".clone() }
+    "unavailable".clone()
+}
+
+pub const WB_TIMELINE_LIMIT: u64 = 50
+pub const WB_LIVE_UPDATE_TIMELINE_LIMIT: u64 = 12
+
+fn wb_min_confidence_rank(a: str, b: str) -> str {
+    if wb_xray_confidence_rank(a) <= wb_xray_confidence_rank(b) { a.clone() } else { b.clone() }
+}
+
+fn wb_min_u64(a: u64, b: u64) -> u64 { if a <= b { a } else { b } }
+
+fn wb_content_class_metric(stats: Option<WbContentClass>, kind: str, observed: bool, observed_text: str) -> WbMetric {
+    match stats {
+        .None => wb_metric_unavailable("headroom_content_class_stats", "Content-class compression breakdown requires reachable Headroom /stats evidence.")
+        .Some(c) => {
+            let label = if kind == "tool_result" { "tool-result compression" }
+                else if kind == "history" { "history compression" }
+                else { "user-message compression" }
+            let val_opt = if kind == "tool_result" { c.tool_result_tokens }
+                else if kind == "history" { c.history_tokens }
+                else { c.user_message_tokens }
+            match val_opt {
+                .None => wb_metric_unavailable("headroom_content_class_stats", "Headroom /stats did not expose a ${label} savings bucket.")
+                .Some(v) => wb_metric_f64(v.to_f64(), "measured".clone(), "headroom_stats_content_class".clone(), observed, observed_text, "Measured ${label} savings from Headroom /stats content-class buckets.")
+            }
+        }
+    }
+}
+
+fn wb_provider_billed_metric(pair: Option<WbProviderBilled>, kind: str, observed: bool, observed_text: str) -> WbMetric {
+    match pair {
+        .None => wb_metric_unavailable("provider_billed_usage", "Provider-billed counters require reachable Headroom /stats evidence.")
+        .Some(p) => {
+            let val: Option<u64> = if kind == "optimized" {
+                match p.sent {
+                    .Some(s) => if s > 0u64 { .Some(s) } else { .None }
+                    .None => .None
+                }
+            } else {
+                match p.sent {
+                    .Some(s) => if s > 0u64 {
+                        match p.saved {
+                            .Some(sv) => if sv > 0u64 { .Some(s.saturating_add(sv)) } else { .None }
+                            .None => .None
+                        }
+                    } else { .None }
+                    .None => .None
+                }
+            }
+            match val {
+                .None => wb_metric_unavailable("provider_billed_usage", "Headroom /stats did not expose a complete provider-billed counterfactual pair.")
+                .Some(v) => {
+                    let caveat = if kind == "optimized" {
+                        "Measured after-compression billed input tokens from Headroom /stats."
+                    } else {
+                        "Measured counterfactual baseline reconstructed from saved + sent Headroom /stats counters."
+                    }
+                    wb_metric_f64(v.to_f64(), "measured".clone(), "headroom_stats_provider_billed".clone(), observed, observed_text, caveat)
+                }
+            }
+        }
+    }
+}
+
+fn wb_cache_metric(ev: Option<WbCacheEvidence>, kind: str) -> WbMetric {
+    match ev {
+        .None => wb_metric_unavailable("provider_cache_metrics", "Provider cache telemetry could not be read locally; no zero was assumed.")
+        .Some(c) => {
+            let label = if kind == "read" { "cache-read" } else { "cache-write" }
+            let value = if kind == "read" { c.cache_read_tokens } else { c.cache_creation_tokens }
+            wb_metric_f64(value.to_f64(), "measured".clone(), "provider_cache_metrics_aggregate".clone(), true, c.observed_text, "Measured aggregate ${label} tokens from locally parsed provider usage; this is not a per-request value.")
+        }
+    }
+}
+
+fn wb_metric_input(value: u64, source: str, observed: bool, observed_text: str, caveat: str) -> WbMetric {
+    wb_metric_f64(value.to_f64(), "estimated".clone(), source, observed, observed_text, caveat)
+}
+
+
+fn wb_clone_attr(move e: WbAttributionEvent) -> WbAttributionEvent {
+    WbAttributionEvent {
+        id: "${e.id}", observed_at: e.observed_at, observed_text: "${e.observed_text}",
+        source: "${e.source}", confidence: "${e.confidence}",
+        delta_tokens_saved: e.delta_tokens_saved, delta_usd: e.delta_usd,
+        total_tokens_sent: e.total_tokens_sent, request_delta: e.request_delta,
+        evidence: e.evidence,
+    }
+}
+
+fn wb_clone_xray_event(move e: WbXrayEvent) -> WbXrayEvent {
+    WbXrayEvent {
+        id: "${e.id}", occurred_at: e.occurred_at, occurred_text: "${e.occurred_text}",
+        kind: "${e.kind}", label: "${e.label}", confidence: "${e.confidence}",
+        detail: "${e.detail}",
+    }
+}
+
+pub fn wb_xray_build(input: WbXrayInput) -> WbSnapshot {
+    // Re-run aggregation cleanly with explicit mutable holder structs.
+    let seen: Vec<str> = Vec.new<str>()
+    let attr: Vec<WbAttributionEvent> = Vec.new<WbAttributionEvent>()
+    loop (i: u64 = 0) {
+        if i >= input.attribution.len() { break }
+        let ev = wb_clone_attr(input.attribution[i].clone())
+        let known = false
+        loop (j: u64 = 0) {
+            if j >= seen.len() { break }
+            if seen[j] == ev.id { known = true; break }
+            continue(j + 1)
+        }
+        if !known {
+            seen.push("${ev.id}")
+            attr.push(wb_clone_attr(ev))
+        }
+        continue(i + 1)
+    }
+    let input_tokens: u64 = 0u64
+    let output_tokens: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= input.usage.len() { break }
+        input_tokens = input_tokens.saturating_add(input.usage[i].input_tokens)
+        output_tokens = output_tokens.saturating_add(input.usage[i].output_tokens)
+        continue(i + 1)
+    }
+    let estimated_savings_usd: f64 = -0.0
+    let saved_tokens: u64 = 0u64
+    let avoided_tokens: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= attr.len() { break }
+        let ev = attr[i]
+        if ev.delta_usd > 0.0 { estimated_savings_usd = estimated_savings_usd + ev.delta_usd }
+        if ev.source == "repo_intelligence" {
+            avoided_tokens = avoided_tokens.saturating_add(ev.delta_tokens_saved)
+        } else {
+            saved_tokens = saved_tokens.saturating_add(ev.delta_tokens_saved)
+        }
+        continue(i + 1)
+    }
+    let group_keys: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= attr.len() { break }
+        let key = wb_attribution_source_debug(attr[i].source)
+        let found = false
+        loop (j: u64 = 0) {
+            if j >= group_keys.len() { break }
+            if group_keys[j] == key { found = true; break }
+            continue(j + 1)
+        }
+        if !found { group_keys.push(key) }
+        continue(i + 1)
+    }
+    let ki: u64 = 1u64
+    loop {
+        if ki >= group_keys.len() { break }
+        let cur = "${group_keys[ki]}"
+        let pos = ki
+        loop {
+            if pos == 0u64 { break }
+            if wb_str_le(group_keys[pos - 1u64], cur) { break }
+            group_keys[pos] = "${group_keys[pos - 1u64]}"
+            pos -= 1u64
+        }
+        group_keys[pos] = cur
+        ki += 1u64
+    }
+    let impacts: Vec<WbImpact> = Vec.new<WbImpact>()
+    loop (g: u64 = 0) {
+        if g >= group_keys.len() { break }
+        let key = group_keys[g]
+        let conf_state = WbImpactAgg {
+            key: key.clone(), conf: "unavailable".clone(), c_rank: 4u8,
+            tsaved: 0u64, usd: 0.0, ecount: 0u64, units: 0u64,
+            mcount: 0u64, ecount2: 0u64, icount: 0u64, sent: 0u64,
+            evid: Vec.new<str>(), has_last: false,
+            last_ts: WbTs { secs: 0i64, nanos: 0u32 }, last_text: "".clone(),
+        }
+        loop (i: u64 = 0) {
+            if i >= attr.len() { break }
+            let ev = attr[i]
+            if wb_attribution_source_debug(ev.source) == key {
+                let cc = wb_confidence_map(ev.confidence)
+                let r = wb_xray_confidence_rank(cc)
+                if conf_state.c_rank == 4u8 || r < conf_state.c_rank {
+                    conf_state.c_rank = r
+                    conf_state.conf = cc
+                }
+                conf_state.tsaved = conf_state.tsaved.saturating_add(ev.delta_tokens_saved)
+                conf_state.usd = conf_state.usd + ev.delta_usd
+                conf_state.ecount += 1u64
+                conf_state.units = conf_state.units.saturating_add(ev.request_delta)
+                if ev.confidence == "measured" { conf_state.mcount += 1u64 }
+                else if ev.confidence == "estimated" { conf_state.ecount2 += 1u64 }
+                else if ev.confidence == "inferred" { conf_state.icount += 1u64 }
+                conf_state.sent = conf_state.sent.saturating_add(ev.total_tokens_sent)
+                loop (e: u64 = 0) {
+                    if e >= ev.evidence.len() { break }
+                    if conf_state.evid.len() < 5u64 { conf_state.evid.push(ev.evidence[e].clone()) }
+                    continue(e + 1)
+                }
+                if !conf_state.has_last || wb_ts_cmp(ev.observed_at, conf_state.last_ts) > 0 {
+                    conf_state.has_last = true
+                    conf_state.last_ts = ev.observed_at
+                    conf_state.last_text = ev.observed_text.clone()
+                }
+            }
+            continue(i + 1)
+        }
+        impacts.push(WbImpact {
+            source: conf_state.key.clone(), confidence: conf_state.conf.clone(),
+            tokens_saved: conf_state.tsaved, estimated_savings_usd: conf_state.usd,
+            event_count: conf_state.ecount, runtime_evidence_units: conf_state.units,
+            measured_event_count: conf_state.mcount, estimated_event_count: conf_state.ecount2,
+            inferred_event_count: conf_state.icount, total_tokens_sent: conf_state.sent,
+            evidence: conf_state.evid, has_last: conf_state.has_last,
+            last_observed: conf_state.last_ts, last_observed_text: conf_state.last_text.clone(),
+        })
+        continue(g + 1)
+    }
+
+    // latest usage + newest timestamp
+    let has_latest = input.usage.len() > 0u64
+    let latest_idx: u64 = 0u64
+    loop (i: u64 = 1u64) {
+        if i >= input.usage.len() { break }
+        if wb_ts_cmp(input.usage[i].timestamp, input.usage[latest_idx].timestamp) >= 0 {
+            latest_idx = i
+        }
+        continue(i + 1)
+    }
+    let has_newest = has_latest || attr.len() > 0u64
+    let newest = WbNewest { ts: WbTs { secs: 0i64, nanos: 0u32 }, text: "".clone(), has: false }
+    if has_latest {
+        newest.ts = input.usage[latest_idx].timestamp
+        newest.text = input.usage[latest_idx].timestamp_text.clone()
+        newest.has = true
+    } else if attr.len() > 0u64 {
+        loop (i: u64 = 0) {
+            if i >= attr.len() { break }
+            if !newest.has || wb_ts_cmp(attr[i].observed_at, newest.ts) > 0 {
+                newest.ts = attr[i].observed_at
+                newest.text = attr[i].observed_text.clone()
+                newest.has = true
+            }
+            continue(i + 1)
+        }
+    }
+    let observed = has_newest
+    let freshness = if !has_newest { "unavailable".clone() } else {
+        wb_xray_freshness(true, input.now.secs - newest.ts.secs)
+    }
+    let observed_text = if has_newest { newest.text.clone() } else { "".clone() }
+
+    let m_input = wb_metric_input(input_tokens, "recent_usage".clone(), observed, observed_text.clone(), "Input tokens are proxy estimates from the current in-memory session.")
+    let m_output = wb_metric_input(output_tokens, "recent_usage".clone(), observed, observed_text.clone(), "Output tokens are proxy estimates from the current in-memory session.")
+    let m_saved = wb_metric_input(saved_tokens, "savings_attribution_ledger".clone(), observed, observed_text.clone(), "Repo Intelligence avoidance is reported separately from request compression.")
+    let m_avoided = wb_metric_input(avoided_tokens, "savings_attribution_ledger".clone(), observed, observed_text.clone(), "Avoided tokens are counterfactual context avoided before a full repository scan.")
+    let sav_conf = "unavailable".clone()
+    let sav_rank: u8 = 4u8
+    loop (i: u64 = 0) {
+        if i >= impacts.len() { break }
+        let r = wb_xray_confidence_rank(impacts[i].confidence)
+        if sav_rank == 4u8 || r < sav_rank {
+            sav_rank = r
+            sav_conf = impacts[i].confidence.clone()
+        }
+        continue(i + 1)
+    }
+    let savings_usd = WbMetric {
+        value: .Some(estimated_savings_usd), confidence: sav_conf,
+        source: "savings_attribution_ledger".clone(), observed: observed,
+        observed_text: observed_text.clone(),
+        caveat: .Some("Only evidence-backed savings attribution is included.".clone()),
+    }
+
+    let timeline: Vec<WbXrayEvent> = Vec.new<WbXrayEvent>()
+    loop (i: u64 = 0) {
+        if i >= input.usage.len() { break }
+        let ev = input.usage[i]
+        let kind = if ev.outcome == "error" { "failure".clone() } else { "usage".clone() }
+        timeline.push(WbXrayEvent {
+            id: wb_xray_opaque_event_id(ev.id),
+            occurred_at: ev.timestamp, occurred_text: ev.timestamp_text.clone(),
+            kind: kind,
+            label: "${wb_xray_safe_agent_label(ev.client)} request",
+            confidence: "estimated".clone(),
+            detail: "${ev.input_tokens} input + ${ev.output_tokens} output estimated tokens",
+        })
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= attr.len() { break }
+        let ev = wb_clone_attr(attr[i].clone())
+        timeline.push(WbXrayEvent {
+            id: wb_xray_opaque_event_id(ev.id),
+            occurred_at: ev.observed_at, occurred_text: ev.observed_text.clone(),
+            kind: "savings".clone(),
+            label: "${wb_attribution_source_debug(ev.source)} savings evidence",
+            confidence: wb_confidence_map(ev.confidence),
+            detail: "${ev.delta_tokens_saved} tokens",
+        })
+        continue(i + 1)
+    }
+    let ti: u64 = 1u64
+    loop {
+        if ti >= timeline.len() { break }
+        let cur = wb_clone_xray_event(timeline[ti].clone())
+        let pos = ti
+        loop {
+            if pos == 0u64 { break }
+            if wb_ts_cmp(timeline[pos - 1u64].occurred_at, cur.occurred_at) >= 0 { break }
+            timeline[pos] = wb_clone_xray_event(timeline[pos - 1u64].clone())
+            pos -= 1u64
+        }
+        timeline[pos] = cur
+        ti += 1u64
+    }
+    let timeline_kept: Vec<WbXrayEvent> = Vec.new<WbXrayEvent>()
+    loop (i: u64 = 0) {
+        if i >= timeline.len() || i >= WB_TIMELINE_LIMIT { break }
+        timeline_kept.push(wb_clone_xray_event(timeline[i].clone()))
+        continue(i + 1)
+    }
+
+    let anomalies: Vec<WbAnomaly> = Vec.new<WbAnomaly>()
+    loop (i: u64 = 0) {
+        if i >= input.insights.len() { break }
+        let ins = input.insights[i]
+        if ins.severity != "info" {
+            let sev = if ins.severity == "warning" { "warning".clone() }
+                else if ins.severity == "critical" { "critical".clone() }
+                else { wb_ascii_lower(ins.severity) }
+            anomalies.push(WbAnomaly { id: "${ins.id}", severity: sev, message: "${ins.title}", evidence: "${ins.evidence}" })
+        }
+        continue(i + 1)
+    }
+
+    let agent_out = "".clone()
+    let provider_out = "".clone()
+    let model_out = "".clone()
+    let agent_present = false
+    let provider_present = false
+    let model_present = false
+    let pressure_model: Option<WbXrayModel> = .None
+    if has_latest {
+        let latest = input.usage[latest_idx]
+        agent_out = wb_xray_safe_agent_label(latest.client)
+        provider_out = wb_xray_safe_provider_label(latest.upstream_target)
+        agent_present = true
+        provider_present = true
+        match wb_xray_known_model(latest.upstream_target) {
+            .Some(m) => {
+                model_out = m.id.clone()
+                model_present = true
+                pressure_model = .Some(WbXrayModel { id: m.id.clone(), context_limit: m.context_limit })
+            }
+            .None => ()
+        }
+    }
+    let used = input_tokens.saturating_add(output_tokens)
+    let pressure = wb_xray_context_pressure(used, pressure_model)
+    let has_limit = pressure.limit_tokens is .Some
+    let limit_val = match pressure.limit_tokens { .Some(v) => v, .None => 0u64 }
+    let has_percent = pressure.percent is .Some
+    let percent_val = match pressure.percent { .Some(v) => v, .None => 0.0 }
+    let p_caveat = if model_present {
+        "Projected from current-session token estimates and a known model-specific context-window limit."
+    } else {
+        "No known model-specific context-window limit is available for this session."
+    }
+
+    WbSnapshot {
+        schema_version: 1u8,
+        generated_at: input.now,
+        session_id: "current-local-session".clone(),
+        has_agent: agent_present, agent: agent_out,
+        has_provider: provider_present, provider: provider_out,
+        has_model: model_present, model: model_out,
+        freshness: freshness,
+        input_tokens: m_input,
+        output_tokens: m_output,
+        cache_read_tokens: wb_cache_metric(input.cache_metrics, "read"),
+        cache_write_tokens: wb_cache_metric(input.cache_metrics, "write"),
+        saved_tokens: m_saved,
+        avoided_tokens: m_avoided,
+        estimated_cost_usd: wb_metric_unavailable("provider_pricing", "Exact request-level pricing is not available in the current local session."),
+        estimated_savings_usd: savings_usd,
+        provider_billed_input_tokens: wb_provider_billed_metric(input.provider_billed, "optimized", observed, observed_text.clone()),
+        provider_billed_baseline_tokens: wb_provider_billed_metric(input.provider_billed, "baseline", observed, observed_text.clone()),
+        compression_tool_result_tokens: wb_content_class_metric(input.content_class, "tool_result", observed, observed_text.clone()),
+        compression_history_tokens: wb_content_class_metric(input.content_class, "history", observed, observed_text.clone()),
+        compression_user_message_tokens: wb_content_class_metric(input.content_class, "user_message", observed, observed_text.clone()),
+        pressure_used: used,
+        pressure_has_limit: has_limit, pressure_limit: limit_val,
+        pressure_has_percent: has_percent, pressure_percent: percent_val,
+        pressure_band: pressure.band,
+        pressure_limit_source: pressure.limit_source,
+        pressure_caveat: p_caveat.clone(),
+        sources: impacts,
+        timeline: timeline_kept,
+        anomalies: anomalies,
+    }
+}
+
+pub struct WbImpactAgg {
+    pub key: str,
+    pub conf: str,
+    pub c_rank: u8,
+    pub tsaved: u64,
+    pub usd: f64,
+    pub ecount: u64,
+    pub units: u64,
+    pub mcount: u64,
+    pub ecount2: u64,
+    pub icount: u64,
+    pub sent: u64,
+    pub evid: Vec<str>,
+    pub has_last: bool,
+    pub last_ts: WbTs,
+    pub last_text: str,
+}
+
+pub struct WbNewest {
+    pub ts: WbTs,
+    pub text: str,
+    pub has: bool,
+}
+
+pub struct WbCoalescer {
+    pub last_fingerprint: Option<str>,
+}
+
+pub fn wb_coalescer_new() -> WbCoalescer {
+    WbCoalescer { last_fingerprint: .None }
+}
+
+pub struct WbLiveUpdate {
+    pub schema_version: u8,
+    pub revision: u64,
+    pub generated_at: WbTs,
+    pub has_agent: bool,
+    pub agent: str,
+    pub has_provider: bool,
+    pub provider: str,
+    pub has_model: bool,
+    pub model: str,
+    pub freshness: str,
+    pub metrics: WbJ,
+    pub context_pressure: WbJ,
+    pub timeline: Vec<WbXrayEvent>,
+}
+
+fn wb_push_metric(mut out: std.bytes.Bytes, m: WbMetric) {
+    out.push_str("{\"value\":")
+    match m.value {
+        .Some(v) => out.push_str(wb_format_f64(v))
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"confidence\":")
+    out.push_str(wb_encode_string(m.confidence))
+    out.push_str(",\"source\":")
+    out.push_str(wb_encode_string(m.source))
+    out.push_str(",\"observedAt\":")
+    if m.observed {
+        out.push_str(wb_encode_string(m.observed_text))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"caveat\":")
+    match m.caveat {
+        .Some(c) => out.push_str(wb_encode_string(c))
+        .None => out.push_str("null")
+    }
+    out.push_byte(125u8)
+}
+
+fn wb_push_event(mut out: std.bytes.Bytes, e: WbXrayEvent) {
+    out.push_str("{\"id\":")
+    out.push_str(wb_encode_string(e.id))
+    out.push_str(",\"occurredAt\":")
+    out.push_str(wb_encode_string(e.occurred_text))
+    out.push_str(",\"kind\":")
+    out.push_str(wb_encode_string(e.kind))
+    out.push_str(",\"label\":")
+    out.push_str(wb_encode_string(e.label))
+    out.push_str(",\"confidence\":")
+    out.push_str(wb_encode_string(e.confidence))
+    out.push_str(",\"detail\":")
+    out.push_str(wb_encode_string(e.detail))
+    out.push_byte(125u8)
+}
+
+// Serializes the live projection metrics object in struct field order.
+pub fn wb_xray_metrics_json(s: WbSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"inputTokens\":")
+    wb_push_metric(mut out, s.input_tokens)
+    out.push_str(",\"outputTokens\":")
+    wb_push_metric(mut out, s.output_tokens)
+    out.push_str(",\"cacheReadTokens\":")
+    wb_push_metric(mut out, s.cache_read_tokens)
+    out.push_str(",\"cacheWriteTokens\":")
+    wb_push_metric(mut out, s.cache_write_tokens)
+    out.push_str(",\"savedTokens\":")
+    wb_push_metric(mut out, s.saved_tokens)
+    out.push_str(",\"avoidedTokens\":")
+    wb_push_metric(mut out, s.avoided_tokens)
+    out.push_str(",\"estimatedCostUsd\":")
+    wb_push_metric(mut out, s.estimated_cost_usd)
+    out.push_str(",\"estimatedSavingsUsd\":")
+    wb_push_metric(mut out, s.estimated_savings_usd)
+    out.push_str(",\"providerBilledInputTokens\":")
+    wb_push_metric(mut out, s.provider_billed_input_tokens)
+    out.push_str(",\"providerBilledBaselineTokens\":")
+    wb_push_metric(mut out, s.provider_billed_baseline_tokens)
+    out.push_str(",\"compressionToolResultTokens\":")
+    wb_push_metric(mut out, s.compression_tool_result_tokens)
+    out.push_str(",\"compressionHistoryTokens\":")
+    wb_push_metric(mut out, s.compression_history_tokens)
+    out.push_str(",\"compressionUserMessageTokens\":")
+    wb_push_metric(mut out, s.compression_user_message_tokens)
+    out.push_byte(125u8)
+    wb_bt(out)
+}
+
+pub fn wb_xray_pressure_json(s: WbSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"usedTokens\":")
+    out.push_str("${s.pressure_used}")
+    out.push_str(",\"limitTokens\":")
+    if s.pressure_has_limit { out.push_str("${s.pressure_limit}") } else { out.push_str("null") }
+    out.push_str(",\"percent\":")
+    if s.pressure_has_percent { out.push_str(wb_format_f64(s.pressure_percent)) } else { out.push_str("null") }
+    out.push_str(",\"band\":")
+    out.push_str(wb_encode_string(s.pressure_band))
+    out.push_str(",\"limitSource\":")
+    out.push_str(wb_encode_string(s.pressure_limit_source))
+    out.push_str(",\"caveat\":")
+    out.push_str(wb_encode_string(s.pressure_caveat))
+    out.push_byte(125u8)
+    wb_bt(out)
+}
+
+pub fn wb_xray_live_projection(snap: WbSnapshot, revision: u64) -> WbLiveUpdate {
+    let tl: Vec<WbXrayEvent> = Vec.new<WbXrayEvent>()
+    loop (i: u64 = 0) {
+        if i >= snap.timeline.len() || i >= WB_LIVE_UPDATE_TIMELINE_LIMIT { break }
+        tl.push(wb_clone_xray_event(snap.timeline[i].clone()))
+        continue(i + 1)
+    }
+    WbLiveUpdate {
+        schema_version: snap.schema_version,
+        revision: revision,
+        generated_at: snap.generated_at,
+        has_agent: snap.has_agent, agent: "${snap.agent}",
+        has_provider: snap.has_provider, provider: "${snap.provider}",
+        has_model: snap.has_model, model: "${snap.model}",
+        freshness: "${snap.freshness}",
+        metrics: WbJ.Null,
+        context_pressure: WbJ.Null,
+        timeline: tl,
+    }
+}
+
+fn wb_live_fingerprint(update: WbLiveUpdate, metrics_json: str, pressure_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemaVersion\":${update.schema_version},\"revision\":0,\"generatedAt\":\"1970-01-01T00:00:00Z\",\"agent\":")
+    if update.has_agent { out.push_str(wb_encode_string(update.agent)) } else { out.push_str("null") }
+    out.push_str(",\"provider\":")
+    if update.has_provider { out.push_str(wb_encode_string(update.provider)) } else { out.push_str("null") }
+    out.push_str(",\"model\":")
+    if update.has_model { out.push_str(wb_encode_string(update.model)) } else { out.push_str("null") }
+    out.push_str(",\"freshness\":")
+    out.push_str(wb_encode_string(update.freshness))
+    out.push_str(",\"metrics\":")
+    out.push_str(metrics_json)
+    out.push_str(",\"contextPressure\":")
+    out.push_str(pressure_json)
+    out.push_str(",\"timeline\":[")
+    loop (i: u64 = 0) {
+        if i >= update.timeline.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        wb_push_event(mut out, update.timeline[i])
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    let h = std.crypto.Sha256.new()
+    h.update(out.view_of())
+    std.enc.hex_str(h.finish())
+}
+
+// Coalescer: returns true when caller should emit the update (fingerprint changed).
+pub fn wb_coalescer_project(mut c: WbCoalescer, snap: WbSnapshot, revision: u64) -> Option<WbLiveUpdate> {
+    let metrics_json = wb_xray_metrics_json(snap)
+    let pressure_json = wb_xray_pressure_json(snap)
+    // Build projection from a copy of the fields we still need.
+    let tl: Vec<WbXrayEvent> = Vec.new<WbXrayEvent>()
+    loop (i: u64 = 0) {
+        if i >= snap.timeline.len() || i >= WB_LIVE_UPDATE_TIMELINE_LIMIT { break }
+        tl.push(wb_clone_xray_event(snap.timeline[i].clone()))
+        continue(i + 1)
+    }
+    let update = WbLiveUpdate {
+        schema_version: snap.schema_version,
+        revision: revision,
+        generated_at: snap.generated_at,
+        has_agent: snap.has_agent, agent: "${snap.agent}",
+        has_provider: snap.has_provider, provider: "${snap.provider}",
+        has_model: snap.has_model, model: "${snap.model}",
+        freshness: "${snap.freshness}",
+        metrics: WbJ.Null,
+        context_pressure: WbJ.Null,
+        timeline: tl,
+    }
+    let fp = wb_live_fingerprint(update, metrics_json, pressure_json)
+    match c.last_fingerprint {
+        .Some(last) => {
+            if last == fp { return .None }
+            c.last_fingerprint = .Some(fp)
+            .Some(update)
+        }
+        .None => {
+            c.last_fingerprint = .Some(fp)
+            .Some(update)
+        }
+    }
+}
+
+// ---------------- snapshot JSON ----------------
+
+pub fn wb_xray_snapshot_json(s: WbSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemaVersion\":${s.schema_version},\"generatedAt\":")
+    out.push_str(wb_encode_string(wb_format_ts(s.generated_at)))
+    out.push_str(",\"sessionId\":")
+    out.push_str(wb_encode_string(s.session_id))
+    out.push_str(",\"agent\":")
+    if s.has_agent { out.push_str(wb_encode_string(s.agent)) } else { out.push_str("null") }
+    out.push_str(",\"provider\":")
+    if s.has_provider { out.push_str(wb_encode_string(s.provider)) } else { out.push_str("null") }
+    out.push_str(",\"model\":")
+    if s.has_model { out.push_str(wb_encode_string(s.model)) } else { out.push_str("null") }
+    out.push_str(",\"freshness\":")
+    out.push_str(wb_encode_string(s.freshness))
+    out.push_str(",\"metrics\":")
+    out.push_str(wb_xray_metrics_json(s))
+    out.push_str(",\"contextPressure\":")
+    out.push_str(wb_xray_pressure_json(s))
+    out.push_str(",\"sources\":[")
+    loop (i: u64 = 0) {
+        if i >= s.sources.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = s.sources[i]
+        out.push_str("{\"source\":")
+        out.push_str(wb_encode_string(m.source))
+        out.push_str(",\"confidence\":")
+        out.push_str(wb_encode_string(m.confidence))
+        out.push_str(",\"tokensSaved\":${m.tokens_saved}")
+        out.push_str(",\"estimatedSavingsUsd\":")
+        out.push_str(wb_format_f64(m.estimated_savings_usd))
+        out.push_str(",\"eventCount\":${m.event_count}")
+        out.push_str(",\"runtimeEvidenceUnits\":${m.runtime_evidence_units}")
+        out.push_str(",\"measuredEventCount\":${m.measured_event_count}")
+        out.push_str(",\"estimatedEventCount\":${m.estimated_event_count}")
+        out.push_str(",\"inferredEventCount\":${m.inferred_event_count}")
+        out.push_str(",\"totalTokensSent\":${m.total_tokens_sent}")
+        out.push_str(",\"evidence\":[")
+        loop (e: u64 = 0) {
+            if e >= m.evidence.len() { break }
+            if e > 0u64 { out.push_byte(44u8) }
+            out.push_str(wb_encode_string(m.evidence[e]))
+            continue(e + 1)
+        }
+        out.push_str("],\"lastObservedAt\":")
+        if m.has_last { out.push_str(wb_encode_string(m.last_observed_text)) } else { out.push_str("null") }
+        out.push_byte(125u8)
+        continue(i + 1)
+    }
+    out.push_str("],\"timeline\":[")
+    loop (i: u64 = 0) {
+        if i >= s.timeline.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        wb_push_event(mut out, s.timeline[i])
+        continue(i + 1)
+    }
+    out.push_str("],\"anomalies\":[")
+    loop (i: u64 = 0) {
+        if i >= s.anomalies.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let a = s.anomalies[i]
+        out.push_str("{\"id\":")
+        out.push_str(wb_encode_string(a.id))
+        out.push_str(",\"severity\":")
+        out.push_str(wb_encode_string(a.severity))
+        out.push_str(",\"message\":")
+        out.push_str(wb_encode_string(a.message))
+        out.push_str(",\"evidence\":[")
+        out.push_str(wb_encode_string(a.evidence))
+        out.push_str("]}")
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wb_bt(out)
+}

@@ -1,0 +1,253 @@
+namespace switchboard
+
+// Exact Response Cache SQLite store ported from src-tauri/src/semantic_cache.rs.
+// Same semantic_cache table/schema names (plus semantic_cache_namespace_stats),
+// SHA-256 key hashing over namespace JSON + prompt, TTL and receipts.
+// Backed by the pure-Blood bsqlite package.
+
+pub const WB_EXACT_TABLE_SQL: str = "PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS semantic_cache (key_hash TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, workspace TEXT NOT NULL, policy TEXT NOT NULL, request_variant TEXT NOT NULL DEFAULT '', response TEXT NOT NULL, metadata TEXT NOT NULL, status_code INTEGER NOT NULL DEFAULT 200, expires_at INTEGER NOT NULL, no_cache INTEGER NOT NULL DEFAULT 0, invalidated INTEGER NOT NULL DEFAULT 0);"
+
+pub const WB_EXACT_STATS_SQL: str = "CREATE TABLE IF NOT EXISTS semantic_cache_namespace_stats (provider TEXT NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, workspace TEXT NOT NULL, policy TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0, last_hit_at INTEGER, PRIMARY KEY (provider, model, account, workspace, policy));"
+
+pub struct WbCacheResponse {
+    pub body: str,
+    pub metadata_json: str,
+    pub ttl_seconds: u64,
+    pub no_cache: bool,
+    pub status_code: u16,
+}
+
+pub struct WbCacheHit {
+    pub body: str,
+    pub metadata_json: str,
+    pub key_hash: str,
+    pub status_code: u64,
+}
+
+pub struct WbClearReceipt {
+    pub entries_cleared: u64,
+    pub restore_available: bool,
+}
+
+pub struct WbNamespaceStat {
+    pub provider: str,
+    pub model: str,
+    pub account: str,
+    pub workspace: str,
+    pub policy: str,
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: u64,
+    pub has_last_hit: bool,
+    pub last_hit_at: i64,
+}
+
+fn wb_ov_text(s: str) -> Vec<bsqlite.OwnedVal> {
+    let v: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    v.push(bsqlite.OwnedVal.text(s))
+    v
+}
+
+pub fn wb_exact_init(mut db: bsqlite.Database, now_secs: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    try { let _ = db.exec("PRAGMA journal_mode=WAL;")? } catch { e => () }
+    try { let _ = db.exec("PRAGMA secure_delete=ON;")? } catch { e => () }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS semantic_cache (key_hash TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, account TEXT NOT NULL, workspace TEXT NOT NULL, policy TEXT NOT NULL, request_variant TEXT NOT NULL DEFAULT '', response TEXT NOT NULL, metadata TEXT NOT NULL, status_code INTEGER NOT NULL DEFAULT 200, expires_at INTEGER NOT NULL, no_cache INTEGER NOT NULL DEFAULT 0, invalidated INTEGER NOT NULL DEFAULT 0);")?
+    // Non-destructive upgrades for older preview schemas; ignore duplicate errors.
+    try { let _ = db.exec("ALTER TABLE semantic_cache ADD COLUMN status_code INTEGER NOT NULL DEFAULT 200;")? } catch { e => () }
+    try { let _ = db.exec("ALTER TABLE semantic_cache ADD COLUMN request_variant TEXT NOT NULL DEFAULT '';")? } catch { e => () }
+    let _ = db.exec(WB_EXACT_STATS_SQL)?
+    wb_exact_purge_expired(mut db, now_secs)?
+    ()
+}
+
+pub fn wb_exact_purge_expired(mut db: bsqlite.Database, now_secs: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(now_secs))
+    let changed = db.exec_params("DELETE FROM semantic_cache WHERE expires_at <= ?1 OR invalidated != 0", p.view_of())?
+    return changed.to_u64()
+}
+
+pub fn wb_exact_namespace_statements(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    wb_exact_ensure_stats(mut db)?
+}
+
+fn wb_exact_ensure_stats(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(WB_EXACT_STATS_SQL)?
+    ()
+}
+
+fn wb_cell_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rows.cell(r, c) {
+        .Some(v) => match v {
+            .Text(b) => std.text.from_utf8_slice(b) ?? ""
+            _ => ""
+        }
+        .None => ""
+    }
+}
+
+fn wb_cell_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    match rows.cell(r, c) {
+        .Some(v) => match v {
+            .Int(n) => n
+            _ => 0i64
+        }
+        .None => 0i64
+    }
+}
+
+fn wb_cell_is_null(rows: bsqlite.RowSet, r: u64, c: u64) -> bool {
+    match rows.cell(r, c) {
+        .Some(v) => v is .Null
+        .None => true
+    }
+}
+
+pub fn wb_exact_get(mut db: bsqlite.Database, req: WbScRequest, now_secs: i64) -> Option<WbCacheHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !wb_sc_cacheable(req.clone()) { return .None }
+    let _ = wb_exact_purge_expired(mut db, now_secs)?
+    let key = wb_sc_key_hash(req.clone())
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(key.clone()))
+    p.push(bsqlite.OwnedVal.Int(now_secs))
+    let rows = db.query_params("SELECT response, metadata, key_hash, status_code FROM semantic_cache WHERE key_hash=?1 AND expires_at>?2 AND no_cache=0 AND invalidated=0", p.view_of())?
+    if rows.len() == 0u64 { return .None }
+    return .Some(WbCacheHit {
+        body: wb_cell_str(rows.clone(), 0u64, 0u64),
+        metadata_json: wb_cell_str(rows.clone(), 0u64, 1u64),
+        key_hash: wb_cell_str(rows.clone(), 0u64, 2u64),
+        status_code: wb_cell_i64(rows, 0u64, 3u64).to_u64(),
+    })
+}
+
+pub fn wb_exact_put(mut db: bsqlite.Database, req: WbScRequest, resp: WbCacheResponse, now_secs: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !wb_sc_cacheable(req.clone()) || resp.no_cache || resp.ttl_seconds == 0u64 {
+        return false
+    }
+    let key = wb_sc_key_hash(req.clone())
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(key))
+    p.push(bsqlite.OwnedVal.text(req.ns.provider))
+    p.push(bsqlite.OwnedVal.text(req.ns.model))
+    p.push(bsqlite.OwnedVal.text(req.ns.account))
+    p.push(bsqlite.OwnedVal.text(req.ns.workspace))
+    p.push(bsqlite.OwnedVal.text(req.ns.policy))
+    p.push(bsqlite.OwnedVal.text(req.ns.request_variant))
+    p.push(bsqlite.OwnedVal.text(resp.body))
+    p.push(bsqlite.OwnedVal.text(resp.metadata_json))
+    p.push(bsqlite.OwnedVal.Int(resp.status_code.to_i64()))
+    let exp: i64 = now_secs + resp.ttl_seconds.to_i64()
+    p.push(bsqlite.OwnedVal.Int(exp))
+    let _ = db.exec_params("INSERT OR REPLACE INTO semantic_cache (key_hash,provider,model,account,workspace,policy,request_variant,response,metadata,status_code,expires_at,no_cache,invalidated) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,0)", p.view_of())?
+    return true
+}
+
+pub fn wb_exact_invalidate(mut db: bsqlite.Database, req: WbScRequest) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = wb_sc_key_hash(req)
+    let p = wb_ov_text(key)
+    let changed = db.exec_params("DELETE FROM semantic_cache WHERE key_hash=?1", p.view_of())?
+    return changed != 0i64
+}
+
+pub fn wb_exact_invalidate_namespace(mut db: bsqlite.Database, ns: WbScNamespace) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(ns.provider))
+    p.push(bsqlite.OwnedVal.text(ns.model))
+    p.push(bsqlite.OwnedVal.text(ns.account))
+    p.push(bsqlite.OwnedVal.text(ns.workspace))
+    p.push(bsqlite.OwnedVal.text(ns.policy))
+    let changed = db.exec_params("DELETE FROM semantic_cache WHERE provider=?1 AND model=?2 AND account=?3 AND workspace=?4 AND policy=?5", p.view_of())?
+    return changed.to_u64()
+}
+
+pub fn wb_exact_clear_with_receipt(mut db: bsqlite.Database) -> WbClearReceipt needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = db.exec_params("DELETE FROM semantic_cache", [])?
+    return WbClearReceipt { entries_cleared: changed.to_u64(), restore_available: false }
+}
+
+pub fn wb_exact_entry_count(mut db: bsqlite.Database, now_secs: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = wb_exact_purge_expired(mut db, now_secs)?
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(now_secs))
+    let rows = db.query_params("SELECT COUNT(*) FROM semantic_cache WHERE invalidated=0 AND expires_at>?1", p.view_of())?
+    if rows.len() == 0u64 { return 0u64 }
+    let n = wb_cell_i64(rows, 0u64, 0u64)
+    if n < 0i64 { return 0u64 }
+    return n.to_u64()
+}
+
+pub fn wb_exact_record_namespace_hit(mut db: bsqlite.Database, ns: WbScNamespace, now_secs: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = wb_exact_ensure_stats(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(ns.provider))
+    p.push(bsqlite.OwnedVal.text(ns.model))
+    p.push(bsqlite.OwnedVal.text(ns.account))
+    p.push(bsqlite.OwnedVal.text(ns.workspace))
+    p.push(bsqlite.OwnedVal.text(ns.policy))
+    p.push(bsqlite.OwnedVal.Int(now_secs))
+    let _ = db.exec_params("INSERT INTO semantic_cache_namespace_stats (provider, model, account, workspace, policy, hits, misses, last_hit_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, 0, ?6) ON CONFLICT(provider, model, account, workspace, policy) DO UPDATE SET hits = hits + 1, last_hit_at = excluded.last_hit_at", p.view_of())?
+    ()
+}
+
+pub fn wb_exact_record_namespace_miss(mut db: bsqlite.Database, ns: WbScNamespace) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = wb_exact_ensure_stats(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.text(ns.provider))
+    p.push(bsqlite.OwnedVal.text(ns.model))
+    p.push(bsqlite.OwnedVal.text(ns.account))
+    p.push(bsqlite.OwnedVal.text(ns.workspace))
+    p.push(bsqlite.OwnedVal.text(ns.policy))
+    let _ = db.exec_params("INSERT INTO semantic_cache_namespace_stats (provider, model, account, workspace, policy, hits, misses, last_hit_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, NULL) ON CONFLICT(provider, model, account, workspace, policy) DO UPDATE SET misses = misses + 1", p.view_of())?
+    ()
+}
+
+pub fn wb_exact_namespace_stats(mut db: bsqlite.Database, now_secs: i64) -> Vec<WbNamespaceStat> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = wb_exact_ensure_stats(mut db)?
+    let _ = wb_exact_purge_expired(mut db, now_secs)?
+    let p: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    p.push(bsqlite.OwnedVal.Int(now_secs))
+    let rows = db.query_params("SELECT s.provider, s.model, s.account, s.workspace, s.policy, s.hits, s.misses, s.last_hit_at, COALESCE(e.entries, 0) AS entries FROM semantic_cache_namespace_stats s LEFT JOIN (SELECT provider, model, account, workspace, policy, COUNT(*) AS entries FROM semantic_cache WHERE invalidated=0 AND expires_at>?1 GROUP BY provider, model, account, workspace, policy) e ON e.provider=s.provider AND e.model=s.model AND e.account=s.account AND e.workspace=s.workspace AND e.policy=s.policy ORDER BY s.last_hit_at DESC, s.hits DESC, s.provider, s.model", p.view_of())?
+    let out: Vec<WbNamespaceStat> = Vec.new<WbNamespaceStat>()
+    loop (i: u64 = 0) {
+        if i >= rows.len() { break }
+        out.push(WbNamespaceStat {
+            provider: wb_cell_str(rows.clone(), i, 0u64),
+            model: wb_cell_str(rows.clone(), i, 1u64),
+            account: wb_cell_str(rows.clone(), i, 2u64),
+            workspace: wb_cell_str(rows.clone(), i, 3u64),
+            policy: wb_cell_str(rows.clone(), i, 4u64),
+            hits: wb_cell_i64(rows.clone(), i, 5u64).to_u64(),
+            misses: wb_cell_i64(rows.clone(), i, 6u64).to_u64(),
+            entries: wb_cell_i64(rows.clone(), i, 8u64).to_u64(),
+            has_last_hit: !wb_cell_is_null(rows.clone(), i, 7u64),
+            last_hit_at: wb_cell_i64(rows, i, 7u64),
+        })
+        continue(i + 1)
+    }
+    return out
+}
+
+pub fn wb_exact_receipt_json(r: WbClearReceipt) -> str {
+    "{\"entriesCleared\":${r.entries_cleared},\"restoreAvailable\":${r.restore_available}}"
+}
+
+// Namespace diagnostic id: sha256 over len||bytes for provider, model,
+// account, workspace, policy (Rust namespace_diagnostic_id).
+pub fn wb_exact_namespace_diagnostic_id(ns: WbNamespaceStat) -> str {
+    let h = std.crypto.Sha256.new()
+    let vals: Vec<str> = Vec.new<str>()
+    vals.push("${ns.provider}")
+    vals.push("${ns.model}")
+    vals.push("${ns.account}")
+    vals.push("${ns.workspace}")
+    vals.push("${ns.policy}")
+    loop (i: u64 = 0) {
+        if i >= vals.len() { break }
+        let buf = std.bytes.Bytes.new()
+        buf.push_u64_be(vals[i].len())
+        h.update(buf.view_of())
+        h.update(std.bytes.of_str(vals[i]).view_of())
+        continue(i + 1)
+    }
+    "sha256:${std.enc.hex_str(h.finish())}"
+}

@@ -1,0 +1,112 @@
+namespace switchboard
+
+// Headless CLI entry for the remaining host-mutating AI Switchboard flags.
+
+const WA_USAGE: str = "wave_a Blood port (AI Switchboard client cleanup)\n\nUsage:\n  wave_a --disable-routing\n  wave_a --disable-rtk\n  wave_a --disable-markitdown\n  wave_a --disable-caveman\n  wave_a --uninstall-managed-config\n  wave_a --purge-logs\n  wave_a --doctor-reset\n"
+
+pub fn wa_emit(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch { e => false }
+}
+
+pub fn wa_emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    if wa_emit(s) { return wa_emit("\n".clone()) }
+    false
+}
+
+pub fn wa_has_arg(args: Vec<str>, flag: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        if args[i] == flag { return true }
+        continue(i + 1)
+    }
+    false
+}
+
+pub fn wa_bool_str(b: bool) -> str {
+    if b { "true".clone() } else { "false".clone() }
+}
+
+fn wa_removed_json(paths: Vec<str>) -> str {
+    let items: Vec<WaJVal> = Vec.new<WaJVal>()
+    loop (i: u64 = 0) {
+        if i >= paths.len() { break }
+        items.push(move WaJVal.Str(paths[i].clone()))
+        continue(i + 1)
+    }
+    wa_jpretty(WaJVal.Arr(items))
+}
+
+pub fn wa_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    wa_log_init()
+    if wa_has_arg(args.clone(), "--disable-routing") {
+        match wa_clear_client_setups() {
+            .None => {
+                let _ = wa_emit_line("disabled managed routing".clone())
+                return 0u8
+            }
+            .Some(err) => {
+                std.sys.Stdio.eprintln("failed to disable managed routing: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if wa_has_arg(args.clone(), "--disable-rtk") {
+        match wa_set_rtk_disabled() {
+            .None => {
+                let _ = wa_emit_line("disabled managed RTK integration".clone())
+                return 0u8
+            }
+            .Some(err) => {
+                std.sys.Stdio.eprintln("failed to disable RTK integration: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if wa_has_arg(args.clone(), "--disable-markitdown") {
+        let app = wa_app_data_dir()
+        let shim = wa_joinp(wa_joinp(wa_joinp(app, "headroom"), "bin"), "markitdown")
+        let changed = wa_disable_markitdown_integration(shim)
+        let _ = wa_emit_line("disabled managed MarkItDown integration changed=${wa_bool_str(changed)}")
+        return 0u8
+    }
+    if wa_has_arg(args.clone(), "--disable-caveman") {
+        let changed = wa_disable_caveman_integration()
+        let _ = wa_emit_line("disabled managed Caveman integration changed=${wa_bool_str(changed)}")
+        return 0u8
+    }
+    if wa_has_arg(args.clone(), "--uninstall-managed-config") {
+        let removed = wa_perform_full_cleanup()
+        let _ = wa_emit_line(wa_removed_json(removed))
+        return 0u8
+    }
+    if wa_has_arg(args.clone(), "--purge-logs") {
+        let af = wa_joinp(wa_joinp(wa_app_data_dir(), "config"), "activity-facts.json")
+        let _ = wa_emit_line(wa_purge_message_logs(af))
+        return 0u8
+    }
+    if wa_has_arg(args.clone(), "--doctor-reset") {
+        let routing = wa_clear_client_setups()
+        let af = wa_joinp(wa_joinp(wa_app_data_dir(), "config"), "activity-facts.json")
+        let purge = wa_purge_message_logs(af)
+        match routing {
+            .None => {
+                let _ = wa_emit_line(purge)
+                return 0u8
+            }
+            .Some(err) => {
+                std.sys.Stdio.eprintln("doctor reset partially failed while disabling routing: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        let _ = wa_emit_line(WA_USAGE.clone())
+        return 0u8
+    }
+    let _ = wa_emit_line(WA_USAGE.clone())
+    2u8
+}
+

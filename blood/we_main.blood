@@ -1,0 +1,340 @@
+namespace switchboard
+
+const WE_USAGE: str = "switchboard insights/briefing/savings/activity\n\nUsage:\n  switchboard insights [FILE] [--json]\n  switchboard briefing [FILE] [--date YYYY-MM-DD] [--json] [--history] [--clear-preview] [--safe-check] [--path-check]\n  switchboard savings [FILE] [--json]\n  switchboard activity [FILE] [--json]\n"
+
+pub fn we_emit(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch { e => false }
+}
+
+pub fn we_emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    if we_emit(s) { return we_emit("\n".clone()) }
+    false
+}
+
+pub fn we_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn we_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option<str>.Some(std.sys.Fs.read_text(path)?) } catch { e => Option<str>.None }
+}
+
+pub fn we_arg_after(args: Vec<str>, anchor: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        if found { out.push(args[i].clone()) }
+        if args[i] == anchor { found = true }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_parse_args(args: Vec<str>) -> (Option<str>, Option<str>) {
+    let file: Option<str> = Option<str>.None
+    let command: Option<str> = Option<str>.None
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "insights" || a == "briefing" || a == "savings" || a == "activity" { command = Option<str>.Some(a.clone()) }
+        continue(i + 1)
+    }
+    match command.clone() {
+        .None => return (file, command),
+        .Some(_) => {}
+    }
+    let sub = we_arg_after(args, match command.clone() { .Some(c) => c, .None => "".clone() })
+    let found_file: u64 = loop (i: u64 = 0) {
+        if i >= sub.len() { break std.u64.MAX }
+        let a = sub[i].clone()
+        if a == "--input" {
+            if i + 1u64 < sub.len() { break i + 1u64 }
+            break std.u64.MAX
+        }
+        if a == "--date" { continue(i + 2u64) }
+        if we_starts_at(a.clone(), 0, "--".clone()) { continue(i + 1u64) }
+        if a.len() > 0 { break i }
+        continue(i + 1u64)
+    }
+    if found_file < sub.len() { file = Option<str>.Some(sub[found_file].clone()) }
+    (file, command)
+}
+
+pub fn we_load_fixture(file: Option<str>) -> Result<WeJVal, str> needs { std.sys.Fs } {
+    let text = match file {
+        .Some(p) => match we_read_text(p.clone()) {
+            .Some(t) => t,
+            .None => return Result<WeJVal, str>.Err("reading ${p}: io error"),
+        }
+        .None => "{}".clone(),
+    }
+    match we_json_parse(text) {
+        .Some(v) => Result<WeJVal, str>.Ok(v),
+        .None => Result<WeJVal, str>.Err("invalid JSON fixture".clone()),
+    }
+}
+
+pub fn we_now_secs(doc: WeJVal) -> i64 {
+    match we_jfield(doc.clone(), "nowSecs".clone()) {
+        .Some(.Num(t)) => we_parse_i64_plain(t.clone()),
+        .Some(_) => 0i64,
+        .None => match we_s(doc.clone(), "now".clone()) {
+            .Some(t) => we_ts_secs(t),
+            .None => 0i64,
+        }
+    }
+}
+
+pub fn we_today_key(doc: WeJVal) -> str {
+    match we_s(doc.clone(), "today".clone()) {
+        .Some(t) => t,
+        .None => match we_s(doc.clone(), "now".clone()) {
+            .Some(t) => we_ts_day_key(t),
+            .None => "2026-01-01".clone(),
+        }
+    }
+}
+
+pub fn we_run_insights(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio } {
+    let now_secs = we_now_secs(doc.clone())
+    let out = we_insights_fixture_json(doc, now_secs)
+    if we_has_arg(sub.clone(), "--json".clone()) {
+        let _ = we_emit_line(we_jpretty(out))
+    } else {
+        let items = we_arr(out, "insights".clone())
+        loop (i: u64 = 0) {
+            if i >= items.len() { break }
+            let it = items[i].clone()
+            let _ = we_emit_line("${we_s_or(it.clone(), "id".clone(), "".clone())} [${we_s_or(it.clone(), "severity".clone(), "".clone())}] ${we_s_or(it.clone(), "title".clone(), "".clone())}: ${we_s_or(it.clone(), "recommendation".clone(), "".clone())}")
+            continue(i + 1)
+        }
+    }
+    0u8
+}
+
+pub fn we_run_briefing(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio } {
+    if we_has_arg(sub.clone(), "--safe-check".clone()) {
+        let day = we_s_or(doc.clone(), "dayKey".clone(), "".clone())
+        let ev = we_s_or(doc.clone(), "eventId".clone(), "".clone())
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "safeDayKey".clone(), val: WeJVal.Bool(we_safe_day_key(day)) })
+        f.push(WeJMember { key: "safeEventId".clone(), val: WeJVal.Bool(we_safe_event_id(ev)) })
+        let _ = we_emit_line(we_jpretty(WeJVal.Obj(f)))
+        return 0u8
+    }
+    if we_has_arg(sub.clone(), "--path-check".clone()) {
+        let root = we_s_or(doc.clone(), "root".clone(), "".clone())
+        let day = we_s_or(doc.clone(), "dayKey".clone(), "".clone())
+        let ev = we_s_or(doc.clone(), "eventId".clone(), "".clone())
+        let occurred = we_s_or(doc.clone(), "occurredAt".clone(), "".clone())
+        let sp = match we_snapshot_path(root.clone(), day) { .Some(s) => WeJVal.Str(s), .None => WeJVal.Null }
+        let ep = match we_event_path(root, ev, occurred) { .Some(s) => WeJVal.Str(s), .None => WeJVal.Null }
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "snapshotPath".clone(), val: sp })
+        f.push(WeJMember { key: "eventPath".clone(), val: ep })
+        let _ = we_emit_line(we_jpretty(WeJVal.Obj(f)))
+        return 0u8
+    }
+    let history = we_s_arr(doc.clone(), "history".clone())
+    if we_has_arg(sub.clone(), "--clear-preview".clone()) {
+        let event_count = we_u64(doc.clone(), "eventCount".clone())
+        let _ = we_emit_line(we_jpretty(we_preview_clear_json(history, event_count)))
+        return 0u8
+    }
+    if we_has_arg(sub.clone(), "--history".clone()) {
+        let _ = we_emit_line(we_jpretty(we_snapshot_history_json(history)))
+        return 0u8
+    }
+    let now = match we_s(doc.clone(), "now".clone()) { .Some(t) => t, .None => "1970-01-01T00:00:00Z".clone() }
+    let date_override = we_arg_value(sub.clone(), "--date".clone())
+    let day_key = match date_override.clone() {
+        .Some(d) => d,
+        .None => match we_s(doc.clone(), "dayKey".clone()) { .Some(d) => d, .None => we_ts_day_key(now.clone()) }
+    }
+    let timezone = we_s_or(doc.clone(), "timezone".clone(), "UTC".clone())
+    let attribution = we_arr(doc.clone(), "attribution".clone())
+    let briefing = we_build_briefing(doc.clone(), attribution, now.clone(), day_key.clone(), timezone.clone())
+    if we_has_arg(sub.clone(), "--json".clone()) {
+        let md = we_export_markdown(briefing.clone())
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "briefing".clone(), val: briefing })
+        f.push(WeJMember { key: "markdown".clone(), val: WeJVal.Str(md) })
+        let _ = we_emit_line(we_jpretty(WeJVal.Obj(f)))
+    } else {
+        let _ = we_emit(we_export_markdown(briefing))
+    }
+    0u8
+}
+
+pub fn we_s_arr(doc: WeJVal, key: str) -> Vec<str> {
+    let vals = we_arr(doc, key)
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= vals.len() { break }
+        match vals[i].clone() {
+            .Str(s) => out.push(s),
+            _ => {}
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_run_savings(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio } {
+    let dashboard = match we_jfield(doc.clone(), "dashboard".clone()) { .Some(x) => x, .None => doc.clone() }
+    let options = match we_jfield(doc.clone(), "options".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let scope = we_s_or(doc.clone(), "scope".clone(), "lifetime".clone())
+    let today = we_today_key(doc.clone())
+    let recorded_at = we_s_or(doc.clone(), "recordedAt".clone(), "".clone())
+    let filter = we_s_or(doc.clone(), "filter".clone(), "all".clone())
+    let op = we_s_or(doc.clone(), "op".clone(), "bundle".clone())
+    let as_json = we_has_arg(sub.clone(), "--json".clone())
+    if op == "addon" {
+        let estimate = we_build_addon_estimate(we_f(doc.clone(), "baselineTokens".clone()), we_f(doc.clone(), "optimizedTokens".clone()))
+        let _ = we_emit_line(we_jpretty(estimate))
+        return 0u8
+    }
+    if op == "scope_label" {
+        let _ = we_emit(we_savings_scope_label(we_s_or(doc.clone(), "scope".clone(), "lifetime".clone())))
+        return 0u8
+    }
+    if op == "scope_definition" {
+        let _ = we_emit(we_savings_scope_definition(we_s_or(doc.clone(), "scope".clone(), "lifetime".clone())))
+        return 0u8
+    }
+    if op == "empty" {
+        let _ = we_emit_line(we_jpretty(we_empty_state_json(we_u64(doc.clone(), "allRowCount".clone()), filter)))
+        return 0u8
+    }
+    if op == "format_conf" {
+        let _ = we_emit(we_format_confidence_breakdown(we_f(doc.clone(), "measuredTokens".clone()), we_f(doc.clone(), "estimatedTokens".clone()), we_f(doc.clone(), "inferredTokens".clone())))
+        return 0u8
+    }
+    if op == "format_attribution" {
+        let _ = we_emit(we_format_attribution_summary(we_f(doc.clone(), "totalTokens".clone()), we_f(doc.clone(), "measuredTokens".clone()), we_f(doc.clone(), "estimatedTokens".clone()), we_f(doc.clone(), "inferredTokens".clone())))
+        return 0u8
+    }
+    if op == "summary" {
+        let _ = we_emit_line(we_jpretty(we_build_summary(dashboard, scope, today)))
+        return 0u8
+    }
+    if op == "breakdown" {
+        let rows = we_build_breakdown(dashboard, scope, options, today)
+        let arr: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (i: u64 = 0) {
+            if i >= rows.len() { break }
+            arr.push(rows[i].clone())
+            continue(i + 1)
+        }
+        let _ = we_emit_line(we_jpretty(WeJVal.Arr(arr)))
+        return 0u8
+    }
+    if op == "ledger" || op == "filtered" || op == "format_ledger_share" || op == "format_calc_share" {
+        let rows_opt = we_jfield(doc.clone(), "rows".clone())
+        let rows: Vec<WeJVal> = match rows_opt {
+            .Some(WeJVal.Arr(xs)) => xs,
+            _ => we_build_ledger_rows(dashboard.clone(), scope.clone(), recorded_at.clone(), options.clone(), today.clone()),
+        }
+        if op == "ledger" {
+            let arr: Vec<WeJVal> = Vec.new<WeJVal>()
+            loop (i: u64 = 0) {
+                if i >= rows.len() { break }
+                arr.push(rows[i].clone())
+                continue(i + 1)
+            }
+            let _ = we_emit_line(we_jpretty(WeJVal.Arr(arr)))
+            return 0u8
+        }
+        if op == "filtered" {
+            let _ = we_emit_line(we_jpretty(we_build_filtered_ledger(rows, scope, recorded_at, filter)))
+            return 0u8
+        }
+        if op == "format_ledger_share" {
+            let alerts = we_build_anomalies(we_arr(options.clone(), "attributionEvents".clone()), scope.clone(), recorded_at.clone())
+            let _ = we_emit(we_ledger_share_text(rows, scope, recorded_at, filter, alerts))
+            return 0u8
+        }
+        let summary = we_build_summary(dashboard, scope, today)
+        let _ = we_emit(we_calc_share_text(summary, rows))
+        return 0u8
+    }
+    if op == "anomalies" {
+        let alerts = we_build_anomalies(we_arr(options, "attributionEvents".clone()), scope, recorded_at)
+        let arr: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (i: u64 = 0) {
+            if i >= alerts.len() { break }
+            arr.push(alerts[i].clone())
+            continue(i + 1)
+        }
+        let _ = we_emit_line(we_jpretty(WeJVal.Arr(arr)))
+        return 0u8
+    }
+    if op == "alerts_text" {
+        let alerts = we_build_anomalies(we_arr(options.clone(), "attributionEvents".clone()), we_s_or(doc.clone(), "scope".clone(), "session".clone()), recorded_at)
+        let _ = we_emit(we_format_anomaly_alerts(alerts))
+        return 0u8
+    }
+    // bundle
+    let summary = we_build_summary(dashboard.clone(), scope.clone(), today.clone())
+    let breakdown = we_build_breakdown(dashboard.clone(), scope.clone(), options.clone(), today.clone())
+    let ledger = we_build_ledger_rows(dashboard.clone(), scope.clone(), recorded_at.clone(), options.clone(), today.clone())
+    let alerts = we_build_anomalies(we_arr(options.clone(), "attributionEvents".clone()), scope.clone(), recorded_at.clone())
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "summary".clone(), val: we_jclone(summary.clone()) })
+    let barr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= breakdown.len() { break }
+        barr.push(breakdown[i].clone())
+        continue(i + 1)
+    }
+    f.push(WeJMember { key: "breakdown".clone(), val: WeJVal.Arr(barr) })
+    let larr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= ledger.len() { break }
+        larr.push(ledger[j].clone())
+        continue(j + 1)
+    }
+    f.push(WeJMember { key: "ledgerRows".clone(), val: WeJVal.Arr(larr) })
+    let aarr: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (k: u64 = 0) {
+        if k >= alerts.len() { break }
+        aarr.push(alerts[k].clone())
+        continue(k + 1)
+    }
+    f.push(WeJMember { key: "anomalies".clone(), val: WeJVal.Arr(aarr) })
+    if as_json { let _ = we_emit_line(we_jpretty(WeJVal.Obj(f))) }
+    else {
+        let _ = we_emit_line(we_calc_share_text(summary, breakdown))
+    }
+    0u8
+}
+
+pub fn we_dispatch(sub: Vec<str>, cmd: str, doc: WeJVal) -> u8 needs { std.sys.Stdio } {
+    if cmd == "insights" { return we_run_insights(sub, doc) }
+    if cmd == "briefing" { return we_run_briefing(sub, doc) }
+    if cmd == "savings" { return we_run_savings(sub, doc) }
+    if cmd == "activity" { let _ = we_emit_line(we_jpretty(we_activity_fixture_json(doc))); return 0u8 }
+    2u8
+}
+
+pub fn we_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let (file, cmd_opt) = we_parse_args(args.clone())
+    let cmd = match cmd_opt {
+        .Some(c) => c,
+        .None => { we_err(WE_USAGE.clone()); return 2u8 }
+    }
+    let doc = match we_load_fixture(file) {
+        .Ok(v) => v,
+        .Err(e) => { we_err(e); return 1u8 }
+    }
+    let sub = we_arg_after(args, cmd.clone())
+    we_dispatch(sub, cmd, doc)
+}
+
+pub fn we_main_entry_for_tests(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    we_main(args)
+}

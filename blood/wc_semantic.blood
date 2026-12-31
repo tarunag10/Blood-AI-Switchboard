@@ -1,0 +1,146 @@
+namespace switchboard
+
+// Semantic-cache promotion gate pieces from
+// src-tauri/src/semantic_cache_experiment.rs: verified representation provider,
+// quality benchmark bounds (>=100 samples, >=98% hit precision, >=98% successful
+// cached tasks, zero unsafe hits), and promotion readiness.
+
+pub struct WcSemRepresentation {
+    pub encoder_id: str,
+    pub encoder_version: str,
+    pub provider_implementation_fingerprint: str,
+    pub provider_verified: bool,
+    pub quantized_embedding: Vec<i64>,
+    pub source_fingerprint: str,
+}
+
+pub struct WcSemQualityBenchmark {
+    pub measured: bool,
+    pub sample_count: u64,
+    pub true_positive_hits: u64,
+    pub false_positive_hits: u64,
+    pub successful_cached_tasks: u64,
+    pub unsafe_hits: u64,
+}
+
+pub fn wc_sem_valid_representation(rep: WcSemRepresentation) -> bool {
+    if rep.encoder_id.trim().len() == 0u64 { return false }
+    if rep.encoder_version.trim().len() == 0u64 { return false }
+    if rep.provider_implementation_fingerprint.trim().len() == 0u64 { return false }
+    if !rep.provider_verified { return false }
+    if rep.source_fingerprint.trim().len() == 0u64 { return false }
+    if rep.quantized_embedding.len() < 3u64 { return false }
+    let nonzero = false
+    loop (i: u64 = 0) {
+        if i >= rep.quantized_embedding.len() { break }
+        if rep.quantized_embedding[i] != 0i64 { nonzero = true }
+        continue(i + 1)
+    }
+    nonzero
+}
+
+pub fn wc_sem_quality_benchmark_passes(b: WcSemQualityBenchmark) -> bool {
+    if !b.measured || b.sample_count < 100u64 || b.unsafe_hits != 0u64 { return false }
+    let total_hits = b.true_positive_hits + b.false_positive_hits
+    if total_hits == 0u64 { return false }
+    if b.true_positive_hits * 10_000u64 < total_hits * 9_800u64 { return false }
+    if b.successful_cached_tasks * 10_000u64 < b.true_positive_hits * 9_800u64 { return false }
+    true
+}
+
+pub fn wc_sem_experiment_promotion_ready(rep: WcSemRepresentation, b: WcSemQualityBenchmark) -> bool {
+    wc_sem_valid_representation(rep) && wc_sem_quality_benchmark_passes(b)
+}
+
+// Port of cosine_similarity_basis_points used by semantic candidates.
+pub fn wc_sem_cosine_similarity_basis_points(left: Vec<i64>, right: Vec<i64>) -> Option<u64> {
+    if left.len() != right.len() || left.len() == 0u64 { return .None }
+    let dot: f64 = 0.0
+    let left_sq: f64 = 0.0
+    let right_sq: f64 = 0.0
+    loop (i: u64 = 0) {
+        if i >= left.len() { break }
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        dot = dot + l * r
+        left_sq = left_sq + l * l
+        right_sq = right_sq + r * r
+        continue(i + 1)
+    }
+    let left_norm = std.f64.sqrt(left_sq)
+    let right_norm = std.f64.sqrt(right_sq)
+    if left_norm == 0.0 || right_norm == 0.0 { return .None }
+    let ratio = dot / (left_norm * right_norm)
+    if ratio < 0.0 { ratio = 0.0 }
+    if ratio > 1.0 { ratio = 1.0 }
+    .Some((ratio * 10_000.0).round().to_u64())
+}
+
+// ---------------- JSON mapping ----------------
+
+pub fn wc_sem_representation_from_j(v: WcJ) -> WcSemRepresentation {
+    let emb: Vec<i64> = Vec.new<i64>()
+    match wc_field_of(v.clone(), "quantizedEmbedding") {
+        .Some(x) => {
+            match wc_as_items(x) {
+                .Some(items) => {
+                    loop (i: u64 = 0) {
+                        if i >= items.len() { break }
+                        match items[i] {
+                            .Num(t) => {
+                                let n = std.num.parse_i64(t) ?? 0i64
+                                emb.push(n)
+                            }
+                            _ => emb.push(0i64)
+                        }
+                        continue(i + 1)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    WcSemRepresentation {
+        encoder_id: wc_jstr_field(v.clone(), "encoderId"),
+        encoder_version: wc_jstr_field(v.clone(), "encoderVersion"),
+        provider_implementation_fingerprint: wc_jstr_field(v.clone(), "providerImplementationFingerprint"),
+        provider_verified: wc_jbool_field(v.clone(), "providerVerified"),
+        quantized_embedding: emb,
+        source_fingerprint: wc_jstr_field(v, "sourceFingerprint"),
+    }
+}
+
+pub fn wc_sem_benchmark_from_j(v: WcJ) -> WcSemQualityBenchmark {
+    WcSemQualityBenchmark {
+        measured: wc_jbool_field(v.clone(), "measured"),
+        sample_count: wc_jnum_field(v.clone(), "sampleCount"),
+        true_positive_hits: wc_jnum_field(v.clone(), "truePositiveHits"),
+        false_positive_hits: wc_jnum_field(v.clone(), "falsePositiveHits"),
+        successful_cached_tasks: wc_jnum_field(v.clone(), "successfulCachedTasks"),
+        unsafe_hits: wc_jnum_field(v, "unsafeHits"),
+    }
+}
+
+// Input JSON: {benchmark:{...}, representation?:{...}}
+// Output: {"qualityPasses":bool,"promotionReady":bool}
+pub fn wc_semantic_eval_json_text(raw: str) -> Result<str, str> {
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return .Err("parsing semantic promotion input at ${at}")
+    }
+    let bench = match wc_field_of(root.clone(), "benchmark") {
+        .Some(b) => wc_sem_benchmark_from_j(b)
+        .None => wc_sem_benchmark_from_j(.Null)
+    }
+    let passes = wc_sem_quality_benchmark_passes(bench)
+    let ready = match wc_field_of(root, "representation") {
+        .Some(rep) => wc_sem_valid_representation(wc_sem_representation_from_j(rep)),
+        .None => false
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"qualityPasses\":${passes},\"representationValid\":${ready}")
+    // promotionReady requires both; mirror semantic_experiment_promotion_ready.
+    out.push_str(",\"promotionReady\":${passes && ready}}")
+    .Ok(wc_bt(out))
+}

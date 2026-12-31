@@ -1,0 +1,433 @@
+namespace switchboard
+
+// Client config transforms: Claude settings, Codex TOML, RTK/MarkItDown/Caveman.
+
+pub const HEADROOM_BASE_URL: str = "http://127.0.0.1:6767"
+pub const HEADROOM_OPENAI_BASE_URL: str = "http://127.0.0.1:6767/v1"
+
+pub fn wa_entry_contains_hook(entry: WaJVal, frag: str) -> bool {
+    if !wa_jis_obj(entry.clone()) { return false }
+    match wa_jget(entry, "hooks") {
+        .Some(hv) => {
+            if !wa_jis_arr(hv.clone()) { return false }
+            let hooks = wa_jarr(hv)
+            loop (i: u64 = 0) {
+                if i >= hooks.len() { break }
+                let h = hooks[i]
+                match wa_jget(h.clone(), "command") {
+                    .Some(cv) => {
+                        if wa_jstr(cv) is .Some(cmd) {
+                            if wa_contains(cmd, frag) { return true }
+                        }
+                    }
+                    .None => {}
+                }
+                continue(i + 1)
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+pub fn wa_claude_hook_present_in_value(content: WaJVal, hook_path: str) -> bool {
+    match wa_jget(content, "hooks") {
+        .Some(hooks) => {
+            match wa_jget(hooks, "PreToolUse") {
+                .Some(pt) => {
+                    let arr = wa_jarr(pt)
+                    loop (i: u64 = 0) {
+                        if i >= arr.len() { break }
+                        let entry = arr[i]
+                        match wa_jget(entry, "hooks") {
+                            .Some(hv) => {
+                                let hs = wa_jarr(hv)
+                                loop (k: u64 = 0) {
+                                    if k >= hs.len() { break }
+                                    match wa_jget(hs[k].clone(), "command") {
+                                        .Some(cv) => {
+                                            match wa_jstr(cv) {
+                                                .Some(cmd) => { if cmd == hook_path { return true } }
+                                                .None => {}
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                    continue(k + 1)
+                                }
+                            }
+                            .None => {}
+                        }
+                        continue(i + 1)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+pub fn wa_remove_pre_tool_use_markers(settings_path: str, markers: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !wa_path_exists(settings_path.clone()) { return false }
+    let raw = wa_read_text(settings_path.clone()) ?? ""
+    if raw.trim().len() == 0 { return false }
+    let mut_root = wa_parse_json_object(raw)
+    match mut_root {
+        .None => false,
+        .Some(root0) => {
+            let hooks_opt = wa_jget(root0.clone(), "hooks")
+            match hooks_opt {
+                .None => false,
+                .Some(hv) => {
+                    if !wa_jis_obj(hv.clone()) { return false }
+                    let hooks0 = wa_jobj_members(wa_jclone(hv))
+                    let changed = false
+                    let hooks_final: Vec<WaJMember> = hooks0
+                    let pt_opt = wa_jm_get(hooks_final.clone(), "PreToolUse")
+                    match pt_opt {
+                        .None => {}
+                        .Some(ptv) => {
+                            if wa_jis_arr(ptv.clone()) {
+                                let arr = wa_jarr(ptv)
+                                let before = arr.len()
+                                let kept: Vec<WaJVal> = Vec.new<WaJVal>()
+                                loop (i: u64 = 0) {
+                                    if i >= arr.len() { break }
+                                    let drop = false
+                                    loop (k: u64 = 0) {
+                                        if k >= markers.len() { break }
+                                        if wa_entry_contains_hook(arr[i].clone(), markers[k]) { drop = true; break }
+                                        continue(k + 1)
+                                    }
+                                    if !drop { kept.push(move wa_jclone(arr[i])) }
+                                    continue(i + 1)
+                                }
+                                if kept.len() != before { changed = true }
+                                if kept.len() == 0u64 {
+                                    let _ = wa_jm_remove(mut hooks_final, "PreToolUse")
+                                } else {
+                                    let _ = wa_jm_set(mut hooks_final, "PreToolUse", move WaJVal.Arr(kept))
+                                }
+                            }
+                        }
+                    }
+                    let root = root0
+                    if hooks_final.len() == 0u64 {
+                        root = wa_jremove(root, "hooks")
+                    } else {
+                        root = wa_jset(root, "hooks", move WaJVal.Obj(hooks_final))
+                    }
+                    if !changed { return false }
+                    let _ = wa_backup_if_exists(settings_path.clone())
+                    let _ = wa_write_json_pretty(settings_path, root)
+                    true
+                }
+            }
+        }
+    }
+}
+
+pub fn wa_strip_headroom_hook_from_settings(settings_path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let markers: Vec<str> = Vec.new<str>()
+    markers.push("headroom-rtk-rewrite.sh")
+    markers.push("headroom-markitdown-read.sh")
+    wa_remove_pre_tool_use_markers(settings_path, markers)
+}
+
+pub fn wa_remove_claude_settings_env(env_key: str, expected_value: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_claude_settings_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root0 = match wa_parse_json_object(raw) { .Some(v) => v, .None => return false }
+    let changed = false
+    let root = root0
+    match wa_jget(root.clone(), "env") {
+        .Some(ev) => {
+            if wa_jis_obj(ev.clone()) {
+                let env = ev
+                let env_changed = false
+                match wa_jget(env.clone(), env_key) {
+                    .Some(kv) => {
+                        if wa_jstr(kv) is .Some(s) {
+                            if s == expected_value {
+                                env = wa_jremove(env, env_key)
+                                env_changed = true
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if env_changed { changed = true }
+                let env_ms = wa_jobj_members(wa_jclone(env.clone()))
+                if env_ms.len() == 0u64 {
+                    root = wa_jremove(root, "env")
+                    changed = true
+                } else {
+                    root = wa_jset(root, "env", move env)
+                }
+            }
+        }
+        .None => {}
+    }
+    if !changed { return false }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_json_pretty(path, root)
+    true
+}
+
+pub fn wa_remove_legacy_vscode_base_url_keys() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_vscode_settings_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path.clone()) ?? ""
+    let root0 = match wa_parse_json_object(raw) { .Some(v) => v, .None => return false }
+    let root = root0
+    let changed = false
+    loop (i: u64 = 0) {
+        if i >= 2 { break }
+        let key = if i == 0u64 { "openai.baseUrl".clone() } else { "anthropic.baseUrl".clone() }
+        match wa_jget(root.clone(), key.clone()) {
+            .Some(v) => {
+                if wa_jstr(v) is .Some(s) {
+                    if s == "http://127.0.0.1:6767" {
+                        root = wa_jremove(root, key)
+                        changed = true
+                    }
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    if !changed { return false }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_json_pretty(path, root)
+    true
+}
+
+pub fn wa_set_markitdown_bash_permission(shim_path: str, present: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_claude_settings_path()
+    let entry = "Bash(${shim_path} *)"
+    let content = WaJVal.Obj(Vec.new<WaJMember>())
+    if wa_path_exists(path.clone()) {
+        let raw = wa_read_text(path.clone()) ?? ""
+        if raw.trim().len() == 0 {
+            content = WaJVal.Obj(Vec.new<WaJMember>())
+        } else {
+            match wa_parse_json_object(raw) {
+                .Some(v) => { content = v }
+                .None => { return false }
+            }
+        }
+    } else if !present {
+        return false
+    }
+    let root_ms0 = wa_jobj_members(wa_jclone(content.clone()))
+    if !wa_jis_obj(content) { return false }
+    let root_ms = root_ms0
+    // permissions
+    let perm = WaJVal.Obj(Vec.new<WaJMember>())
+    match wa_jm_get(root_ms.clone(), "permissions") {
+        .Some(pv) => {
+            if wa_jis_obj(pv.clone()) { perm = pv } else { return false }
+        }
+        .None => {}
+    }
+    let perm_ms = wa_jobj_members(wa_jclone(perm.clone()))
+    let allow: Vec<WaJVal> = Vec.new<WaJVal>()
+    match wa_jm_get(perm_ms.clone(), "allow") {
+        .Some(av) => {
+            if wa_jis_arr(av.clone()) { allow = wa_jarr(av) } else { return false }
+        }
+        .None => {}
+    }
+    let already = false
+    loop (i: u64 = 0) {
+        if i >= allow.len() { break }
+        if wa_jstr(allow[i].clone()) is .Some(s) {
+            if s == entry { already = true; break }
+        }
+        continue(i + 1)
+    }
+    if present == already { return false }
+    if present {
+        allow.push(move WaJVal.Str(entry.clone()))
+    } else {
+        let kept: Vec<WaJVal> = Vec.new<WaJVal>()
+        loop (i: u64 = 0) {
+            if i >= allow.len() { break }
+            let drop = false
+            if wa_jstr(allow[i].clone()) is .Some(s) {
+                if s == entry { drop = true }
+            }
+            if !drop { kept.push(move wa_jclone(allow[i])) }
+            continue(i + 1)
+        }
+        allow = kept
+    }
+    let _ = wa_jm_set(mut perm_ms, "allow", move WaJVal.Arr(allow))
+    let _ = wa_jm_set(mut root_ms, "permissions", move WaJVal.Obj(perm_ms))
+    let new_content = WaJVal.Obj(root_ms)
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_json_pretty(path, new_content)
+    true
+}
+
+pub fn wa_remove_markitdown_cache_if_present(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !wa_path_exists(path.clone()) { return false }
+    let is_dir: bool = try { let _ = std.sys.Fs.list(path.clone())?; true } catch { e => false }
+    if is_dir { let _ = wa_remove_dir_all(path.clone()) } else { let _ = wa_remove_file(path.clone()) }
+    true
+}
+
+pub fn wa_disable_markitdown_integration(shim_path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let markers: Vec<str> = Vec.new<str>()
+    markers.push("headroom-markitdown-read.sh")
+    let changed = wa_remove_pre_tool_use_markers(wa_claude_settings_path(), markers)
+    let hook_path = wa_headroom_markitdown_hook_path()
+    if wa_path_exists(hook_path.clone()) {
+        if wa_remove_file(hook_path) { changed = true }
+    }
+    let cache = wa_joinp(wa_tmp_dir(), "headroom-markitdown")
+    if wa_remove_markitdown_cache_if_present(cache) { changed = true }
+    let claude_md = wa_joinp(wa_joinp(wa_home_dir(), ".claude"), "CLAUDE.md")
+    let r1 = wa_remove_managed_block(claude_md, "markitdown_office")
+    if r1.changed { changed = true }
+    if wa_set_markitdown_bash_permission(shim_path, false) { changed = true }
+    let agents = wa_joinp(wa_codex_home(), "AGENTS.md")
+    let r2 = wa_remove_managed_block(agents, "markitdown")
+    if r2.changed { changed = true }
+    changed
+}
+
+pub fn wa_disable_caveman_integration() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let claude_md = wa_joinp(wa_joinp(wa_home_dir(), ".claude"), "CLAUDE.md")
+    let r1 = wa_remove_managed_block(claude_md, "caveman")
+    let agents = wa_joinp(wa_codex_home(), "AGENTS.md")
+    let r2 = wa_remove_managed_block(agents, "caveman")
+    r1.changed || r2.changed
+}
+
+// ---- Codex ----
+
+fn wa_strip_legacy_codex_provider_table(content: str) -> str {
+    let out: Vec<str> = Vec.new<str>()
+    let lines = content.split("\n")
+    let dropping = false
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        let line = lines[i]
+        let t = line.trim()
+        if t == "[model_providers.headroom]" {
+            dropping = true
+            continue(i + 1)
+        }
+        if dropping && wa_starts_at(t, 0, "[") && t.len() > 0 && t.byte(t.len() - 1) == 93u8 {
+            dropping = false
+        }
+        if !dropping { out.push(move wa_dup_str(line)) }
+        continue(i + 1)
+    }
+    wa_join_lines(out)
+}
+
+fn wa_join_lines(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(xs[i])
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn wa_strip_codex_managed_toml(content: str) -> str {
+    let a = wa_strip_marker_block(content, "codex_cli")
+    let b = wa_strip_marker_block(a, "codex_cli_provider")
+    let c = wa_strip_legacy_codex_provider_table(b)
+    let lines = c.split("\n")
+    let kept: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        let line = lines[i]
+        let t = line.trim()
+        let orphan_prefix = "openai_base_url = \"http://127.0.0.1:"
+        let is_mp = t == "model_provider = \"headroom\""
+        let is_orph2 = wa_starts_at(t, 0, orphan_prefix) && wa_ends_with(t, "/v1\"")
+        if !(is_mp || is_orph2) { kept.push(move wa_dup_str(line)) }
+        continue(i + 1)
+    }
+    wa_join_lines(kept)
+}
+
+fn wa_ends_with(s: str, suffix: str) -> bool {
+    let n = suffix.len()
+    if s.len() < n { return false }
+    wa_starts_at(s, s.len() - n, suffix)
+}
+
+pub fn wa_remove_codex_provider_block() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_codex_config_path()
+    if !wa_path_exists(path.clone()) { return }
+    let existing = wa_read_text(path.clone()) ?? ""
+    let stripped = wa_strip_codex_managed_toml(existing)
+    let trimmed = stripped.trim()
+    let normalized = if trimmed.len() == 0 { "".clone() } else { "${trimmed}\n" }
+    if normalized == existing { return }
+    let _ = wa_backup_if_exists(path.clone())
+    let _ = wa_write_text(path, normalized)
+}
+
+pub fn wa_remove_codex_toml_key(key: str, expected_value: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_codex_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let content = wa_read_text(path.clone()) ?? ""
+    let target_line = "${key} = \"${expected_value}\""
+    let lines = content.split("\n")
+    let kept: Vec<str> = Vec.new<str>()
+    let removed = 0u64
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        if lines[i].trim() == target_line { removed += 1 } else { kept.push(move wa_dup_str(lines[i])) }
+        continue(i + 1)
+    }
+    if removed == 0u64 { return false }
+    let _ = wa_backup_if_exists(path.clone())
+    let result = wa_join_lines(kept)
+    if result.len() > 0 && result.byte(result.len() - 1) != 10u8 { result = "${result}\n" }
+    let _ = wa_write_text(path, result)
+    true
+}
+
+pub fn wa_log_append_line(line: str) needs { std.sys.Fs, std.sys.Env } {
+    let dir = wa_joinp(wa_data_local_dir(), "headroom")
+    let _ = wa_make_dir_all(dir.clone())
+    let path = wa_joinp(dir, "mac-ai-switchboard.log")
+    let existing: str = if wa_path_exists(path.clone()) { wa_read_text(path.clone()) ?? "" } else { "".clone() }
+    let _ = wa_write_text(path, "${existing}${line}\n")
+}
+
+fn wa_log_timestamp() -> str needs { std.sys.Clock } {
+    let st = wa_now_stamp()
+    if st.len() < 14u64 { return "2026-01-01 00:00:00.000".clone() }
+    "${st[0..4]}-${st[4..6]}-${st[6..8]} ${st[8..10]}:${st[10..12]}:${st[12..14]}.000"
+}
+pub fn wa_disable_codex_cli() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    wa_remove_codex_provider_block()
+    let _ = wa_remove_codex_toml_key("openai_base_url", HEADROOM_OPENAI_BASE_URL)
+    let all = wa_all_shell_paths()
+    let _ = wa_remove_shell_block(all.clone(), "codex_cli")
+    let _ = wa_remove_shell_block(all, "codex")
+    let ts = wa_log_timestamp()
+    wa_log_append_line("${ts} INFO  mac_ai_switchboard_lib::codex_threads: codex retag headroom->openai: skipped because mode is Ask")
+}
+
+pub fn wa_remove_codex_gui_env() {
+    // launchctl unsetenv is a host-only no-op on Linux
+}

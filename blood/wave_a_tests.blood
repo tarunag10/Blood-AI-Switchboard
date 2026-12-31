@@ -1,0 +1,404 @@
+namespace switchboard
+
+// Ported Rust unit-test cases for markers, hooks, settings, provider cleanup.
+
+fn t_write(path: str, data: str) -> bool needs { std.sys.Fs } {
+    wa_write_text(path.clone(), data.clone())
+}
+
+test "json5 parse accepts unquoted keys and sorts pretty output" {
+    let raw = "{ unquoted: 'value', trailing: true, }"
+    let got = wa_parse_json_object(raw) ?? WaJVal.Null
+    match wa_json_get_str(got.clone(), "unquoted") {
+        .Some(v) => { assert v == "value" }
+        .None => { assert false }
+    }
+    match wa_jget(got, "trailing") {
+        .Some(v) => { assert (wa_jbool(v) ?? false) }
+        .None => { assert false }
+    }
+    let pretty = wa_jpretty(WaJVal.Obj(Vec.new<WaJMember>()))
+    assert pretty == "{}"
+}
+
+test "managed block upsert replaces block without duplication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-upsert")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, ".zshrc")
+        let _ = t_write(path.clone(), "export PATH=/usr/bin\n")
+        let r1 = wa_upsert_managed_block(path.clone(), "claude_code", "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767")
+        assert r1.changed
+        assert r1.backup is .Some(_)
+        let _ = wa_upsert_managed_block(path.clone(), "claude_code", "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767\nexport HEADROOM=1")
+        let content = wa_read_text(path) ?? ""
+        assert wa_contains(content.clone(), "export PATH=/usr/bin")
+        assert wa_contains(content.clone(), "export HEADROOM=1")
+        assert wa_contains(content, "# >>> ai-switchboard:claude_code >>>")
+    }
+}
+
+test "managed block upsert is byte-idempotent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-idem")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, ".zshrc")
+        let _ = t_write(path.clone(), "# user\n")
+        let _ = wa_upsert_managed_block(path.clone(), "claude_code", "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767")
+        let before = wa_read_text(path.clone()) ?? ""
+        let r2 = wa_upsert_managed_block(path.clone(), "claude_code", "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767")
+        assert !r2.changed
+        let after = wa_read_text(path) ?? ""
+        assert before == after
+    }
+}
+
+test "remove managed block keeps surrounding shell content intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-remove")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, ".zprofile")
+        let _ = t_write(path.clone(), "export PATH=/usr/bin\n# >>> ai-switchboard:claude_code >>>\nexport ANTHROPIC_BASE_URL=http://127.0.0.1:6767\n# <<< ai-switchboard:claude_code <<<\nexport EDITOR=vim\n")
+        let r = wa_remove_managed_block(path.clone(), "claude_code")
+        assert r.changed
+        assert (wa_read_text(path) ?? "") == "export PATH=/usr/bin\nexport EDITOR=vim\n"
+    }
+}
+
+test "managed block round trip preserves realistic zshrc content" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, ".zshrc")
+        let original = "export NVM_DIR=\"$$HOME/.nvm\"\n[ -s \"$$NVM_DIR/nvm.sh\" ] && . \"$$NVM_DIR/nvm.sh\"\n\nexport BUN_INSTALL=\"$$HOME/.bun\"\nexport PATH=\"$$BUN_INSTALL/bin:$$PATH\"\n"
+        let _ = t_write(path.clone(), original.clone())
+        let _ = wa_upsert_managed_block(path.clone(), "managed_rtk", "export PATH=\"/tmp/headroom/bin:$$PATH\"")
+        let _ = wa_upsert_managed_block(path.clone(), "claude_code", "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767")
+        let _ = wa_remove_managed_block(path.clone(), "claude_code")
+        let _ = wa_remove_managed_block(path.clone(), "managed_rtk")
+        assert (wa_read_text(path) ?? "") == original
+    }
+}
+
+test "updating and removing one block leaves other blocks untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-multi")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, ".zprofile")
+        let original = "eval \"$$(brew shellenv)\"\n\n# >>> ai-switchboard:managed_rtk >>>\nexport PATH=\"/old/bin:$$PATH\"\n# <<< ai-switchboard:managed_rtk <<<\n\n# >>> ai-switchboard:claude_code >>>\nexport ANTHROPIC_BASE_URL=http://127.0.0.1:6767\n# <<< ai-switchboard:claude_code <<<\n"
+        let _ = t_write(path.clone(), original.clone())
+        let _ = wa_upsert_managed_block(path.clone(), "managed_rtk", "export PATH=\"/new/bin:$$PATH\"")
+        let updated = wa_read_text(path.clone()) ?? ""
+        assert wa_contains(updated.clone(), "brew shellenv")
+        assert wa_contains(updated.clone(), "/new/bin")
+        assert wa_contains(updated.clone(), "ANTHROPIC_BASE_URL")
+        let _ = wa_remove_managed_block(path.clone(), "claude_code")
+        let final_c = wa_read_text(path) ?? ""
+        assert wa_contains(final_c.clone(), "managed_rtk")
+        assert !wa_contains(final_c.clone(), "# >>> ai-switchboard:claude_code >>>")
+    }
+}
+
+test "legacy marker prefixes are recognized and removed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, ".zshrc")
+        let _ = t_write(path.clone(), "# user\n# >>> headroom:claude_code >>>\nbody\n# <<< headroom:claude_code <<<\n")
+        assert wa_sidecar_marker_present(wa_read_text(path.clone()) ?? "", "claude_code")
+        let r = wa_remove_managed_block(path.clone(), "claude_code")
+        assert r.changed
+        assert (wa_read_text(path) ?? "") == "# user\n"
+    }
+}
+
+test "strip headroom hook removes entries and prunes empty containers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-strip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, "settings.json")
+        let _ = t_write(path.clone(), "{\n  \"env\": { \"SOME_KEY\": \"keep-me\" },\n  \"hooks\": {\n    \"PreToolUse\": [\n      { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"./other/tool/script.sh\" } ] },\n      { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"/Users/test/.claude/hooks/headroom-rtk-rewrite.sh\" } ] }\n    ]\n  }\n}\n")
+        assert wa_strip_headroom_hook_from_settings(path.clone())
+        let raw = wa_read_text(path.clone()) ?? ""
+        assert !wa_contains(raw.clone(), "headroom-rtk-rewrite.sh")
+        assert wa_contains(raw.clone(), "./other/tool/script.sh")
+        assert wa_contains(raw.clone(), "keep-me")
+        let _ = t_write(path.clone(), "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"/path/headroom-rtk-rewrite.sh\"}]}]}}")
+        assert wa_strip_headroom_hook_from_settings(path.clone())
+        assert (wa_read_text(path.clone()) ?? "") == "{}"
+        assert !wa_strip_headroom_hook_from_settings(path)
+    }
+}
+
+test "strip hook no-op leaves file byte-identical and tolerates empty/missing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-strip-noop")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, "settings.json")
+        let original = "{\n  \"hooks\": {\n    \"PreToolUse\": [ { \"matcher\": \"Bash\", \"hooks\": [ { \"type\": \"command\", \"command\": \"/unrelated.sh\" } ] } ]\n  }\n}"
+        let _ = t_write(path.clone(), original.clone())
+        assert !wa_strip_headroom_hook_from_settings(path.clone())
+        assert (wa_read_text(path.clone()) ?? "") == original
+        let empty = wa_joinp(root, "empty.json")
+        let _ = t_write(empty.clone(), "".clone())
+        assert !wa_strip_headroom_hook_from_settings(empty)
+        assert !wa_strip_headroom_hook_from_settings(wa_joinp(root, "missing.json"))
+    }
+}
+
+test "markitdown marker removal leaves rtk hook intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-markitdown")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wa_joinp(root, "settings.json")
+        let _ = t_write(path.clone(), "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"/h/headroom-rtk-rewrite.sh\"}]},{\"matcher\":\"Read\",\"hooks\":[{\"type\":\"command\",\"command\":\"/h/headroom-markitdown-read.sh\"}]}]}}")
+        let markers: Vec<str> = Vec.new<str>()
+        markers.push("headroom-markitdown-read.sh")
+        assert wa_remove_pre_tool_use_markers(path.clone(), markers)
+        let raw = wa_read_text(path) ?? ""
+        assert wa_contains(raw.clone(), "headroom-rtk-rewrite.sh")
+        assert !wa_contains(raw, "headroom-markitdown-read.sh")
+    }
+}
+
+test "hook value helpers detect matching entries" {
+    let raw = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"/bin/headroom-rtk-rewrite.sh\"}]}]}}"
+    let value = wa_parse_json_object(raw) ?? WaJVal.Null
+    assert wa_claude_hook_present_in_value(value.clone(), "/bin/headroom-rtk-rewrite.sh")
+    assert !wa_claude_hook_present_in_value(value.clone(), "/bin/other.sh")
+    let pt = wa_jget(wa_jget(value, "hooks") ?? WaJVal.Null, "PreToolUse") ?? WaJVal.Null
+    let entries = wa_jarr(pt)
+    assert entries.len() == 1u64
+    assert wa_entry_contains_hook(entries[0].clone(), "headroom-rtk-rewrite.sh")
+    assert !wa_entry_contains_hook(entries[0].clone(), "headroom-markitdown-read.sh")
+}
+
+test "shell double quote escapes shell sensitive characters" {
+    let escaped = wa_shell_quote("path with spaces/$$HOME/\"quoted\"`cmd`\\tail")
+    assert escaped == "path with spaces/\\$$HOME/\\\"quoted\\\"\\`cmd\\`\\\\tail"
+}
+
+test "generated rtk hook escapes paths and names rewrite reason" {
+    let hook = wa_build_headroom_rtk_hook("/tmp/head room/bin/rtk", "/tmp/head room/runtime/$$python")
+    assert wa_contains(hook.clone(), "HEADROOM_RTK=\"/tmp/head room/bin/rtk\"")
+    assert wa_contains(hook.clone(), "HEADROOM_PYTHON=\"/tmp/head room/runtime/\\$$python\"")
+    assert wa_contains(hook.clone(), "Headroom RTK auto-rewrite")
+    assert wa_contains(hook, "\"updatedInput\": updated")
+}
+
+test "generated markitdown hook escapes paths and redirects read" {
+    let hook = wa_build_headroom_markitdown_hook("/tmp/head room/venv/bin/markitdown", "/tmp/head room/venv/bin/$$python")
+    assert wa_contains(hook.clone(), "HEADROOM_MARKITDOWN=\"/tmp/head room/venv/bin/markitdown\"")
+    assert wa_contains(hook.clone(), "HEADROOM_PYTHON=\"/tmp/head room/venv/bin/\\$$python\"")
+    assert wa_contains(hook.clone(), "ALLOWED = {\".pdf\"}")
+    assert !wa_contains(hook.clone(), ".docx")
+    assert wa_contains(hook.clone(), "updated[\"file_path\"] = out")
+    assert wa_contains(hook, "Headroom MarkItDown conversion")
+}
+
+test "markitdown nudges cover office and codex formats" {
+    let office = wa_build_markitdown_office_nudge("/h/bin/markitdown")
+    assert wa_contains(office.clone(), "/h/bin/markitdown")
+    assert wa_contains(office.clone(), ".docx")
+    assert wa_contains(office, "PDFs are handled automatically")
+    let codex = wa_build_markitdown_codex_nudge("/h/bin/markitdown")
+    assert wa_contains(codex.clone(), ".pdf")
+    assert wa_contains(codex, ".docx")
+    let rtk = wa_build_rtk_codex_nudge("/h/bin/rtk")
+    assert wa_contains(rtk.clone(), "Headroom RTK")
+    assert wa_contains(rtk, "/h/bin/rtk")
+}
+
+test "backup_if_exists creates backups and sweeps only sibling backups" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-backup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let target = wa_joinp(root.clone(), "settings.json")
+        let _ = t_write(target.clone(), "{}".clone())
+        let b1 = wa_joinp(root.clone(), "settings.json.headroom-backup-20260101000000")
+        let b2 = wa_joinp(root.clone(), "settings.json.nommer-backup-20250101000000")
+        let b3 = wa_joinp(root.clone(), "settings.json.bak")
+        let b4 = wa_joinp(root.clone(), "config.toml.headroom-backup-20260101000000")
+        let _ = t_write(b1.clone(), "old".clone())
+        let _ = t_write(b2.clone(), "older".clone())
+        let _ = t_write(b3.clone(), "user-owned".clone())
+        let _ = t_write(b4.clone(), "other".clone())
+        let removed = wa_sweep_managed_backups(target.clone())
+        assert removed.len() == 2u64
+        assert !wa_path_exists(b1)
+        assert !wa_path_exists(b2)
+        assert wa_path_exists(b3)
+        assert wa_path_exists(b4)
+        assert wa_path_exists(target.clone())
+        assert wa_sweep_managed_backups(wa_joinp(root, "missing/settings.json")).len() == 0u64
+    }
+}
+
+test "backup creation prunes old backups keeping three" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-prune")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let target = wa_joinp(root.clone(), "config.json")
+        let _ = t_write(target.clone(), "{}".clone())
+        loop (i: u64 = 0) {
+            if i >= 4u64 { break }
+            let p = wa_joinp(root.clone(), "config.json.headroom-backup-20200${i + 1}01000000")
+            let _ = t_write(p, "old".clone())
+            continue(i + 1)
+        }
+        let created = wa_backup_if_exists(target.clone())
+        assert created is .Some(_)
+        let names = wa_list_names(root)
+        let count: u64 = loop (i: u64 = 0) {
+            if i >= names.len() { break 0u64 }
+            if wa_starts_at(names[i], 0, "config.json.headroom-backup-") { continue(i + 1) }
+            continue(i + 1)
+        }
+        let mutcnt: u64 = 0u64
+        loop (i: u64 = 0) {
+            if i >= names.len() { break }
+            if wa_starts_at(names[i], 0, "config.json.headroom-backup-") { mutcnt += 1 }
+            continue(i + 1)
+        }
+        assert mutcnt <= 3u64
+    }
+}
+
+test "codex managed toml strips blocks legacy table and orphan keys" {
+    let raw = "model_provider = \"headroom\"\nopenai_base_url = \"http://127.0.0.1:6767/v1\"\n# >>> ai-switchboard:codex_cli >>>\nmodel_provider = \"headroom\"\n# <<< ai-switchboard:codex_cli <<<\n\n[features]\nx = true\n# >>> ai-switchboard:codex_cli_provider >>>\n[model_providers.headroom]\nname = \"Headroom persistent proxy\"\n# <<< ai-switchboard:codex_cli_provider <<<\n\n[model_providers.headroom]\nname = \"legacy\"\n\n[other]\nv = 1\n"
+    let out = wa_strip_codex_managed_toml(raw)
+    assert !wa_contains(out.clone(), "model_provider = \"headroom\"")
+    assert !wa_contains(out.clone(), "openai_base_url = \"http://127.0.0.1:")
+    assert !wa_contains(out.clone(), "[model_providers.headroom]")
+    assert wa_contains(out.clone(), "[features]")
+    assert wa_contains(out, "[other]")
+}
+
+test "normalize_setup_state drops codex_gui and dedupes shell paths" {
+    let configured: Vec<WaKV> = Vec.new<WaKV>()
+    configured.push(move WaKV { key: "codex_gui".clone(), val: "t".clone() })
+    configured.push(move WaKV { key: "claude_code".clone(), val: "t".clone() })
+    let files: Vec<str> = Vec.new<str>()
+    files.push("/a".clone())
+    files.push("/a".clone())
+    files.push("/b".clone())
+    let managed: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    managed.push(move WaShellKV { key: "claude_code".clone(), files: files.clone() })
+    managed.push(move WaShellKV { key: "codex_gui".clone(), files: files })
+    let st = WaState { configured: configured, remembered: Vec.new<WaKV>(), managed_shell: managed, remembered_shell: Vec.new<WaShellKV>(), rtk_disabled: false, switchboard_mode: .None, savings_mode: .None }
+    let n = wa_normalize_state(st)
+    assert n.configured.len() == 1u64
+    assert n.configured[0].key == "claude_code"
+    assert n.managed_shell.len() == 1u64
+    assert n.managed_shell[0].files.len() == 2u64
+}
+
+test "yaml parser and serializer round trip continue and goose shapes" {
+    let cont = "models:\n- name: GPT-4o\n  provider: openai\n  model: gpt-4o\n  apiKey: fixture-key\n- name: AI Switchboard\n  provider: openai\n  model: headroom\n  apiBase: http://127.0.0.1:6767/v1\n"
+    let v = wa_yaml_parse(cont) ?? WaYVal.Null
+    let out = wa_yaml_serialize(v)
+    assert out == cont
+    let goose = "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: gpt-5\n    configured: true\nkeep: true\n"
+    let gv = wa_yaml_parse(goose) ?? WaYVal.Null
+    assert wa_yaml_serialize(gv) == goose
+}
+
+test "remove_claude_settings_env removes only matching value and prunes env" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-env")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_claude_settings_path()
+            let _ = wa_make_dir_all(wa_joinp(root.clone(), ".claude"))
+            let _ = t_write(path.clone(), "{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:6767\",\"KEEP\":\"1\"}}")
+            let _ = wa_remove_claude_settings_env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1111")
+            assert wa_contains(wa_read_text(path.clone()) ?? "", "6767")
+            let _ = wa_remove_claude_settings_env("ANTHROPIC_BASE_URL", "http://127.0.0.1:6767")
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert !wa_contains(raw.clone(), "ANTHROPIC_BASE_URL")
+            assert wa_contains(raw.clone(), "KEEP")
+            let _ = wa_remove_claude_settings_env("KEEP", "1")
+            assert !wa_contains(wa_read_text(path) ?? "", "env")
+        }
+    }
+}
+
+test "remove vscode legacy keys preserves unrelated settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-vscode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_vscode_settings_path()
+            let _ = wa_make_dir_all(wa_joinp(wa_joinp(wa_joinp(root.clone(), ".config"), "Code"), "User"))
+            let _ = t_write(path.clone(), "{\"openai.baseUrl\":\"http://127.0.0.1:6767\",\"anthropic.baseUrl\":\"http://127.0.0.1:6767\",\"editor.fontSize\":14,\"vendor.baseUrl\":\"http://127.0.0.1:6767\"}")
+            assert wa_remove_legacy_vscode_base_url_keys()
+            let raw = wa_read_text(path) ?? ""
+            assert !wa_contains(raw.clone(), "openai.baseUrl")
+            assert !wa_contains(raw.clone(), "anthropic.baseUrl")
+            assert wa_contains(raw.clone(), "editor.fontSize")
+            assert wa_contains(raw, "vendor.baseUrl")
+        }
+    }
+}
+
+test "opencode windsurf zed cleanup removes managed markers only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-providers")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let oc = wa_opencode_config_path()
+            let _ = wa_make_dir_all(wa_joinp(wa_joinp(root.clone(), ".config"), "opencode"))
+            let _ = t_write(oc.clone(), "{\"provider\":{\"custom\":{\"name\":\"Custom\"},\"headroom\":{\"npm\":\"@ai-sdk/openai\",\"name\":\"AI Switchboard\",\"options\":{\"baseURL\":\"http://127.0.0.1:6767/v1\"},\"models\":{\"headroom\":{\"name\":\"Headroom Router\"}}}},\"theme\":\"system\"}")
+            wa_remove_opencode_provider_config()
+            let raw = wa_read_text(oc) ?? ""
+            assert !wa_contains(raw.clone(), "headroom")
+            assert wa_contains(raw.clone(), "Custom")
+            let zed = wa_zed_config_path()
+            let _ = wa_make_dir_all(wa_joinp(wa_joinp(root, ".config"), "zed"))
+            let _ = t_write(zed.clone(), "{\"theme\":\"One Dark\",\"anthropic.baseUrl\":\"http://127.0.0.1:6767\",\"// >>> ai-switchboard:zed >>>\":\"Managed by AI Switchboard for Zed.\",\"// <<< ai-switchboard:zed <<<\":\"End of managed block.\"}")
+            wa_remove_zed_provider_config()
+            let zraw = wa_read_text(zed) ?? ""
+            assert wa_contains(zraw.clone(), "One Dark")
+            assert !wa_contains(zraw.clone(), "anthropic.baseUrl")
+            assert !wa_contains(zraw, "ai-switchboard:zed")
+        }
+    }
+}
+
+test "state json round trip preserves mode fields and write/load" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wa_make_dir_all(wa_joinp(wa_joinp(wa_app_data_dir(), "config"), ""));
+            let mut_s = WaState { configured: Vec.new<WaKV>(), remembered: Vec.new<WaKV>(), managed_shell: Vec.new<WaShellKV>(), remembered_shell: Vec.new<WaShellKV>(), rtk_disabled: true, switchboard_mode: .Some(WaJVal.Str("headroom".clone())), savings_mode: .Some(WaJVal.Str("balanced".clone())) }
+            let err = wa_write_setup_state(mut_s)
+            assert err is .None
+            let loaded = wa_load_setup_state()
+            assert loaded.rtk_disabled
+            assert loaded.switchboard_mode is .Some(_)
+            let raw = wa_read_text(wa_setup_state_path()) ?? ""
+            assert wa_contains(raw.clone(), "\"rtkDisabled\": true")
+            assert wa_contains(raw, "\"switchboardMode\": \"headroom\"")
+        }
+    }
+}

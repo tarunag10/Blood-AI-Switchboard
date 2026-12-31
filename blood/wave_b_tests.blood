@@ -1,0 +1,662 @@
+namespace switchboard
+
+// Ported Rust unit tests + edge cases for wave_b. Run with `blood test`.
+
+fn t_ts(s: str) -> WbTs {
+    match wb_parse_ts(s) {
+        .Some(v) => v
+        .None => WbTs { secs: 0i64, nanos: 0u32 }
+    }
+}
+
+fn t_usage(upstream: str, input: u64, output: u64) -> WbUsageEvent {
+    let ts = t_ts("2023-11-14T22:13:20Z")
+    WbUsageEvent {
+        id: "fixture-event-id".clone(), timestamp: ts,
+        timestamp_text: wb_format_ts(ts),
+        client: "codex?token=should-not-leak".clone(),
+        workspace: "/private/workspace/should-not-leak".clone(),
+        upstream_target: "${upstream}",
+        stage_saved: 0u64, input_tokens: input, output_tokens: output,
+        outcome: "success".clone(),
+    }
+}
+
+fn t_attr(id: str, source: str) -> WbAttributionEvent {
+    let ts = t_ts("2023-11-14T22:13:20Z")
+    let ev: Vec<str> = Vec.new<str>()
+    ev.push("fixture".clone())
+    WbAttributionEvent {
+        id: "${id}", observed_at: ts, observed_text: wb_format_ts(ts),
+        source: "${source}", confidence: "measured".clone(),
+        delta_tokens_saved: 10u64, delta_usd: 0.1,
+        total_tokens_sent: 100u64, request_delta: 1u64, evidence: ev,
+    }
+}
+
+fn wb_t_input(move usage: Vec<WbUsageEvent>, move attribution: Vec<WbAttributionEvent>) -> WbXrayInput {
+    WbXrayInput {
+        now: t_ts("2023-11-14T22:13:50Z"),
+        usage: usage, attribution: attribution,
+        insights: Vec.new<WbInsight>(),
+        cache_metrics: .None, provider_billed: .None, content_class: .None,
+    }
+}
+
+fn t_cache_metrics() -> WbCacheEvidence {
+    WbCacheEvidence {
+        prompt_tokens: 100_000u64, completion_tokens: 8_000u64,
+        cache_creation_tokens: 2_000u64, cache_read_tokens: 25_000u64,
+        observed_at: t_ts("2023-11-14T22:13:20Z"),
+        observed_text: "2023-11-14T22:13:20Z".clone(),
+    }
+}
+
+fn t_embedding() -> Vec<i64> {
+    let v: Vec<i64> = Vec.new<i64>()
+    v.push(100i64); v.push(50i64); v.push(25i64)
+    v
+}
+
+fn t_sem_lookup() -> WbSemLookup {
+    let deps: Vec<WbSemDep> = Vec.new<WbSemDep>()
+    deps.push(WbSemDep { key: "src/lib.rs".clone(), value: "hash-a".clone() })
+    WbSemLookup {
+        ns: WbSemNamespace { workspace_id: "workspace-a".clone(), account_id: "account-a".clone(), model_id: "model-a".clone() },
+        representation: WbSemRepresentation {
+            encoder_id: "encoder".clone(), encoder_version: "1".clone(),
+            provider_implementation_fingerprint: "sha256:provider".clone(),
+            provider_verified: true, quantized_embedding: t_embedding(),
+            source_fingerprint: "query".clone(),
+        },
+        task_constraints: WbSemConstraints {
+            task_family: "explain".clone(), intent: WbSemIntent.QuestionAnswer,
+            turn_kind: WbSemTurnKind.PlainText, repository_state: WbSemRepoState.Stable,
+            action_risk: WbSemActionRisk.Low, deterministic: true, temperature_milli: 0u64,
+        },
+        current_code: WbSemFreshness { repository_revision: "abc".clone(), dependencies: deps },
+        minimum_similarity_basis_points: 9_500u64,
+    }
+}
+
+fn t_sem_entry() -> WbSemEntry {
+    let l = t_sem_lookup()
+    WbSemEntry {
+        id: "entry-a".clone(),
+        ns: WbSemNamespace { workspace_id: "workspace-a".clone(), account_id: "account-a".clone(), model_id: "model-a".clone() },
+        representation: WbSemRepresentation {
+            encoder_id: "encoder".clone(), encoder_version: "1".clone(),
+            provider_implementation_fingerprint: "sha256:provider".clone(),
+            provider_verified: true, quantized_embedding: t_embedding(),
+            source_fingerprint: "cached".clone(),
+        },
+        task_constraints: l.task_constraints,
+        code_freshness: l.current_code,
+    }
+}
+
+fn t_sc_ns() -> WbScNamespace {
+    WbScNamespace {
+        provider: "local".clone(), model: "m".clone(), account: "a".clone(),
+        workspace: "w".clone(), policy: "p".clone(), request_variant: "".clone(),
+    }
+}
+
+fn t_sc_request(prompt: str, temperature: f64) -> WbScRequest {
+    WbScRequest {
+        ns: t_sc_ns(), prompt: "${prompt}",
+        streaming: false, has_tools_or_mcp: false, sensitive_data: false,
+        temperature: temperature, repo_state_changed_rapidly: false,
+        open_tool_calls: false, no_cache: false,
+    }
+}
+
+fn t_response() -> WbCacheResponse {
+    WbCacheResponse {
+        body: "world".clone(), metadata_json: "{\"tokens\":2}".clone(),
+        ttl_seconds: 60u64, no_cache: false, status_code: 200u16,
+    }
+}
+
+// ---------------- token xray ----------------
+
+test "freshness is unavailable without events" {
+    let snap = wb_xray_build(wb_t_input(Vec.new<WbUsageEvent>(), Vec.new<WbAttributionEvent>()))
+    assert snap.freshness == "unavailable"
+}
+
+test "unknown model pressure has no false precision" {
+    let p = wb_xray_context_pressure(1_000u64, .None)
+    assert p.percent is .None
+    assert p.band == "unavailable"
+}
+
+test "stable model variants use their published context limit" {
+    match wb_xray_known_model("https://api.openai.com/v1/responses/gpt-4.1-mini") {
+        .Some(m) => {
+            assert m.id == "gpt-4.1-mini"
+            assert m.context_limit == 1_047_576u64
+        }
+        .None => assert false
+    }
+}
+
+test "known model gets projected pressure and measured cache aggregates" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u.push(t_usage("https://api.openai.com/gpt-4o", 96_000u64, 8_000u64))
+    let inp = wb_t_input(u, Vec.new<WbAttributionEvent>())
+    inp.cache_metrics = .Some(t_cache_metrics())
+    let snap = wb_xray_build(inp)
+    assert snap.has_model
+    assert snap.model == "gpt-4o"
+    assert snap.pressure_has_limit
+    assert snap.pressure_limit == 128_000u64
+    assert snap.pressure_band == "high"
+    match snap.cache_read_tokens.value {
+        .Some(v) => assert v == 25_000.0
+        .None => assert false
+    }
+    assert snap.cache_read_tokens.confidence == "measured"
+    assert snap.cache_read_tokens.observed
+}
+
+test "unknown model and failed cache read remain unavailable" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u.push(t_usage("https://example.test/model=latest", 10u64, 2u64))
+    let snap = wb_xray_build(wb_t_input(u, Vec.new<WbAttributionEvent>()))
+    assert !snap.has_model
+    assert !snap.pressure_has_percent
+    assert snap.pressure_band == "unavailable"
+    assert snap.cache_read_tokens.value is .None
+}
+
+test "serialized snapshot redacts runtime fixture values" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u.push(t_usage("https://api.openai.com/gpt-4o?api_key=super-secret-value", 10u64, 2u64))
+    let snap = wb_xray_build(wb_t_input(u, Vec.new<WbAttributionEvent>()))
+    let serialized = wb_xray_snapshot_json(snap)
+    assert !serialized.contains("super-secret-value")
+    assert !serialized.contains("should-not-leak")
+    assert !serialized.contains("/private/workspace")
+    assert !serialized.contains("fixture-event-id")
+    assert snap.has_provider
+    assert snap.provider == "OpenAI"
+    assert snap.has_agent
+    assert snap.agent == "Codex"
+}
+
+test "live projection is bounded and preserves unavailable metrics" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    loop (i: u64 = 0) {
+        if i >= 16u64 { break }
+        u.push(t_usage("https://example.test/model=latest", i + 1u64, 2u64))
+        continue(i + 1)
+    }
+    let snap = wb_xray_build(wb_t_input(u, Vec.new<WbAttributionEvent>()))
+    let update = wb_xray_live_projection(snap, 7u64)
+    assert update.revision == 7u64
+    assert update.timeline.len() == 12u64
+    let metrics_json = wb_xray_metrics_json(wb_xray_build(wb_t_input(Vec.new<WbUsageEvent>(), Vec.new<WbAttributionEvent>())))
+    assert metrics_json.contains("\"cacheReadTokens\":{\"value\":null,\"confidence\":\"unavailable\"")
+}
+
+test "live update coalescer suppresses duplicate projections" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u.push(t_usage("https://api.openai.com/gpt-4o", 10u64, 2u64))
+    let snap = wb_xray_build(wb_t_input(u, Vec.new<WbAttributionEvent>()))
+    let c = wb_coalescer_new()
+    assert wb_coalescer_project(mut c, snap, 1u64) is .Some
+    assert wb_coalescer_project(mut c, snap, 2u64) is .None
+}
+
+test "live update coalescer emits after material usage change" {
+    let u1: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u1.push(t_usage("https://api.openai.com/gpt-4o", 10u64, 2u64))
+    let first = wb_xray_build(wb_t_input(u1, Vec.new<WbAttributionEvent>()))
+    let u2: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u2.push(t_usage("https://api.openai.com/gpt-4o", 11u64, 2u64))
+    let changed = wb_xray_build(wb_t_input(u2, Vec.new<WbAttributionEvent>()))
+    let c = wb_coalescer_new()
+    assert wb_coalescer_project(mut c, first, 1u64) is .Some
+    match wb_coalescer_project(mut c, changed, 2u64) {
+        .Some(update) => {
+            assert update.revision == 2u64
+            match update.metrics {
+                .Null => assert true
+                _ => assert false
+            }
+        }
+        .None => assert false
+    }
+    // input metric value moved from snapshot: check via JSON
+    let u3: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u3.push(t_usage("https://api.openai.com/gpt-4o", 11u64, 2u64))
+    let changed2 = wb_xray_build(wb_t_input(u3, Vec.new<WbAttributionEvent>()))
+    assert wb_xray_metrics_json(changed2).contains("\"inputTokens\":{\"value\":11.0,")
+}
+
+test "duplicate attribution ids do not double count tokens" {
+    let a: Vec<WbAttributionEvent> = Vec.new<WbAttributionEvent>()
+    a.push(t_attr("same", "rtk"))
+    a.push(t_attr("same", "rtk"))
+    let snap = wb_xray_build(wb_t_input(Vec.new<WbUsageEvent>(), a))
+    assert snap.sources.len() == 1u64
+    let imp = snap.sources[0u64]
+    assert imp.runtime_evidence_units == 1u64
+    assert imp.measured_event_count == 1u64
+    assert imp.estimated_event_count == 0u64
+    assert imp.inferred_event_count == 0u64
+    assert imp.total_tokens_sent == 100u64
+    assert imp.tokens_saved == 10u64
+    assert imp.source == "Rtk"
+}
+
+test "repo intelligence is avoided not compression saved" {
+    let a: Vec<WbAttributionEvent> = Vec.new<WbAttributionEvent>()
+    a.push(t_attr("repo", "repo_intelligence"))
+    let snap = wb_xray_build(wb_t_input(Vec.new<WbUsageEvent>(), a))
+    match snap.saved_tokens.value { .Some(v) => assert v == 0.0, .None => assert false }
+    match snap.avoided_tokens.value { .Some(v) => assert v == 10.0, .None => assert false }
+    assert snap.sources[0u64].source == "RepoIntelligence"
+}
+
+test "provider billed and content class metrics honour missing counters" {
+    let inp = wb_t_input(Vec.new<WbUsageEvent>(), Vec.new<WbAttributionEvent>())
+    inp.provider_billed = .Some(WbProviderBilled { sent: .Some(1000u64), saved: .Some(250u64) })
+    inp.content_class = .Some(WbContentClass { tool_result_tokens: .Some(7u64), history_tokens: .None, user_message_tokens: .Some(9u64) })
+    let snap = wb_xray_build(inp)
+    match snap.provider_billed_input_tokens.value { .Some(v) => assert v == 1000.0, .None => assert false }
+    match snap.provider_billed_baseline_tokens.value { .Some(v) => assert v == 1250.0, .None => assert false }
+    match snap.compression_tool_result_tokens.value { .Some(v) => assert v == 7.0, .None => assert false }
+    assert snap.compression_history_tokens.value is .None
+    assert snap.compression_history_tokens.caveat is .Some("Headroom /stats did not expose a history compression savings bucket.")
+}
+
+test "timeline is opaque id sorted desc and bounded" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    loop (i: u64 = 0) {
+        if i >= 55u64 { break }
+        let ev = t_usage("https://api.openai.com/gpt-4o", 1u64, 1u64)
+        ev.id = "ev-${i}"
+        u.push(ev)
+        continue(i + 1)
+    }
+    let snap = wb_xray_build(wb_t_input(u, Vec.new<WbAttributionEvent>()))
+    assert snap.timeline.len() == 50u64
+    assert snap.timeline[0u64].id.len() == 22u64
+    assert snap.timeline[0u64].id.starts_with("event-")
+    assert !wb_xray_snapshot_json(snap).contains("\"ev-")
+}
+
+test "insights map to lowercase anomalies excluding info" {
+    let ins: Vec<WbInsight> = Vec.new<WbInsight>()
+    ins.push(WbInsight { id: "i1".clone(), severity: "info".clone(), title: "Info".clone(), evidence: "e".clone() })
+    ins.push(WbInsight { id: "i2".clone(), severity: "warning".clone(), title: "Warn".clone(), evidence: "e2".clone() })
+    let inp = wb_t_input(Vec.new<WbUsageEvent>(), Vec.new<WbAttributionEvent>())
+    inp.insights = ins
+    let snap = wb_xray_build(inp)
+    assert snap.anomalies.len() == 1u64
+    assert snap.anomalies[0u64].severity == "warning"
+    assert snap.anomalies[0u64].message == "Warn"
+}
+
+test "timestamp parse and format match chrono AutoSi UTC" {
+    let a = t_ts("2023-11-14T22:13:20Z")
+    assert a.secs == 1_700_000_000i64
+    assert wb_format_ts(a) == "2023-11-14T22:13:20Z"
+    let b = t_ts("2023-11-14T23:13:20+01:00")
+    assert b.secs == 1_700_000_000i64
+    assert wb_format_ts(t_ts("2023-11-14T22:13:20.5Z")) == "2023-11-14T22:13:20.500Z"
+    assert wb_format_ts(t_ts("2023-11-14T22:13:20.123Z")) == "2023-11-14T22:13:20.123Z"
+    assert wb_format_ts(t_ts("2023-11-14T22:13:20.123456Z")) == "2023-11-14T22:13:20.123456Z"
+}
+
+test "freshness boundaries live recent stale" {
+    assert wb_xray_freshness(false, 0i64) == "unavailable"
+    assert wb_xray_freshness(true, 120i64) == "live"
+    assert wb_xray_freshness(true, 121i64) == "recent"
+    assert wb_xray_freshness(true, 1800i64) == "recent"
+    assert wb_xray_freshness(true, 1801i64) == "stale"
+}
+
+test "labels allowlists redact arbitrary values" {
+    assert wb_xray_safe_agent_label("CLAUDE_code?x=1") == "Claude Code"
+    assert wb_xray_safe_agent_label("some-codex") == "Codex"
+    assert wb_xray_safe_agent_label("cursor/private") == "Cursor"
+    assert wb_xray_safe_agent_label("windsurf") == "Windsurf"
+    assert wb_xray_safe_agent_label("other?q=secret") == "Local agent"
+    assert wb_xray_safe_provider_label("https://api.anthropic.com/v1") == "Anthropic"
+    assert wb_xray_safe_provider_label("https://api.openai.com/v1") == "OpenAI"
+    assert wb_xray_safe_provider_label("https://generativelanguage.googleapis.com") == "Google"
+    assert wb_xray_safe_provider_label("http://ollama:11434") == "Ollama"
+    assert wb_xray_safe_provider_label("https://example.test?key=1") == "Unknown provider"
+}
+
+test "model registry order and pressure bands" {
+    assert wb_xray_model_registry().len() == 17u64
+    assert wb_xray_pressure_band(49.99) == "normal"
+    assert wb_xray_pressure_band(50.0) == "elevated"
+    assert wb_xray_pressure_band(70.0) == "high"
+    assert wb_xray_pressure_band(85.0) == "critical"
+    match wb_xray_known_model("GEMINI-2.5-FLASH-LITE") {
+        .Some(m) => assert m.id == "gemini-2.5-flash-lite"
+        .None => assert false
+    }
+}
+
+// ---------------- semantic cache experiment ----------------
+
+test "semantic hits only with explicit semantic and isolation contract" {
+    let entries: Vec<WbSemEntry> = Vec.new<WbSemEntry>()
+    entries.push(t_sem_entry())
+    let d = wb_sem_evaluate_lookup(t_sem_lookup(), entries)
+    assert d.selected_entry_id is .Some("entry-a")
+    assert d.candidates[0u64].similarity_basis_points is .Some(10_000u64)
+}
+
+test "semantic namespace and stale code rejected before similarity" {
+    let entries: Vec<WbSemEntry> = Vec.new<WbSemEntry>()
+    let foreign = t_sem_entry()
+    foreign.ns.account_id = "other-account".clone()
+    entries.push(foreign)
+    let stale = t_sem_entry()
+    stale.id = "stale".clone()
+    stale.code_freshness.repository_revision = "old".clone()
+    entries.push(stale)
+    let d = wb_sem_evaluate_lookup(t_sem_lookup(), entries)
+    assert d.selected_entry_id is .None
+    assert d.candidates[0u64].rejection == "namespace_mismatch"
+    assert d.candidates[1u64].rejection == "stale_code"
+}
+
+test "semantic different provider fingerprint rejected" {
+    let entries: Vec<WbSemEntry> = Vec.new<WbSemEntry>()
+    let incompat = t_sem_entry()
+    incompat.representation.provider_implementation_fingerprint = "sha256:different-provider-build".clone()
+    entries.push(incompat)
+    let d = wb_sem_evaluate_lookup(t_sem_lookup(), entries)
+    assert d.selected_entry_id is .None
+    assert d.candidates[0u64].rejection == "invalid_semantic_representation"
+}
+
+test "semantic hard rejects unsafe and nondeterministic request classes (wave_b)" {
+    let l = t_sem_lookup()
+    l.task_constraints.turn_kind = WbSemTurnKind.ToolTurn
+    assert wb_sem_request_rejection(l) is .Some("tool_turn")
+    let l = t_sem_lookup()
+    l.task_constraints.repository_state = WbSemRepoState.Changing
+    assert wb_sem_request_rejection(l) is .Some("changing_repository")
+    let l = t_sem_lookup()
+    l.task_constraints.action_risk = WbSemActionRisk.High
+    assert wb_sem_request_rejection(l) is .Some("high_risk_action")
+    let l = t_sem_lookup()
+    l.task_constraints.intent = WbSemIntent.ArbitraryCodeGeneration
+    assert wb_sem_request_rejection(l) is .Some("arbitrary_code_generation")
+    let l = t_sem_lookup()
+    l.task_constraints.deterministic = false
+    assert wb_sem_request_rejection(l) is .Some("non_deterministic_request")
+    let l = t_sem_lookup()
+    l.task_constraints.temperature_milli = 700u64
+    assert wb_sem_request_rejection(l) is .Some("high_temperature_request")
+    let l = t_sem_lookup()
+    l.minimum_similarity_basis_points = 8_999u64
+    assert wb_sem_request_rejection(l) is .Some("invalid_similarity_threshold")
+    let l = t_sem_lookup()
+    l.representation.provider_verified = false
+    assert wb_sem_request_rejection(l) is .Some("invalid_semantic_representation")
+}
+
+test "semantic quality benchmark requires precision task success zero unsafe" {
+    let passing = WbSemQualityBenchmark {
+        measured: true, sample_count: 200u64, true_positive_hits: 100u64,
+        false_positive_hits: 2u64, successful_cached_tasks: 99u64, unsafe_hits: 0u64,
+    }
+    assert wb_sem_quality_benchmark_passes(passing.clone())
+    let unsafe_b = passing.clone()
+    unsafe_b.unsafe_hits = 1u64
+    assert !wb_sem_quality_benchmark_passes(unsafe_b)
+    let small = passing.clone()
+    small.sample_count = 99u64
+    assert !wb_sem_quality_benchmark_passes(small)
+    let prec = passing.clone()
+    prec.true_positive_hits = 97u64
+    assert !wb_sem_quality_benchmark_passes(prec)
+    let tasks = passing.clone()
+    tasks.successful_cached_tasks = 97u64
+    assert !wb_sem_quality_benchmark_passes(tasks)
+    let zero = WbSemQualityBenchmark { measured: true, sample_count: 200u64, true_positive_hits: 0u64, false_positive_hits: 0u64, successful_cached_tasks: 0u64, unsafe_hits: 0u64 }
+    assert !wb_sem_quality_benchmark_passes(zero)
+}
+
+test "semantic promotion requires verified representation provider" {
+    let benchmark = WbSemQualityBenchmark {
+        measured: true, sample_count: 200u64, true_positive_hits: 100u64,
+        false_positive_hits: 2u64, successful_cached_tasks: 99u64, unsafe_hits: 0u64,
+    }
+    let rep = t_sem_lookup().representation
+    assert wb_sem_experiment_promotion_ready(rep.clone(), benchmark.clone())
+    rep.provider_verified = false
+    assert !wb_sem_experiment_promotion_ready(rep, benchmark)
+}
+
+test "semantic selection tie prefers lower entry id and cosine rounding" {
+    let entries: Vec<WbSemEntry> = Vec.new<WbSemEntry>()
+    let b = t_sem_entry()
+    b.id = "entry-b".clone()
+    entries.push(b)
+    let a = t_sem_entry()
+    entries.push(a)
+    let d = wb_sem_evaluate_lookup(t_sem_lookup(), entries)
+    assert d.selected_entry_id is .Some("entry-a")
+    assert d.candidates[0u64].entry_id == "entry-a"
+    assert d.candidates[1u64].entry_id == "entry-b"
+    let left: Vec<i64> = Vec.new<i64>()
+    left.push(1i64); left.push(0i64); left.push(0i64)
+    let right: Vec<i64> = Vec.new<i64>()
+    right.push(0i64); right.push(1i64); right.push(0i64)
+    assert wb_sem_cosine_similarity_basis_points(left, right) is .Some(0u64)
+    let bad: Vec<i64> = Vec.new<i64>()
+    assert wb_sem_cosine_similarity_basis_points(bad.clone(), bad) is .None
+}
+
+test "semantic fixture JSON decode produces decision JSON" {
+    let raw = "{\"lookup\":{\"namespace\":{\"workspaceId\":\"workspace-a\",\"accountId\":\"account-a\",\"modelId\":\"model-a\"},\"representation\":{\"encoderId\":\"encoder\",\"encoderVersion\":\"1\",\"providerImplementationFingerprint\":\"sha256:provider\",\"providerVerified\":true,\"quantizedEmbedding\":[100,50,25],\"sourceFingerprint\":\"query\"},\"taskConstraints\":{\"taskFamily\":\"explain\",\"intent\":\"question_answer\",\"turnKind\":\"plain_text\",\"repositoryState\":\"stable\",\"actionRisk\":\"low\",\"deterministic\":true,\"temperatureMilli\":0},\"currentCode\":{\"repositoryRevision\":\"abc\",\"dependencyFingerprints\":{\"src/lib.rs\":\"hash-a\"}},\"minimumSimilarityBasisPoints\":9500},\"entries\":[{\"id\":\"entry-a\",\"namespace\":{\"workspaceId\":\"workspace-a\",\"accountId\":\"account-a\",\"modelId\":\"model-a\"},\"representation\":{\"encoderId\":\"encoder\",\"encoderVersion\":\"1\",\"providerImplementationFingerprint\":\"sha256:provider\",\"providerVerified\":true,\"quantizedEmbedding\":[100,50,25],\"sourceFingerprint\":\"cached\"},\"taskConstraints\":{\"taskFamily\":\"explain\",\"intent\":\"question_answer\",\"turnKind\":\"plain_text\",\"repositoryState\":\"stable\",\"actionRisk\":\"low\",\"deterministic\":true,\"temperatureMilli\":0},\"codeFreshness\":{\"repositoryRevision\":\"abc\",\"dependencyFingerprints\":{\"src/lib.rs\":\"hash-a\"}}}]}"
+    let root = match wb_parse(raw) { .Ok(v) => v, .Err(a) => { assert a == 0u64; return } }
+    let d = wb_sem_decision_from_case_j(root)
+    match d {
+        .Ok(dec) => {
+            let js = wb_sem_decision_json(dec)
+            assert js == "{\"selectedEntryId\":\"entry-a\",\"hardRejection\":null,\"candidates\":[{\"entryId\":\"entry-a\",\"similarityBasisPoints\":10000,\"rejection\":null}]}"
+        }
+        .Err(e) => { assert e == ""; }
+    }
+}
+
+// ---------------- exact response cache gating + key hash ----------------
+
+test "exact unsafe requests bypass with ordered reasons" {
+    let r = t_sc_request("hello", 0.9)
+    r.streaming = true
+    r.no_cache = true
+    let reasons = wb_sc_bypass_reasons(r)
+    assert reasons.len() == 3u64
+    assert reasons[0u64] == "streaming"
+    assert reasons[1u64] == "high_temperature"
+    assert reasons[2u64] == "no_cache_marker"
+}
+
+test "exact unscoped namespace is fail closed" {
+    let r = t_sc_request("hello", 0.0)
+    r.ns.account = "".clone()
+    assert !wb_sc_namespace_scoped(r.ns)
+    assert !wb_sc_cacheable(r)
+}
+
+test "exact key hash is exact identity and case sensitive" {
+    let upper = t_sc_request("Hello", 0.0)
+    let lower = t_sc_request("hello", 0.0)
+    assert wb_sc_key_hash(upper) != wb_sc_key_hash(lower)
+    let long_left = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxleft"
+    let long_right = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxright"
+    let l = t_sc_request(long_left, 0.0)
+    let rr = t_sc_request(long_right, 0.0)
+    assert wb_sc_key_hash(l) != wb_sc_key_hash(rr)
+    let h = wb_sc_key_hash(t_sc_request("hello", 0.0))
+    assert h.len() == 64u64
+}
+
+// ---------------- exact response cache SQLite store ----------------
+
+test "exact sqlite round trip stores only hashed key" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("hello", 0.0)
+        assert wb_exact_put(mut db, r.clone(), t_response(), 1_000i64)?
+        match wb_exact_get(mut db, r.clone(), 1_000i64)? {
+            .Some(hit) => {
+                assert hit.body == "world"
+                assert hit.metadata_json == "{\"tokens\":2}"
+                assert hit.key_hash == wb_sc_key_hash(r)
+                assert hit.status_code == 200u64
+            }
+            .None => assert false
+        }
+        let stored = wb_exact_get(mut db, r, 1_000i64)?
+        let key = match stored { .Some(h) => h.key_hash, .None => "".clone() }
+        assert !key.contains("hello")
+        assert key == wb_sc_key_hash(t_sc_request("hello", 0.0))
+    }
+}
+
+test "exact sqlite ttl zero and invalidation are enforced" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("hello", 0.0)
+        let zero = t_response()
+        zero.ttl_seconds = 0u64
+        assert !wb_exact_put(mut db, r.clone(), zero, 1_000i64)?
+        assert wb_exact_put(mut db, r.clone(), t_response(), 1_000i64)?
+        assert wb_exact_invalidate(mut db, r.clone())?
+        assert wb_exact_get(mut db, r, 1_000i64)? is .None
+    }
+}
+
+test "exact sqlite namespace invalidation clears variants not other scopes" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("hello", 0.0)
+        let variant = t_sc_request("hello", 0.0)
+        variant.ns.request_variant = "sha256:variant".clone()
+        let other = t_sc_request("hello", 0.0)
+        other.ns.workspace = "other-workspace".clone()
+        assert wb_exact_put(mut db, r.clone(), t_response(), 1_000i64)?
+        assert wb_exact_put(mut db, variant.clone(), t_response(), 1_000i64)?
+        assert wb_exact_put(mut db, other.clone(), t_response(), 1_000i64)?
+        assert wb_exact_invalidate_namespace(mut db, r.ns)? == 2u64
+        assert wb_exact_get(mut db, r, 1_000i64)? is .None
+        assert wb_exact_get(mut db, variant, 1_000i64)? is .None
+        assert wb_exact_get(mut db, other, 1_000i64)? is .Some
+    }
+}
+
+test "exact sqlite response no_cache never stored and unscoped fail closed" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("hello", 0.0)
+        let v = t_response()
+        v.no_cache = true
+        assert !wb_exact_put(mut db, r.clone(), v, 1_000i64)?
+        assert wb_exact_entry_count(mut db, 1_000i64)? == 0u64
+        let bad = t_sc_request("hello", 0.0)
+        bad.ns.account = "".clone()
+        assert !wb_exact_put(mut db, bad.clone(), t_response(), 1_000i64)?
+        assert wb_exact_get(mut db, bad, 1_000i64)? is .None
+    }
+}
+
+test "exact sqlite expired rows are purged instead of retained" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("hello", 0.0)
+        let v = t_response()
+        v.ttl_seconds = 1u64
+        assert wb_exact_put(mut db, r.clone(), v, 1_000i64)?
+        assert wb_exact_entry_count(mut db, 1_000i64)? == 1u64
+        assert wb_exact_entry_count(mut db, 1_001i64)? == 0u64
+        assert wb_exact_get(mut db, r, 1_001i64)? is .None
+        let rows = db.query("SELECT COUNT(*) FROM semantic_cache")?
+        assert rows.len() == 1u64
+        match rows.cell(0u64, 0u64) {
+            .Some(v) => match v { .Int(n) => assert n == 0i64, _ => assert false }
+            .None => assert false
+        }
+    }
+}
+
+test "exact sqlite clear receipt and namespace stats evidence" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("hello", 0.0)
+        assert wb_exact_put(mut db, r.clone(), t_response(), 1_000i64)?
+        wb_exact_record_namespace_hit(mut db, r.ns, 1_010i64)?
+        wb_exact_record_namespace_miss(mut db, r.ns)?
+        let stats = wb_exact_namespace_stats(mut db, 1_010i64)?
+        assert stats.len() == 1u64
+        assert stats[0u64].hits == 1u64
+        assert stats[0u64].misses == 1u64
+        assert stats[0u64].entries == 1u64
+        assert stats[0u64].has_last_hit
+        let receipt = wb_exact_clear_with_receipt(mut db)?
+        assert receipt.entries_cleared == 1u64
+        assert !receipt.restore_available
+        assert wb_exact_receipt_json(receipt) == "{\"entriesCleared\":1,\"restoreAvailable\":false}"
+        assert wb_exact_entry_count(mut db, 1_010i64)? == 0u64
+    }
+}
+
+test "exact sqlite namespace diagnostic id is hashed and content free" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db)
+        wb_exact_init(mut db, 1_000i64)?
+        let r = t_sc_request("proprietary prompt content", 0.0)
+        r.ns.account = "secret-account@example.test".clone()
+        r.ns.workspace = "/private/customer/repository".clone()
+        assert wb_exact_put(mut db, r.clone(), t_response(), 1_000i64)?
+        wb_exact_record_namespace_hit(mut db, r.ns, 1_000i64)?
+        let stats = wb_exact_namespace_stats(mut db, 1_000i64)?
+        assert stats.len() == 1u64
+        let id = wb_exact_namespace_diagnostic_id(stats[0u64])
+        assert id.starts_with("sha256:")
+        assert id.len() == 71u64
+        assert !id.contains("secret-account")
+        assert !id.contains("/private/customer")
+    }
+}
+
+test "exact sqlite state persistence round trip across reopen" {
+    provide { std.sys.MemFs } {
+        {
+            let db = bsqlite.Database.open_writer("/db", "/")?
+            defer bsqlite.Database.close(move db)
+            wb_exact_init(mut db, 1_000i64)?
+            let r = t_sc_request("persisted", 0.0)
+            assert wb_exact_put(mut db, r.clone(), t_response(), 1_000i64)?
+        }
+        let db2 = bsqlite.Database.open_writer("/db", "/")?
+        defer bsqlite.Database.close(move db2)
+        assert wb_exact_entry_count(mut db2, 1_010i64)? == 1u64
+    }
+}

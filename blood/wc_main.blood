@@ -1,0 +1,447 @@
+namespace switchboard
+
+// CLI entry for wave-c promotion gates + Repo Memory MCP management.
+//
+// Gate commands (JSON in from FILE or stdin -> deterministic compact JSON out):
+//   wave_c --gate-lmcache [FILE|-] | --gate-plugin [FILE|-]
+//          | --gate-gateway [FILE|-] | --gate-semantic [FILE|-]
+//   wave_c gate lmcache|plugin|gateway|semantic [FILE|-]
+//
+// MCP commands (target HOME via --home, default $HOME):
+//   wave_c mcp print     [--home DIR] [--data-dir DIR] [--node CMD] [--script PATH]
+//   wave_c mcp install   [--home DIR] [--data-dir DIR] [--node CMD] [--script PATH]
+//                        [--agent claude|codex|opencode|all] [--stamp STAMP]
+//   wave_c mcp uninstall [--home DIR] [--data-dir DIR] [--agent ...] [--stamp STAMP]
+//                        [--restore [--backup PATH]]
+//   wave_c mcp verify    [--home DIR] [--data-dir DIR] [--node CMD] [--script PATH]
+//                        [--now TIME]
+//   wave_c mcp registry  [--home DIR] [--now TIME]
+// Aliases: --mcp-print/--mcp-install/--mcp-uninstall/--mcp-verify/--mcp-registry
+
+fn wc_emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        std.sys.Stdio.write_out("\n")?
+        true
+    } catch { e => false }
+}
+
+fn wc_eprint(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn wc_has_flag(a: Vec<str>, flag: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= a.len() { break false }
+        if a[i] == flag { break true }
+        continue(i + 1)
+    }
+}
+
+fn wc_arg_val(a: Vec<str>, flag: str) -> Option<str> {
+    loop (i: u64 = 0) {
+        if i >= a.len() { break .None }
+        if a[i] == flag {
+            if i + 1u64 < a.len() { break .Some(a[i + 1u64].clone()) }
+            break .None
+        }
+        continue(i + 1)
+    }
+}
+
+fn wc_take_from(a: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        let idx = start + i
+        if idx >= a.len() { break }
+        out.push(a[idx].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+fn wc_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { e => .None }
+}
+
+fn wc_read_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => 0u64 }
+        if n == 0u64 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+fn wc_gate_eval(cmd: str, raw: str) -> Result<str, str> {
+    if cmd == "lmcache" { return wc_lmcache_eval_json_text(raw) }
+    if cmd == "plugin" { return wc_plugin_eval_json_text(raw) }
+    if cmd == "gateway" { return wc_gateway_eval_json_text(raw) }
+    if cmd == "semantic" { return wc_semantic_eval_json_text(raw) }
+    .Err("unknown gate: ${cmd}")
+}
+
+fn wc_gate_cmd(cmd: str, file_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = match file_opt {
+        .Some(f) => {
+            if f == "-" {
+                wc_read_stdin_all()
+            } else {
+                match wc_read_text_opt(f.clone()) {
+                    .Some(t) => t
+                    .None => {
+                        wc_eprint("failed to read gate input: ${f}")
+                        return 1u8
+                    }
+                }
+            }
+        }
+        .None => wc_read_stdin_all()
+    }
+    match wc_gate_eval(cmd.clone(), raw) {
+        .Ok(out) => {
+            if wc_emit_line(out) { 0u8 } else { 1u8 }
+        }
+        .Err(e) => {
+            wc_eprint("failed to evaluate ${cmd} gate: ${e}")
+            1u8
+        }
+    }
+}
+
+// ---------------- mcp helpers ----------------
+
+fn wc_default_stamp() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    (ns / 1_000_000i64).to_u64()
+}
+
+fn wc_env_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0u64 { h } else { "/".clone() }
+        .None => "/".clone()
+    }
+}
+
+fn wc_script_resolve(script_name: str, explicit: Option<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if explicit is .Some(p) {
+        let pv = "${p}"
+        let present = wc_path_exists(pv.clone())
+        return (pv, present)
+    }
+    let cwd = match std.sys.Env.var("PWD") {
+        .Some(v) => if v.len() > 0u64 { v } else { ".".clone() }
+        .None => ".".clone()
+    }
+    let argv0 = std.sys.Process.self_path() catch { e => "".clone() }
+    let cands = wc_script_candidates(script_name.clone(), cwd, argv0)
+    loop (i: u64 = 0) {
+        if i >= cands.len() { break }
+        if wc_path_exists(cands[i].clone()) { return (cands[i].clone(), true) }
+        continue(i + 1)
+    }
+    let fallback = if cands.len() > 0u64 { cands[0u64].clone() } else { "scripts/${script_name}" }
+    (fallback, false)
+}
+
+fn wc_node_resolve(explicit: Option<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let path_env = match std.sys.Env.var("PATH") {
+        .Some(v) => v
+        .None => "".clone()
+    }
+    let req = match explicit {
+        .Some(n) => "${n}"
+        .None => "node".clone()
+    }
+    match wc_resolve_command_path(req.clone(), path_env) {
+        .Some(p) => (p, true)
+        .None => (req, false)
+    }
+}
+
+fn wc_parse_agents(spec: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let s = match spec {
+        .Some(v) => v
+        .None => "claude".clone()
+    }
+    if s == "all" {
+        out.push("claude".clone())
+        out.push("codex".clone())
+        out.push("opencode".clone())
+        return out
+    }
+    let parts = s.split(",")
+    loop (i: u64 = 0) {
+        if i >= parts.len() { break }
+        let p = parts[i].trim().clone()
+        if p.len() > 0u64 { out.push(p) }
+        continue(i + 1)
+    }
+    out
+}
+
+fn wc_latest_backup_for(path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = match wc_path_parent(path.clone()) {
+        .Some(d) => d
+        .None => return .None
+    }
+    let base = wc_path_basename(path.clone())
+    let prefix = "${base}.headroom-backup-"
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir.clone())?) } catch { e => .None }
+    let list = match entries {
+        .Some(l) => l
+        .None => return .None
+    }
+    let best = "".clone()
+    loop (i: u64 = 0) {
+        if i >= list.len() { break }
+        let name = list[i].name.clone()
+        if name.starts_with(prefix.clone()) {
+            if best.len() == 0u64 || wc_str_le(best.clone(), name.clone()) {
+                if name != best { best = name }
+            }
+        }
+        continue(i + 1)
+    }
+    if best.len() == 0u64 { return .None }
+    .Some("${dir}/${best}")
+}
+
+fn wc_mcp_print_json(home: str, data_dir: str, node_cmd: str, script: str) -> str needs { std.sys.Fs } {
+    let claude_path = wc_claude_json_path(home.clone())
+    let codex_path = wc_codex_config_path(home.clone())
+    let opencode_path = wc_opencode_config_path(home.clone())
+    let descriptor_path = wc_descriptor_path(data_dir)
+
+    let existing_claude: Option<str> = if wc_path_exists(claude_path.clone()) { wc_read_text_opt(claude_path.clone()) } else { .None }
+    let existing_codex: Option<str> = if wc_path_exists(codex_path.clone()) { wc_read_text_opt(codex_path.clone()) } else { .None }
+    let existing_opencode: Option<str> = if wc_path_exists(opencode_path.clone()) { wc_read_text_opt(opencode_path.clone()) } else { .None }
+
+    let claude_cfg = match wc_agent_render("claude".clone(), existing_claude, node_cmd.clone(), script.clone()) {
+        .Ok(t) => t
+        .Err(e) => "".clone()
+    }
+    let codex_cfg = wc_codex_install_text(existing_codex, node_cmd.clone(), script.clone())
+    let opencode_cfg = match wc_agent_render("opencode".clone(), existing_opencode, node_cmd.clone(), script.clone()) {
+        .Ok(t) => t
+        .Err(e) => "".clone()
+    }
+    let entry_json = wc_compact(wc_sort_keys(wc_repo_memory_server_json(node_cmd.clone(), script.clone())))
+    let opencode_entry = wc_compact(wc_sort_keys(wc_opencode_entry_json(node_cmd.clone(), script.clone())))
+    let receipt = wc_repo_memory_receipt_json(node_cmd.clone(), script.clone(), descriptor_path.clone())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"serverName\":")
+    out.push_str(wc_encode_string(WC_REPO_MEMORY_MCP_NAME.clone()))
+    out.push_str(",\"readOnly\":true,\"command\":")
+    out.push_str(wc_encode_string(wc_repo_memory_command_line(node_cmd.clone(), script.clone())))
+    out.push_str(",\"claude\":{\"path\":")
+    out.push_str(wc_encode_string(claude_path))
+    out.push_str(",\"entry\":${entry_json},\"config\":")
+    out.push_str(wc_encode_string(claude_cfg))
+    out.push_str("},\"codex\":{\"path\":")
+    out.push_str(wc_encode_string(codex_path))
+    out.push_str(",\"block\":")
+    out.push_str(wc_encode_string(wc_codex_block(node_cmd.clone(), script.clone())))
+    out.push_str(",\"config\":")
+    out.push_str(wc_encode_string(codex_cfg))
+    out.push_str("},\"opencode\":{\"path\":")
+    out.push_str(wc_encode_string(opencode_path))
+    out.push_str(",\"entry\":${opencode_entry},\"config\":")
+    out.push_str(wc_encode_string(opencode_cfg))
+    out.push_str("},\"descriptor\":{\"path\":")
+    out.push_str(wc_encode_string(descriptor_path))
+    out.push_str(",\"receipt\":")
+    out.push_str(wc_encode_string(receipt))
+    out.push_str("}}")
+    wc_bt(out)
+}
+
+fn wc_mcp_cmd(cmd: str, a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let home = match wc_arg_val(a.clone(), "--home") {
+        .Some(h) => h
+        .None => wc_env_home()
+    }
+    let data_dir = match wc_arg_val(a.clone(), "--data-dir") {
+        .Some(d) => d
+        .None => wc_app_data_dir(home.clone())
+    }
+    let node_opt = wc_arg_val(a.clone(), "--node")
+    let script_opt = wc_arg_val(a.clone(), "--script")
+    let stamp = match wc_arg_val(a.clone(), "--stamp") {
+        .Some(s) => s
+        .None => "${wc_default_stamp()}"
+    }
+    let (node_cmd, _node_avail) = wc_node_resolve(node_opt.clone())
+    let (script_path, _script_ok) = wc_script_resolve("repo-intelligence.mjs".clone(), script_opt.clone())
+
+    if cmd == "print" {
+        let j = wc_mcp_print_json(home, data_dir, node_cmd, script_path)
+        if wc_emit_line(j) { return 0u8 }
+        return 1u8
+    }
+    if cmd == "registry" {
+        let snap = wc_build_registry(home)
+        let now = match wc_arg_val(a.clone(), "--now") {
+            .Some(t) => t
+            .None => "".clone()
+        }
+        let j = wc_registry_json(snap, now)
+        if wc_emit_line(j) { return 0u8 }
+        return 1u8
+    }
+    if cmd == "install" {
+        let agents = wc_parse_agents(wc_arg_val(a, "--agent"))
+        if agents.len() == 0u64 {
+            wc_eprint("mcp install: no agents")
+            return 2u8
+        }
+        match wc_install_agents(home, data_dir, node_cmd, script_path, stamp, agents) {
+            .Ok(r) => {
+                if wc_emit_line(wc_install_result_json(r)) { return 0u8 }
+                1u8
+            }
+            .Err(e) => {
+                wc_eprint("mcp install failed: ${e}")
+                1u8
+            }
+        }
+    } else if cmd == "uninstall" {
+        let agents = wc_parse_agents(wc_arg_val(a.clone(), "--agent"))
+        if agents.len() == 0u64 {
+            wc_eprint("mcp uninstall: no agents")
+            return 2u8
+        }
+        match wc_uninstall_agents(home.clone(), data_dir, stamp, agents.clone()) {
+            .Ok(r) => {
+                if wc_has_flag(a.clone(), "--restore") {
+                    let explicit_backup = wc_arg_val(a.clone(), "--backup")
+                    loop (i: u64 = 0) {
+                        if i >= agents.len() { break }
+                        let ag = agents[i].clone()
+                        let path = wc_agent_config_path(home.clone(), ag.clone())
+                        let backup_opt: Option<str> = match explicit_backup.clone() {
+                            .Some(b) => .Some(b)
+                            .None => wc_latest_backup_for(path.clone())
+                        }
+                        match backup_opt {
+                            .Some(b) => {
+                                if wc_restore_agent(home.clone(), ag.clone(), b) {
+                                    r.restored.push(ag)
+                                }
+                            }
+                            .None => ()
+                        }
+                        continue(i + 1)
+                    }
+                }
+                if wc_emit_line(wc_uninstall_result_json(r)) { return 0u8 }
+                1u8
+            }
+            .Err(e) => {
+                wc_eprint("mcp uninstall failed: ${e}")
+                1u8
+            }
+        }
+    } else if cmd == "verify" {
+        let configured = wc_repo_memory_configured(home.clone(), data_dir.clone())
+        let err = wc_repo_memory_error(configured)
+        let (node_res, node_avail) = wc_node_resolve(node_opt)
+        let node_final = if node_avail { node_res } else { "node".clone() }
+        let (script_final, script_present) = wc_script_resolve("repo-intelligence.mjs".clone(), script_opt)
+        let status = wc_repo_memory_status(data_dir, node_final, node_avail, script_final, script_present)
+        let snap = wc_build_registry(home.clone())
+        let now = match wc_arg_val(a, "--now") {
+            .Some(t) => t
+            .None => "".clone()
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"configured\":")
+        match configured {
+            .Some(true) => out.push_str("true")
+            .Some(false) => out.push_str("false")
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"error\":")
+        match err {
+            .Some(e) => out.push_str(wc_encode_string(e))
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"status\":")
+        out.push_str(wc_status_json(status))
+        out.push_str(",\"registry\":")
+        out.push_str(wc_registry_json(snap, now))
+        out.push_str("}")
+        if wc_emit_line(wc_bt(out)) { return 0u8 }
+        return 1u8
+    }
+    wc_eprint("mcp: unknown command ${cmd} (print|install|uninstall|verify|registry)")
+    2u8
+}
+
+fn wc_usage() needs { std.sys.Stdio } {
+    wc_eprint("usage: wave_c gate lmcache|plugin|gateway|semantic [FILE|-] | --gate-<name> [FILE|-]")
+    wc_eprint("       wave_c mcp print|install|uninstall|verify|registry [--home DIR] [options]")
+}
+
+pub fn wc_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let rest = wc_take_from(args, 0u64)
+    if rest.len() == 0u64 {
+        wc_usage()
+        return 2u8
+    }
+    let first = rest[0u64].clone()
+    if first == "gate" {
+        if rest.len() < 2u64 {
+            wc_usage()
+            return 2u8
+        }
+        let g = rest[1u64].clone()
+        if g != "lmcache" && g != "plugin" && g != "gateway" && g != "semantic" {
+            wc_eprint("unknown gate: ${g}")
+            return 2u8
+        }
+        let file_opt: Option<str> = if rest.len() >= 3u64 { .Some(rest[2u64].clone()) } else { .None }
+        return wc_gate_cmd(g, file_opt)
+    }
+    if first == "--gate-lmcache" || first == "--gate-plugin" || first == "--gate-gateway" || first == "--gate-semantic" {
+        let g = if first == "--gate-lmcache" { "lmcache".clone() }
+            else if first == "--gate-plugin" { "plugin".clone() }
+            else if first == "--gate-gateway" { "gateway".clone() }
+            else { "semantic".clone() }
+        let file_opt: Option<str> = if rest.len() >= 2u64 { .Some(rest[1u64].clone()) } else { .None }
+        return wc_gate_cmd(g, file_opt)
+    }
+    if first == "--gate" {
+        if rest.len() < 2u64 {
+            wc_usage()
+            return 2u8
+        }
+        let g = rest[1u64].clone()
+        if g != "lmcache" && g != "plugin" && g != "gateway" && g != "semantic" {
+            wc_eprint("unknown gate: ${g}")
+            return 2u8
+        }
+        let file_opt: Option<str> = if rest.len() >= 3u64 { .Some(rest[2u64].clone()) } else { .None }
+        return wc_gate_cmd(g, file_opt)
+    }
+    if first == "mcp" {
+        if rest.len() < 2u64 {
+            wc_usage()
+            return 2u8
+        }
+        return wc_mcp_cmd(rest[1u64].clone(), wc_take_from(rest, 2u64))
+    }
+    if first == "--mcp-print" || first == "--mcp-install" || first == "--mcp-uninstall" || first == "--mcp-verify" || first == "--mcp-registry" {
+        let cmd = if first == "--mcp-print" { "print".clone() }
+            else if first == "--mcp-install" { "install".clone() }
+            else if first == "--mcp-uninstall" { "uninstall".clone() }
+            else if first == "--mcp-verify" { "verify".clone() }
+            else { "registry".clone() }
+        return wc_mcp_cmd(cmd, wc_take_from(rest, 1u64))
+    }
+    wc_usage()
+    2u8
+}
+

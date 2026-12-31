@@ -1,0 +1,409 @@
+namespace switchboard
+
+// Port of src-tauri/src/gateway_readiness.rs. Credential-safe, opt-in
+// readiness checks for manually managed gateways: environment presence is
+// advisory (values are never returned) and remote gateways are never probed.
+
+pub struct WcEnvSpec {
+    pub label: str,
+    pub environment_variable: str,
+}
+
+pub struct WcGatewayContract {
+    pub configuration: Vec<WcEnvSpec>,
+    pub credentials: Vec<WcEnvSpec>,
+}
+
+pub struct WcEnvPair {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct WcGatewayReadinessItem {
+    pub label: str,
+    pub environment_variable: str,
+    pub present: bool,
+}
+
+pub struct WcGatewayConnectivity {
+    pub attempted: bool,
+    pub status: str,
+    pub detail: str,
+}
+
+pub struct WcGatewayReadinessReport {
+    pub profile_id: str,
+    pub configuration: Vec<WcGatewayReadinessItem>,
+    pub credentials: Vec<WcGatewayReadinessItem>,
+    pub connectivity: WcGatewayConnectivity,
+    pub live: bool,
+    pub guidance: str,
+}
+
+pub const WC_GATEWAY_GUIDANCE: str = "Environment presence is redacted and advisory only. It does not prove authentication, routing, ownership, cache hits, trace delivery, or live service health."
+pub const WC_GATEWAY_NOT_RUN_DETAIL: str = "No connectivity preflight was run. Remote profiles are never contacted; local probing requires an explicit action."
+pub const WC_GATEWAY_REACHABLE_DETAIL: str = "Loopback TCP endpoint accepted a connection. This does not prove cache or provider health."
+pub const WC_GATEWAY_UNREACHABLE_DETAIL: str = "Loopback TCP endpoint did not accept a connection. No request content was sent."
+pub const WC_GATEWAY_NOT_ELIGIBLE_MISSING: str = "LITELLM_BASE_URL is not present."
+pub const WC_GATEWAY_NOT_ELIGIBLE_BAD: str = "LITELLM_BASE_URL is not a localhost host:port value."
+pub const WC_GATEWAY_NOT_ELIGIBLE_REMOTE: str = "Only loopback endpoints can be preflighted. Remote gateways are never contacted."
+pub const WC_GATEWAY_UNKNOWN_PROFILE: str = "Unknown gateway profile."
+
+fn wc_spec(label: str, name: str) -> WcEnvSpec {
+    WcEnvSpec { label: label.clone(), environment_variable: name.clone() }
+}
+
+pub fn wc_gateway_profile_contract(profile_id: str) -> Option<WcGatewayContract> {
+    if profile_id == "litellm-local-cache" {
+        let cfg: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cfg.push(wc_spec("Local proxy URL", "LITELLM_BASE_URL"))
+        let cred: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cred.push(wc_spec("LiteLLM API key", "LITELLM_API_KEY"))
+        return .Some(WcGatewayContract { configuration: cfg, credentials: cred })
+    }
+    if profile_id == "langfuse-export" {
+        let cfg: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cfg.push(wc_spec("Self-hosted endpoint", "LANGFUSE_HOST"))
+        let cred: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cred.push(wc_spec("Public key", "LANGFUSE_PUBLIC_KEY"))
+        cred.push(wc_spec("Secret key", "LANGFUSE_SECRET_KEY"))
+        return .Some(WcGatewayContract { configuration: cfg, credentials: cred })
+    }
+    if profile_id == "cloudflare-ai-gateway" {
+        let cfg: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cfg.push(wc_spec("Gateway URL", "CLOUDFLARE_AI_GATEWAY_BASE_URL"))
+        let cred: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cred.push(wc_spec("Gateway token", "CLOUDFLARE_AI_GATEWAY_TOKEN"))
+        return .Some(WcGatewayContract { configuration: cfg, credentials: cred })
+    }
+    if profile_id == "kong-enterprise-gateway" {
+        let cfg: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cfg.push(wc_spec("Gateway URL", "KONG_GATEWAY_BASE_URL"))
+        let cred: Vec<WcEnvSpec> = Vec.new<WcEnvSpec>()
+        cred.push(wc_spec("Gateway credential", "KONG_GATEWAY_TOKEN"))
+        return .Some(WcGatewayContract { configuration: cfg, credentials: cred })
+    }
+    .None
+}
+
+// Look up a variable in the supplied env map (first matching name wins).
+pub fn wc_env_lookup(env: Vec<WcEnvPair>, name: str) -> Option<str> {
+    loop (i: u64 = 0) {
+        if i >= env.len() { break .None }
+        if env[i].name == name { break .Some(env[i].value.clone()) }
+        continue(i + 1)
+    }
+}
+
+fn wc_env_presence(specs: Vec<WcEnvSpec>, env: Vec<WcEnvPair>) -> Vec<WcGatewayReadinessItem> {
+    let out: Vec<WcGatewayReadinessItem> = Vec.new<WcGatewayReadinessItem>()
+    loop (i: u64 = 0) {
+        if i >= specs.len() { break }
+        let s = specs[i]
+        let present = match wc_env_lookup(env.clone(), s.environment_variable) {
+            .Some(v) => v.len() > 0u64
+            .None => false
+        }
+        out.push(WcGatewayReadinessItem {
+            label: s.label.clone(),
+            environment_variable: s.environment_variable.clone(),
+            present: present,
+        })
+        continue(i + 1)
+    }
+    out
+}
+
+fn wc_trim(s: str) -> str {
+    s.trim().clone()
+}
+
+fn wc_is_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break false }
+        continue(i + 1)
+    }
+}
+
+fn wc_parse_port(s: str) -> Option<u64> {
+    if !wc_is_digits(s) { return .None }
+    let v = std.num.parse_u64(s) ?? 65_536u64
+    if v > 65_535u64 { return .None }
+    .Some(v)
+}
+
+fn wc_is_loopback_ipv4(host: str) -> Option<bool> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let ok = loop (i: u64 = 0) {
+        if i >= 4u64 { break true }
+        let p = parts[i]
+        if !wc_is_digits(p) { break false }
+        let n = std.num.parse_u64(p) ?? 256u64
+        if n > 255u64 { break false }
+        continue(i + 1)
+    }
+    if !ok { return .None }
+    let first = std.num.parse_u64(parts[0]) ?? 256u64
+    .Some(first == 127u64)
+}
+
+fn wc_is_ipv6_loopback(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    let h = lower.trim().clone()
+    if h == "::1" { return true }
+    // expanded forms 0:0:0:0:0:0:0:1 and ::0001
+    if h == "0:0:0:0:0:0:0:1" { return true }
+    if h == "::0001" { return true }
+    false
+}
+
+fn wc_is_hexish(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        let b = s.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lo = b >= 97u8 && b <= 102u8
+        let up = b >= 65u8 && b <= 70u8
+        if !digit && !lo && !up { break false }
+        continue(i + 1)
+    }
+}
+
+// Parse a SocketAddr-shaped authority ("ip:port" / "ip" / "[v6]:port" / "[v6]").
+// Returns (host, port, is_loopback) or None.
+fn wc_parse_socket(authority: str) -> Option<WcSocket> {
+    if authority.len() == 0u64 { return .None }
+    if authority.byte(0) == 91u8 {
+        // [v6] or [v6]:port
+        let close = match wc_find(authority.clone(), "]".clone()) {
+            .Some(i) => i
+            .None => return .None
+        }
+        let host = authority[1u64..close].clone()
+        let rest = authority[close + 1u64..authority.len()].clone()
+        if !wc_is_ipv6_syntax(host.clone()) { return .None }
+        let port: u64 = 80u64
+        if rest.len() > 0u64 {
+            if rest.byte(0) != 58u8 { return .None }
+            let p = wc_parse_port(rest[1u64..rest.len()].clone()) ?? 65_536u64
+            if p > 65_535u64 { return .None }
+            port = p
+        }
+        return .Some(WcSocket { host: host.clone(), port: port, loopback: wc_is_ipv6_loopback(host) })
+    }
+    // IPv4:port or IPv4
+    let colon = wc_find(authority.clone(), ":".clone())
+    match colon {
+        .Some(idx) => {
+            let host = authority[0u64..idx].clone()
+            let port_txt = authority[idx + 1u64..authority.len()].clone()
+            let lp = wc_is_loopback_ipv4(host.clone())
+            if lp is .None { return .None }
+            let port = wc_parse_port(port_txt) ?? 65_536u64
+            if port > 65_535u64 { return .None }
+            .Some(WcSocket { host: host, port: port, loopback: lp ?? false })
+        }
+        .None => {
+            let lp = wc_is_loopback_ipv4(authority)
+            if lp is .None { return .None }
+            .Some(WcSocket { host: authority.clone(), port: 80u64, loopback: lp ?? false })
+        }
+    }
+}
+
+pub struct WcSocket {
+    pub host: str,
+    pub port: u64,
+    pub loopback: bool,
+}
+
+fn wc_is_ipv6_syntax(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    let h = lower.trim().clone()
+    if h == "::1" || h == "::" { return true }
+    // Non-bracketed parser: require colon and hex/colon/dot chars; full
+    // validation of IPv6 forms is approximated for loopback detection.
+    if !h.contains(":") { return false }
+    let parts = h.split(":")
+    if parts.len() < 3u64 && !h.contains("::") { return false }
+    loop (i: u64 = 0) {
+        if i >= h.len() { break true }
+        let b = h.byte(i)
+        if b == 58u8 { continue(i + 1) }
+        let digit = b >= 48u8 && b <= 57u8
+        let lo = b >= 97u8 && b <= 102u8
+        if !digit && !lo { break false }
+        continue(i + 1)
+    }
+}
+
+// Mirrors localhost_socket_from_env(), taking LITELLM_BASE_URL from env map.
+pub fn wc_gateway_localhost_socket(env: Vec<WcEnvPair>) -> Result<WcSocket, str> {
+    let raw = match wc_env_lookup(env, "LITELLM_BASE_URL") {
+        .Some(v) => v
+        .None => return .Err(WC_GATEWAY_NOT_ELIGIBLE_MISSING.clone())
+    }
+    let trimmed = wc_trim(raw)
+    let stripped = if trimmed.starts_with("http://") {
+        trimmed[7u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("https://") {
+        trimmed[8u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let authority = match wc_find(stripped.clone(), "/".clone()) {
+        .Some(i) => stripped[0u64..i].clone()
+        .None => stripped.clone()
+    }
+    match wc_parse_socket(authority) {
+        .Some(s) => {
+            if !s.loopback {
+                return .Err(WC_GATEWAY_NOT_ELIGIBLE_REMOTE.clone())
+            }
+            .Ok(s)
+        }
+        .None => .Err(WC_GATEWAY_NOT_ELIGIBLE_BAD.clone())
+    }
+}
+
+pub fn wc_gateway_readiness(
+    profile_id: str,
+    run_local_connectivity: bool,
+    probe_reachable: bool,
+    env: Vec<WcEnvPair>,
+) -> Result<WcGatewayReadinessReport, str> {
+    let contract = match wc_gateway_profile_contract(profile_id.clone()) {
+        .Some(c) => c
+        .None => return .Err(WC_GATEWAY_UNKNOWN_PROFILE.clone())
+    }
+    let should_probe = run_local_connectivity && profile_id == "litellm-local-cache"
+    let connectivity = if should_probe {
+        match wc_gateway_localhost_socket(env.clone()) {
+            .Ok(_) => {
+                if probe_reachable {
+                    WcGatewayConnectivity {
+                        attempted: true,
+                        status: "reachable".clone(),
+                        detail: WC_GATEWAY_REACHABLE_DETAIL.clone(),
+                    }
+                } else {
+                    WcGatewayConnectivity {
+                        attempted: true,
+                        status: "unreachable".clone(),
+                        detail: WC_GATEWAY_UNREACHABLE_DETAIL.clone(),
+                    }
+                }
+            }
+            .Err(detail) => WcGatewayConnectivity {
+                attempted: true,
+                status: "not-eligible".clone(),
+                detail: detail,
+            }
+        }
+    } else {
+        WcGatewayConnectivity {
+            attempted: false,
+            status: "not-run".clone(),
+            detail: WC_GATEWAY_NOT_RUN_DETAIL.clone(),
+        }
+    }
+    .Ok(WcGatewayReadinessReport {
+        profile_id: profile_id.clone(),
+        configuration: wc_env_presence(contract.configuration, env.clone()),
+        credentials: wc_env_presence(contract.credentials, env),
+        connectivity: connectivity,
+        live: false,
+        guidance: WC_GATEWAY_GUIDANCE.clone(),
+    })
+}
+
+// ---------------- JSON mapping ----------------
+
+fn wc_env_from_j(v: WcJ) -> Vec<WcEnvPair> {
+    let out: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+    match wc_as_members(v) {
+        .Some(members) => {
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                let key = members[i].key.clone()
+                let val = match wc_as_str(members[i].val.clone()) {
+                    .Some(s) => s
+                    .None => {
+                        match members[i].val.clone() {
+                            .Null => "".clone()
+                            .Bool(b) => if b { "true".clone() } else { "".clone() }
+                            .Num(t) => t
+                            _ => "".clone()
+                        }
+                    }
+                }
+                out.push(WcEnvPair { name: key, value: val })
+                continue(i + 1)
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+fn wc_rd_item_json(it: WcGatewayReadinessItem) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"label\":")
+    out.push_str(wc_encode_string(it.label))
+    out.push_str(",\"environmentVariable\":")
+    out.push_str(wc_encode_string(it.environment_variable))
+    out.push_str(",\"present\":${it.present}}")
+    wc_bt(out)
+}
+
+pub fn wc_gateway_report_json(r: WcGatewayReadinessReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"profileId\":")
+    out.push_str(wc_encode_string(r.profile_id))
+    out.push_str(",\"configuration\":[")
+    loop (i: u64 = 0) {
+        if i >= r.configuration.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_rd_item_json(r.configuration[i]))
+        continue(i + 1)
+    }
+    out.push_str("],\"credentials\":[")
+    loop (i: u64 = 0) {
+        if i >= r.credentials.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_rd_item_json(r.credentials[i]))
+        continue(i + 1)
+    }
+    out.push_str("],\"connectivity\":{\"attempted\":${r.connectivity.attempted},\"status\":")
+    out.push_str(wc_encode_string(r.connectivity.status))
+    out.push_str(",\"detail\":")
+    out.push_str(wc_encode_string(r.connectivity.detail))
+    out.push_str("},\"live\":${r.live},\"guidance\":")
+    out.push_str(wc_encode_string(r.guidance))
+    out.push_str("}")
+    wc_bt(out)
+}
+
+// Input JSON: {profileId, runLocalConnectivity?, probeReachable?, env:{...}}
+pub fn wc_gateway_eval_json_text(raw: str) -> Result<str, str> {
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return .Err("parsing gateway readiness input at ${at}")
+    }
+    let profile_id = wc_jstr_field(root.clone(), "profileId")
+    let run_local = wc_jbool_field(root.clone(), "runLocalConnectivity")
+    let probe_reachable = wc_jbool_field(root.clone(), "probeReachable")
+    let env = match wc_field_of(root.clone(), "env") {
+        .Some(v) => wc_env_from_j(v)
+        .None => Vec.new<WcEnvPair>()
+    }
+    match wc_gateway_readiness(profile_id, run_local, probe_reachable, env) {
+        .Ok(report) => .Ok(wc_gateway_report_json(report))
+        .Err(e) => .Err(e)
+    }
+}

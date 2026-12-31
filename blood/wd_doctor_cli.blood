@@ -1,0 +1,607 @@
+namespace switchboard
+
+// Doctor CLI input assembly from a target HOME + deterministic repair
+// plan/execution (dry-run/plan first), over the pure checks in wd_doctor.blood.
+
+pub fn wd_jget_str(v: WdJVal, key: str) -> Option<str> {
+    match wd_jget(v, key) {
+        .Some(x) => wd_jstr(x),
+        .None => .None,
+    }
+}
+
+pub fn wd_jget_bool(v: WdJVal, key: str) -> Option<bool> {
+    match wd_jget(v, key) {
+        .Some(x) => wd_jbool(x),
+        .None => .None,
+    }
+}
+
+pub fn wd_jget_u64(v: WdJVal, key: str) -> Option<u64> {
+    match wd_jget(v, key) {
+        .Some(x) => match x {
+            WdJVal.Num(t) => Option<u64>.Some(std.num.parse_u64(t.clone()) ?? 0u64),
+            _ => Option<u64>.None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn wd_jget_arr(v: WdJVal, key: str) -> Vec<WdJVal> {
+    match wd_jget(v, key) {
+        .Some(x) => wd_jarr(x),
+        .None => Vec.new<WdJVal>(),
+    }
+}
+
+pub fn wd_jget_strs(v: WdJVal, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let arr = wd_jget_arr(v, key)
+    let i: u64 = 0
+    loop {
+        if i >= arr.len() { break }
+        match wd_jstr(arr[i].clone()) {
+            .Some(s) => out.push(s),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_doctor_state_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "doctor-state.json".clone())
+}
+
+pub fn wd_setup_state_root() -> WdJVal needs { std.sys.Fs, std.sys.Env } {
+    let path = wd_setup_state_path()
+    if wd_path_exists(path.clone()) {
+        match wd_read_json(path) { .Some(v) => return v, .None => {} }
+    }
+    WdJVal.Obj(wd_setup_state_default_members())
+}
+
+pub fn wd_default_runtime() -> WdRuntime needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let headroom_dir = wd_joinp(wd_app_data_dir(), "headroom".clone())
+    let installed = wd_is_dir(headroom_dir.clone())
+    let rtk_bin = wd_joinp(wd_joinp(headroom_dir, "bin".clone()), "rtk".clone())
+    let rtk_installed = wd_path_exists(rtk_bin)
+    let state = wd_setup_state_root()
+    let rtk_disabled = wd_jget_bool(state, "rtkDisabled".clone()) ?? false
+    // PATH export + hook evidence from shell/Claude settings.
+    let path_configured = false
+    let shells = wd_all_shell_names()
+    let home = wd_home_dir()
+    let i: u64 = 0
+    loop {
+        if i >= shells.len() { break }
+        let p = wd_joinp(home.clone(), shells[i].clone())
+        if wd_marker_block_contains_text(p, "managed_rtk".clone(), "export PATH=".clone()) { path_configured = true }
+        i += 1
+    }
+    let hook_file = wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "hooks".clone()), "headroom-rtk-rewrite.sh".clone())
+    let settings = wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "settings.json".clone())
+    let hook_configured = false
+    if wd_path_exists(hook_file) {
+        let raw = wd_read_text(settings) ?? ""
+        if wd_contains(raw, "headroom-rtk-rewrite.sh".clone()) { hook_configured = true }
+    }
+    WdRuntime {
+        installed: installed,
+        running: false,
+        paused: false,
+        auto_paused: false,
+        proxy_reachable: false,
+        proxy_bind_address: "127.0.0.1:6767".clone(),
+        proxy_auth_status: "loopback_validated_unauthenticated".clone(),
+        kompress_enabled: Option<bool>.None,
+        startup_error: Option<str>.None,
+        startup_error_hint: Option<str>.None,
+        repo_memory_mcp_configured: Option<bool>.None,
+        repo_memory_mcp_error: Option<str>.None,
+        repo_memory_mcp_supervision_status: "unknown".clone(),
+        rtk_installed: rtk_installed,
+        rtk_enabled: rtk_installed && !rtk_disabled,
+        rtk_path_configured: path_configured,
+        rtk_hook_configured: hook_configured,
+    }
+}
+
+pub fn wd_connector_specs() -> Vec<(str, str, str)> {
+    let v: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
+    v.push(("claude_code".clone(), "Claude Code".clone(), "managed".clone()))
+    v.push(("codex".clone(), "Codex".clone(), "managed".clone()))
+    v.push(("gemini_cli".clone(), "Gemini CLI".clone(), "managed".clone()))
+    v.push(("opencode".clone(), "OpenCode".clone(), "managed".clone()))
+    v.push(("cursor".clone(), "Cursor".clone(), "planned".clone()))
+    v.push(("grok_cli".clone(), "Grok / xAI CLI".clone(), "managed".clone()))
+    v.push(("aider".clone(), "Aider".clone(), "managed".clone()))
+    v.push(("continue".clone(), "Continue".clone(), "managed".clone()))
+    v.push(("goose".clone(), "Goose".clone(), "managed".clone()))
+    v.push(("qwen_code".clone(), "Qwen Code".clone(), "managed".clone()))
+    v.push(("amazon_q".clone(), "Amazon Q Developer CLI".clone(), "managed".clone()))
+    v.push(("windsurf".clone(), "Windsurf".clone(), "managed".clone()))
+    v.push(("zed_ai".clone(), "Zed AI".clone(), "managed".clone()))
+    v
+}
+
+pub fn wd_client_config_exists(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if id == "claude_code" { return wd_path_exists(wd_claude_settings_path()) }
+    if id == "codex" { return wd_path_exists(wd_codex_config_path()) }
+    if id == "gemini_cli" { return wd_path_exists(wd_joinp(wd_home_dir(), ".gemini".clone())) || wd_path_exists(wd_joinp(wd_joinp(wd_home_dir(), ".config".clone()), "gemini".clone())) }
+    if id == "opencode" { return wd_path_exists(wd_opencode_config_path()) }
+    if id == "cursor" { return wd_path_exists(wd_joinp(wd_joinp(wd_home_dir(), ".config".clone()), "Cursor".clone())) }
+    if id == "grok_cli" { return wd_path_exists(wd_grok_config_path()) }
+    if id == "aider" { return wd_path_exists(wd_aider_config_path()) }
+    if id == "continue" { return wd_path_exists(wd_continue_config_path()) }
+    if id == "goose" { return wd_path_exists(wd_goose_config_path()) }
+    if id == "qwen_code" { return wd_path_exists(wd_joinp(wd_home_dir(), ".qwen".clone())) }
+    if id == "amazon_q" { return wd_path_exists(wd_joinp(wd_joinp(wd_home_dir(), ".aws".clone()), "amazonq".clone())) }
+    if id == "windsurf" { return wd_path_exists(wd_windsurf_config_path()) }
+    if id == "zed_ai" { return wd_path_exists(wd_zed_config_path()) }
+    false
+}
+
+pub fn wd_default_connectors() -> Vec<WdConnector> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let out: Vec<WdConnector> = Vec.new<WdConnector>()
+    let state = wd_setup_state_root()
+    let specs = wd_connector_specs()
+    let i: u64 = 0
+    loop {
+        if i >= specs.len() { break }
+        let id = specs[i].0.clone()
+        let name = specs[i].1.clone()
+        let support = specs[i].2.clone()
+        let setup_id = wd_normalized_setup_id(id.clone())
+        let configured = match wd_setup_state_get_str(state.clone(), "configuredClients".clone(), setup_id.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        let installed = wd_client_config_exists(id.clone())
+        let enabled = configured
+        let verified = enabled && installed
+        let sources: Vec<str> = Vec.new<str>()
+        sources.push("detected".clone())
+        let ev: Vec<str> = Vec.new<str>()
+        let locs: Vec<str> = Vec.new<str>()
+        let gates: Vec<str> = Vec.new<str>()
+        let manual: Vec<str> = Vec.new<str>()
+        let steps: Vec<str> = Vec.new<str>()
+        if support == "planned" && installed {
+            steps.push("Detect config surface".clone())
+            steps.push("Show dry-run diff".clone())
+            steps.push("Create backup".clone())
+        }
+        out.push(WdConnector {
+            client_id: id, name: name, support_status: support, installed: installed, enabled: enabled, verified: verified,
+            detection_sources: sources, detection_evidence: ev, config_locations: locs, automation_gates: gates, manual_workflow: manual,
+            config_creation_steps: steps,
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn wd_default_tools() -> Vec<WdTool> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<WdTool> = Vec.new<WdTool>()
+    let tools_dir = wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone())
+    let caveman_receipt = wd_path_exists(wd_joinp(tools_dir.clone(), "caveman.json".clone()))
+    out.push(WdTool { id: "caveman".clone(), enabled: true, healthy: caveman_receipt })
+    let ponytail_receipt = wd_path_exists(wd_joinp(tools_dir.clone(), "ponytail.json".clone()))
+    out.push(WdTool { id: "ponytail".clone(), enabled: true, healthy: ponytail_receipt })
+    out
+}
+
+pub fn wd_caveman_receipt_level() -> str needs { std.sys.Env, std.sys.Fs } {
+    let p = wd_joinp(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()), "caveman.json".clone())
+    match wd_read_json(p) {
+        .Some(v) => match wd_jget_str(v, "level".clone()) { .Some(l) => l, .None => "scoped".clone() },
+        .None => "scoped".clone(),
+    }
+}
+
+pub fn wd_load_repo_summary() -> (Option<WdRepoSummary>, bool) needs { std.sys.Env, std.sys.Fs } {
+    let p = wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "repo-intelligence-latest.json".clone())
+    if !wd_path_exists(p.clone()) { return (Option<WdRepoSummary>.None, false) }
+    let root = match wd_read_json(p) { .Some(v) => v, .None => return (Option<WdRepoSummary>.None, true) }
+    let repo_root = wd_jget_str(root.clone(), "repoRoot".clone()) ?? "".clone()
+    let indexed_at = wd_jget_str(root.clone(), "indexedAt".clone()) ?? "".clone()
+    if repo_root.len() == 0u64 { return (Option<WdRepoSummary>.None, true) }
+    let idx_ver = wd_jget_str(root.clone(), "indexerVersion".clone())
+    let meta_opt: Option<WdIndexMeta> = match wd_jget(root, "indexMetadata".clone()) {
+        .Some(WdJVal.Null) => Option<WdIndexMeta>.None,
+        .Some(m) => {
+            let fps: Vec<str> = Vec.new<str>()
+            let arr = wd_jget_arr(m.clone(), "fileFingerprints".clone())
+            let i: u64 = 0
+            loop {
+                if i >= arr.len() { break }
+                match wd_jget_str(arr[i].clone(), "path".clone()) {
+                    .Some(pth) => fps.push(pth),
+                    .None => {}
+                }
+                i += 1
+            }
+            let cache_state = wd_jget_str(m.clone(), "cacheState".clone()) ?? "new".clone()
+            let parser_version = wd_jget_str(m, "parserVersion".clone()) ?? "".clone()
+            Option<WdIndexMeta>.Some(WdIndexMeta { file_fingerprints: fps, cache_state: cache_state, parser_version: parser_version })
+        }
+        .None => Option<WdIndexMeta>.None,
+    }
+    (Option<WdRepoSummary>.Some(WdRepoSummary { repo_root: repo_root, indexed_at: indexed_at, indexer_version: idx_ver, index_metadata: meta_opt }), false)
+}
+
+pub fn wd_apply_runtime_json(mut rt: WdRuntime, j: WdJVal) -> WdRuntime {
+    if wd_jget_bool(j.clone(), "installed".clone()) is .Some(b) { rt.installed = b }
+    if wd_jget_bool(j.clone(), "running".clone()) is .Some(b) { rt.running = b }
+    if wd_jget_bool(j.clone(), "paused".clone()) is .Some(b) { rt.paused = b }
+    if wd_jget_bool(j.clone(), "autoPaused".clone()) is .Some(b) { rt.auto_paused = b }
+    if wd_jget_bool(j.clone(), "proxyReachable".clone()) is .Some(b) { rt.proxy_reachable = b }
+    if wd_jget_str(j.clone(), "proxyBindAddress".clone()) is .Some(s) { rt.proxy_bind_address = s }
+    if wd_jget_str(j.clone(), "proxyAuthStatus".clone()) is .Some(s) { rt.proxy_auth_status = s }
+    if wd_jget_bool(j.clone(), "kompressEnabled".clone()) is .Some(b) { rt.kompress_enabled = Option<bool>.Some(b) }
+    if wd_jget_str(j.clone(), "startupError".clone()) is .Some(s) { rt.startup_error = Option<str>.Some(s) }
+    if wd_jget_str(j.clone(), "startupErrorHint".clone()) is .Some(s) { rt.startup_error_hint = Option<str>.Some(s) }
+    if wd_jget_bool(j.clone(), "repoMemoryMcpConfigured".clone()) is .Some(b) { rt.repo_memory_mcp_configured = Option<bool>.Some(b) }
+    if wd_jget_str(j.clone(), "repoMemoryMcpError".clone()) is .Some(s) { rt.repo_memory_mcp_error = Option<str>.Some(s) }
+    if wd_jget_str(j.clone(), "repoMemoryMcpSupervisionStatus".clone()) is .Some(s) { rt.repo_memory_mcp_supervision_status = s }
+    if wd_jget_bool(j.clone(), "rtkInstalled".clone()) is .Some(b) { rt.rtk_installed = b }
+    if wd_jget_bool(j.clone(), "rtkEnabled".clone()) is .Some(b) { rt.rtk_enabled = b }
+    if wd_jget_bool(j.clone(), "rtkPathConfigured".clone()) is .Some(b) { rt.rtk_path_configured = b }
+    if wd_jget_bool(j.clone(), "rtkHookConfigured".clone()) is .Some(b) { rt.rtk_hook_configured = b }
+    rt.clone()
+}
+
+pub fn wd_connector_from_json(j: WdJVal) -> WdConnector {
+    WdConnector {
+        client_id: wd_jget_str(j.clone(), "clientId".clone()) ?? "".clone(),
+        name: wd_jget_str(j.clone(), "name".clone()) ?? "".clone(),
+        support_status: wd_jget_str(j.clone(), "supportStatus".clone()) ?? "managed".clone(),
+        installed: wd_jget_bool(j.clone(), "installed".clone()) ?? false,
+        enabled: wd_jget_bool(j.clone(), "enabled".clone()) ?? false,
+        verified: wd_jget_bool(j.clone(), "verified".clone()) ?? false,
+        detection_sources: wd_jget_strs(j.clone(), "detectionSources".clone()),
+        detection_evidence: wd_jget_strs(j.clone(), "detectionEvidence".clone()),
+        config_locations: wd_jget_strs(j.clone(), "configLocations".clone()),
+        automation_gates: wd_jget_strs(j.clone(), "automationGates".clone()),
+        manual_workflow: wd_jget_strs(j.clone(), "manualWorkflow".clone()),
+        config_creation_steps: wd_jget_strs(j, "configCreationSteps".clone()),
+    }
+}
+
+pub fn wd_upstream_from_json(j: WdJVal) -> Option<WdUpstreamIssue> {
+    let id = wd_jget_str(j.clone(), "id".clone()) ?? "".clone()
+    let body = wd_jget_str(j.clone(), "body".clone()) ?? "".clone()
+    if id.len() == 0u64 { return Option<WdUpstreamIssue>.None }
+    Option<WdUpstreamIssue>.Some(WdUpstreamIssue { id: id, title: wd_jget_str(j, "title".clone()) ?? "Provider upstream override is misconfigured".clone(), body: body })
+}
+
+pub fn wd_load_doctor_input() -> WdDoctorInput needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let rt = wd_default_runtime()
+    let connectors = wd_default_connectors()
+    let tools = wd_default_tools()
+    let input = WdDoctorInput {
+        runtime: rt.clone(),
+        codex_direct_bypass: false,
+        provider_auth_error: Option<str>.None,
+        semantic_cache_enabled: false,
+        connectors: connectors.clone(),
+        tools: tools.clone(),
+        caveman_receipt_exists: wd_path_exists(wd_joinp(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()), "caveman.json".clone())),
+        caveman_level: wd_caveman_receipt_level(),
+        caveman_guidance_matches: Option<bool>.None,
+        ponytail_receipt_exists: wd_path_exists(wd_ponytail_receipt_path()),
+        ponytail_hosts: Vec.new<str>(),
+        desired_mode: Option<WdMode>.None,
+        retagging_enabled: false,
+        codex_provider_block_matches: false,
+        repo_summary: Option<WdRepoSummary>.None,
+        repo_corrupt: false,
+        upstream_issue: Option<WdUpstreamIssue>.None,
+        byok_issue: Option<WdUpstreamIssue>.None,
+    };
+    // default repo summary + codex provider marker
+    let repo = wd_load_repo_summary()
+    input.repo_summary = repo.0
+    input.repo_corrupt = repo.1
+    input.codex_provider_block_matches = wd_codex_matches(wd_codex_config_path())
+    // desired mode from setup state
+    let setup = wd_setup_state_root()
+    match wd_jget_str(setup.clone(), "switchboardMode".clone()) {
+        .Some(m) => { input.desired_mode = wd_mode_parse(wd_ascii_lower(m)) }
+        .None => {}
+    }
+    // guidance matches computed from files (approximate: caveman block contains level heading)
+    // Optional deterministic snapshot overrides at <app-data>/config/doctor-state.json
+    let sp = wd_doctor_state_path()
+    if wd_path_exists(sp.clone()) {
+        match wd_read_json(sp) {
+            .Some(j) => {
+                if wd_jget(j.clone(), "runtime".clone()) is .Some(rj) {
+                    let rtbase = input.runtime.clone()
+                    input.runtime = wd_apply_runtime_json(mut rtbase, rj)
+                }
+                if wd_jget_str(j.clone(), "codexDirectBypass".clone()) is .Some(_) {
+                    input.codex_direct_bypass = wd_jget_bool(j.clone(), "codexDirectBypass".clone()) ?? false
+                }
+                if wd_jget_str(j.clone(), "providerAuthError".clone()) is .Some(s) { input.provider_auth_error = Option<str>.Some(s) }
+                if wd_jget_bool(j.clone(), "semanticCacheEnabled".clone()) is .Some(b) { input.semantic_cache_enabled = b }
+                if wd_jget_bool(j.clone(), "cavemanReceiptExists".clone()) is .Some(b) { input.caveman_receipt_exists = b }
+                if wd_jget_str(j.clone(), "cavemanLevel".clone()) is .Some(s) { input.caveman_level = s }
+                if wd_jget_bool(j.clone(), "cavemanGuidanceMatches".clone()) is .Some(b) { input.caveman_guidance_matches = Option<bool>.Some(b) }
+                if wd_jget_bool(j.clone(), "ponytailReceiptExists".clone()) is .Some(b) { input.ponytail_receipt_exists = b }
+                if wd_jget_str(j.clone(), "desiredMode".clone()) is .Some(s) { input.desired_mode = wd_mode_parse(wd_ascii_lower(s)) }
+                if wd_jget_bool(j.clone(), "retaggingEnabled".clone()) is .Some(b) { input.retagging_enabled = b }
+                if wd_jget_bool(j.clone(), "codexProviderBlockMatches".clone()) is .Some(b) { input.codex_provider_block_matches = b }
+                if wd_jget_bool(j.clone(), "repoCorrupt".clone()) is .Some(b) { input.repo_corrupt = b }
+                if wd_jget_arr(j.clone(), "connectors".clone()).len() > 0u64 {
+                    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+                    let arr = wd_jget_arr(j.clone(), "connectors".clone())
+                    let i: u64 = 0
+                    loop {
+                        if i >= arr.len() { break }
+                        cs.push(wd_connector_from_json(arr[i].clone()))
+                        i += 1
+                    }
+                    input.connectors = cs
+                }
+                if wd_jget_arr(j.clone(), "tools".clone()).len() > 0u64 {
+                    let ts: Vec<WdTool> = Vec.new<WdTool>()
+                    let arr = wd_jget_arr(j.clone(), "tools".clone())
+                    let i: u64 = 0
+                    loop {
+                        if i >= arr.len() { break }
+                        let tj = arr[i].clone()
+                        ts.push(WdTool { id: wd_jget_str(tj.clone(), "id".clone()) ?? "".clone(), enabled: wd_jget_bool(tj.clone(), "enabled".clone()) ?? true, healthy: wd_jget_bool(tj, "healthy".clone()) ?? false })
+                        i += 1
+                    }
+                    input.tools = ts
+                }
+                match wd_jget(j.clone(), "upstreamIssue".clone()) {
+                    .Some(u) => { input.upstream_issue = wd_upstream_from_json(u) }
+                    .None => {}
+                }
+                match wd_jget(j, "byokIssue".clone()) {
+                    .Some(u) => { input.byok_issue = wd_upstream_from_json(u) }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    input
+}
+
+// ---- repair plan / execution ----
+
+pub fn wd_repair_plan(report: WdReport) -> Vec<str> {
+    wd_normalized_repair_all_actions(report)
+}
+
+pub fn wd_repair_plan_json(actions: Vec<str>, report: WdReport) -> str {
+    let obj: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut obj, "dryRun", WdJVal.Bool(true))
+    wd_jm_push(mut obj, "status", WdJVal.Str(wd_severity_snake(report.status)))
+    wd_jm_push(mut obj, "actions", wd_jstrs(actions.clone()))
+    wd_jm_push(mut obj, "executableActions", wd_jstrs(wd_repair_executable_actions(actions.clone())))
+    wd_jm_push(mut obj, "deferredActions", wd_jstrs(wd_repair_deferred_actions(actions)))
+    wd_jpretty(WdJVal.Obj(obj))
+}
+
+pub fn wd_repair_action_is_executable(action: str) -> bool {
+    if action == "clear_repo_intelligence_index" { return true }
+    if action == "reset_codex_bypass" { return true }
+    if action == "enable_semantic_cache" { return true }
+    if action == "repair_rtk_integrations" { return true }
+    if action == "repair_caveman_guidance" { return true }
+    false
+}
+
+pub fn wd_repair_executable_actions(actions: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= actions.len() { break }
+        if wd_repair_action_is_executable(actions[i].clone()) { out.push(actions[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_repair_deferred_actions(actions: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= actions.len() { break }
+        if !wd_repair_action_is_executable(actions[i].clone()) { out.push(actions[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_rtk_hook_body(rtk_path: str, python_path: str) -> str {
+    let rtk = wd_shell_quote(rtk_path)
+    let python = wd_shell_quote(python_path)
+    "#!/usr/bin/env bash\nset -euo pipefail\n\nHEADROOM_RTK=\"${rtk}\"\nHEADROOM_PYTHON=\"${python}\"\n\nif [ ! -x \"$$HEADROOM_RTK\" ] || [ ! -x \"$$HEADROOM_PYTHON\" ]; then\n  exit 0\nfi\n\nINPUT=\"$$(cat)\"\nif [ -z \"$$INPUT\" ]; then\n  exit 0\nfi\n\nCMD=\"$$(\"$$HEADROOM_PYTHON\" -c 'import json, sys; data = json.load(sys.stdin); cmd = data.get(\"tool_input\", {}).get(\"command\", \"\"); print(cmd if isinstance(cmd, str) else \"\")' <<<\"$$INPUT\" 2>/dev/null || true)\"\nif [ -z \"$$CMD\" ]; then\n  exit 0\nfi\n\nREWRITTEN=\"$$(\"$$HEADROOM_RTK\" rewrite \"$$CMD\" 2>/dev/null || true)\"\nif [ -z \"$$REWRITTEN\" ] || [ \"$$CMD\" = \"$$REWRITTEN\" ]; then\n  exit 0\nfi\n\nif [ \"$${REWRITTEN%% *}\" = \"rtk\" ]; then\n  REWRITTEN=\"$$HEADROOM_RTK$${REWRITTEN#rtk}\"\nfi\n\nFIRST_TOKEN=\"$${REWRITTEN%% *}\"\ncase \"$$FIRST_TOKEN\" in\n  /*)\n    [ -x \"$$FIRST_TOKEN\" ] || exit 0\n    ;;\n  *)\n    command -v \"$$FIRST_TOKEN\" >/dev/null 2>&1 || exit 0\n    ;;\nesac\n\nHEADROOM_RTK_REWRITTEN=\"$$REWRITTEN\" \"$$HEADROOM_PYTHON\" -c 'import json, os, sys; data = json.load(sys.stdin); tool_input = data.get(\"tool_input\"); \nif not isinstance(tool_input, dict):\n    sys.exit(0)\nupdated = dict(tool_input)\nupdated[\"command\"] = os.environ[\"HEADROOM_RTK_REWRITTEN\"]\njson.dump({\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"permissionDecisionReason\": \"Headroom RTK auto-rewrite\", \"updatedInput\": updated}}, sys.stdout)' <<<\"$$INPUT\" 2>/dev/null || exit 0\n"
+}
+
+pub fn wd_caveman_nudge(level: str) -> str {
+    if level == "aggressive" {
+        return "## Terse output (Switchboard Caveman, aggressive)\nDefault to terse output everywhere. Lead with the answer or result; cut\npreamble, restated questions, and summaries of what you just did. Prefer\nfragments and short synonyms. Still include any legal, safety, or\ndebugging detail the task actually requires -- brevity never overrides\ncorrectness or required disclosure.".clone()
+    }
+    if level == "compact_chinese" {
+        return "## Terse output (Switchboard Caveman, compact Chinese experimental)\nUse compact Chinese only for private internal planning notes, scratch\nhandoffs, and hidden working prompts when that reduces tokens. Keep all\nuser-visible replies, commit messages, PR notes, legal, safety,\ndebugging, and release-readiness content in the user's requested\nlanguage with complete required detail. Never translate code, commands,\nfile paths, identifiers, error text, secrets, citations, or quoted\nsource material. If compact Chinese could make verification ambiguous,\nuse terse English instead.".clone()
+    }
+    "## Terse output (Switchboard Caveman, scoped)\nFor command summaries, PR notes, and handoffs, keep output terse: lead\nwith the result and drop preamble and self-summaries. Do NOT shorten\nlegal, safety, or debugging content -- keep those complete even when the\nsurrounding prose is terse.".clone()
+}
+
+pub fn wd_repair_clear_repo_index() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let p = wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "repo-intelligence-latest.json".clone())
+    if wd_path_exists(p.clone()) {
+        if !wd_remove_file(p.clone()) { return Option<str>.Some("failed to clear repo intelligence index".clone()) }
+    }
+    if wd_path_exists(p) { return Option<str>.Some("Repo Intelligence summary is still present after cleanup.".clone()) }
+    Option<str>.None
+}
+
+pub fn wd_repair_reset_codex_bypass() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let sp = wd_doctor_state_path()
+    if !wd_path_exists(sp.clone()) { return Option<str>.None }
+    match wd_read_json(sp.clone()) {
+        .Some(j) => {
+            let out = wd_jset(j, "codexDirectBypass".clone(), WdJVal.Bool(false))
+            let _ = wd_write_text(sp, "${wd_jpretty(out)}\n")
+        }
+        .None => {}
+    }
+    Option<str>.None
+}
+
+pub fn wd_repair_enable_semantic_cache(mode: Option<WdMode>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match mode {
+        .Some(m) => {
+            if wd_mode_snake(m) == "off" || wd_mode_snake(m) == "rtk" {
+                return Option<str>.Some("Exact cache requires Full or Headroom mode; Off and RTK-only modes do not serve cached provider responses.".clone())
+            }
+        }
+        .None => {}
+    }
+    let p = wd_joinp(wd_app_data_dir(), "semantic-cache.json".clone())
+    match wd_path_parent(p.clone()) { .Some(d) => { let _ = wd_make_dir_all(d) }, .None => {} }
+    let out = "{\"version\":1,\"enabled\":true,\"semantic_v2_enabled\":false}\n"
+    let _ = wd_write_text(p, out.clone());
+    Option<str>.None
+}
+
+pub fn wd_repair_rtk_integrations() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wd_state_set_rtk_disabled(false)
+    let headroom = wd_joinp(wd_app_data_dir(), "headroom".clone())
+    let rtk_bin = wd_joinp(headroom.clone(), "bin/rtk".clone())
+    let rtk_dir = match wd_path_parent(rtk_bin.clone()) { .Some(d) => d, .None => headroom.clone() }
+    let block_body = "export PATH=\"${wd_shell_quote(rtk_dir)}:$$PATH\""
+    let shells = wd_all_shell_names()
+    let home = wd_home_dir()
+    let i: u64 = 0
+    loop {
+        if i >= shells.len() { break }
+        let p = wd_joinp(home.clone(), shells[i].clone())
+        let _ = wd_upsert_managed_block(p, "managed_rtk".clone(), block_body.clone())
+        i += 1
+    }
+    // Hook script + Claude settings hook.
+    let hook_path = wd_headroom_rtk_hook_path()
+    let py = wd_joinp(wd_joinp(wd_joinp(wd_joinp(headroom, "runtime".clone()), "venv".clone()), "bin".clone()), "python3".clone())
+    let body = wd_rtk_hook_body(rtk_bin, py)
+    let _ = wd_write_file_if_changed(hook_path.clone(), body)
+    let settings = wd_claude_settings_path()
+    let root = if wd_path_exists(settings.clone()) {
+        match wd_read_json(settings.clone()) { .Some(v) => v, .None => WdJVal.Obj(Vec.new<WdJMember>()) }
+    } else { WdJVal.Obj(Vec.new<WdJMember>()) }
+    if !wd_hook_present(root.clone(), "headroom-rtk-rewrite.sh".clone()) {
+        root = wd_settings_add_hook(root, "Bash".clone(), hook_path)
+        match wd_path_parent(settings.clone()) { .Some(d) => { let _ = wd_make_dir_all(d) }, .None => {} }
+        let _ = wd_write_text(settings, wd_jpretty(root))
+    }
+    Option<str>.None
+}
+
+pub fn wd_hook_present(root: WdJVal, fragment: str) -> bool {
+    let hooks = match wd_jget(root, "hooks".clone()) { .Some(v) => v, .None => return false }
+    let ptu = match wd_jget(hooks, "PreToolUse".clone()) { .Some(v) => v, .None => return false }
+    let arr = wd_jarr(ptu)
+    let i: u64 = 0
+    loop {
+        if i >= arr.len() { break }
+        let entry = arr[i].clone()
+        let hs = wd_jget(entry, "hooks".clone())
+        match hs {
+            .Some(hv) => {
+                let harr = wd_jarr(hv)
+                let j: u64 = 0
+                loop {
+                    if j >= harr.len() { break }
+                    let cmd = wd_jget_str(harr[j].clone(), "command".clone()) ?? "".clone()
+                    if wd_contains(cmd, fragment.clone()) { return true }
+                    j += 1
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_settings_add_hook(root: WdJVal, matcher: str, hook_path: str) -> WdJVal {
+    let r = wd_jclone(root)
+    // ensure hooks object
+    let hooks = match wd_jget(r.clone(), "hooks".clone()) {
+        .Some(h) => { if wd_jis_obj(h.clone()) { h } else { WdJVal.Obj(Vec.new<WdJMember>()) } }
+        .None => WdJVal.Obj(Vec.new<WdJMember>()),
+    }
+    let ptu = match wd_jget(hooks.clone(), "PreToolUse".clone()) {
+        .Some(p) => { if wd_jis_arr(p.clone()) { p } else { WdJVal.Arr(Vec.new<WdJVal>()) } }
+        .None => WdJVal.Arr(Vec.new<WdJVal>()),
+    }
+    let kept: Vec<WdJVal> = Vec.new<WdJVal>()
+    let arr = wd_jarr(ptu)
+    let i: u64 = 0
+    loop {
+        if i >= arr.len() { break }
+        kept.push(wd_jclone(arr[i].clone()))
+        i += 1
+    }
+    let entry_ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut entry_ms, "matcher", WdJVal.Str(matcher.clone()))
+    let hook_ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut hook_ms, "type", WdJVal.Str("command".clone()))
+    wd_jm_push(mut hook_ms, "command", WdJVal.Str(hook_path.clone()))
+    let harr: Vec<WdJVal> = Vec.new<WdJVal>()
+    harr.push(WdJVal.Obj(hook_ms))
+    wd_jm_push(mut entry_ms, "hooks", WdJVal.Arr(harr))
+    kept.push(WdJVal.Obj(entry_ms))
+    let hooks2 = wd_jset(hooks, "PreToolUse".clone(), WdJVal.Arr(kept))
+    r = wd_jset(r, "hooks".clone(), hooks2)
+    r
+}
+
+pub fn wd_repair_caveman_guidance() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let tools_dir = wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone())
+    let receipt = wd_joinp(tools_dir.clone(), "caveman.json".clone())
+    let level = wd_caveman_receipt_level()
+    match wd_path_parent(receipt.clone()) { .Some(d) => { let _ = wd_make_dir_all(d) }, .None => {} }
+    let rm: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut rm, "version", WdJVal.Str("1".clone()))
+    wd_jm_push(mut rm, "enabled", WdJVal.Bool(true))
+    wd_jm_push(mut rm, "level", WdJVal.Str(level.clone()))
+    let _ = wd_write_text(receipt, wd_jpretty(WdJVal.Obj(rm)))
+    let body = wd_caveman_nudge(level)
+    let state = wd_setup_state_root()
+    let claude_on = match wd_setup_state_get_str(state.clone(), "configuredClients".clone(), "claude_code".clone()) { .Some(_) => true, .None => false }
+    let codex_on = match wd_setup_state_get_str(state, "configuredClients".clone(), "codex_cli".clone()) { .Some(_) => true, .None => false }
+    if claude_on {
+        let _ = wd_upsert_managed_block(wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "CLAUDE.md".clone()), "caveman".clone(), body.clone())
+    }
+    if codex_on {
+        let _ = wd_upsert_managed_block(wd_joinp(wd_codex_home(), "AGENTS.md".clone()), "caveman".clone(), body.clone())
+    }
+    Option<str>.None
+}
+
+pub fn wd_execute_repair_action(action: str, input: WdDoctorInput) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if action == "clear_repo_intelligence_index" { return wd_repair_clear_repo_index() }
+    if action == "reset_codex_bypass" { return wd_repair_reset_codex_bypass() }
+    if action == "enable_semantic_cache" { return wd_repair_enable_semantic_cache(input.desired_mode) }
+    if action == "repair_rtk_integrations" { return wd_repair_rtk_integrations() }
+    if action == "repair_caveman_guidance" { return wd_repair_caveman_guidance() }
+    Option<str>.None
+}
+
+pub fn wd_repair_result_json(executed: Vec<str>, failures: Vec<str>, deferred: Vec<str>) -> str {
+    let obj: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut obj, "dryRun", WdJVal.Bool(false))
+    wd_jm_push(mut obj, "executed", wd_jstrs(executed))
+    wd_jm_push(mut obj, "failures", wd_jstrs(failures))
+    wd_jm_push(mut obj, "deferred", wd_jstrs(deferred))
+    wd_jpretty(WdJVal.Obj(obj))
+}

@@ -1,0 +1,468 @@
+namespace switchboard
+
+// JSON access helpers over WeJVal.
+
+pub fn we_jfield(v: WeJVal, key: str) -> Option<WeJVal> {
+    match v {
+        .Obj(ms) => {
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break Option<WeJVal>.None }
+                if ms[i].key == key { break Option<WeJVal>.Some(we_jclone(ms[i].val)) }
+                continue(i + 1)
+            }
+        }
+        _ => Option<WeJVal>.None,
+    }
+}
+
+pub fn we_s(v: WeJVal, key: str) -> Option<str> {
+    match we_jfield(v, key) {
+        .Some(x) => match x { .Str(s) => Option<str>.Some(s.clone()), _ => Option<str>.None }
+        .None => Option<str>.None,
+    }
+}
+
+pub fn we_s_or(v: WeJVal, key: str, fb: str) -> str {
+    match we_s(v, key) { .Some(s) => s, .None => fb }
+}
+
+pub fn we_b(v: WeJVal, key: str, fb: bool) -> bool {
+    match we_jfield(v, key) {
+        .Some(x) => match x { .Bool(b) => b, _ => fb }
+        .None => fb,
+    }
+}
+
+pub fn we_ns(v: WeJVal, key: str) -> Option<str> {
+    match we_jfield(v, key) {
+        .Some(x) => match x { .Num(t) => Option<str>.Some(t.clone()), _ => Option<str>.None }
+        .None => Option<str>.None,
+    }
+}
+
+pub fn we_f(v: WeJVal, key: str) -> f64 {
+    match we_ns(v, key) {
+        .Some(t) => std.num.parse_f64(t) ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+pub fn we_f_or(v: WeJVal, key: str, fb: f64) -> f64 {
+    match we_ns(v, key) {
+        .Some(t) => std.num.parse_f64(t) ?? fb,
+        .None => fb,
+    }
+}
+
+pub fn we_opt_f(v: WeJVal, key: str) -> Option<f64> {
+    match we_jfield(v, key) {
+        .Some(.Null) => Option<f64>.None,
+        .Some(x) => match x { .Num(t) => Option<f64>.Some(std.num.parse_f64(t) ?? 0.0), _ => Option<f64>.None }
+        .None => Option<f64>.None,
+    }
+}
+
+pub fn we_u64(v: WeJVal, key: str) -> u64 {
+    match we_ns(v, key) {
+        .Some(t) => we_parse_u64(t),
+        .None => 0u64,
+    }
+}
+
+pub fn we_u64_or(v: WeJVal, key: str, fb: u64) -> u64 {
+    match we_ns(v, key) {
+        .Some(t) => we_parse_u64(t),
+        .None => fb,
+    }
+}
+
+pub fn we_i64(v: WeJVal, key: str) -> i64 {
+    match we_ns(v, key) {
+        .Some(t) => we_parse_i64_plain(t),
+        .None => 0i64,
+    }
+}
+
+pub fn we_arr(v: WeJVal, key: str) -> Vec<WeJVal> {
+    match we_jfield(v, key) {
+        .Some(.Arr(xs)) => xs,
+        _ => Vec.new<WeJVal>(),
+    }
+}
+
+pub fn we_arr_val(move v: WeJVal) -> Vec<WeJVal> {
+    match v { .Arr(xs) => xs, _ => Vec.new<WeJVal>() }
+}
+
+// parse unsigned integer from JSON number token, tolerating decimals/exponents by truncation
+pub fn we_parse_u64(t: str) -> u64 {
+    let n = t.len()
+    let neg = n > 0 && t.byte(0) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let v: u64 = 0u64
+    let i: u64 = start
+    loop {
+        if i >= n { break }
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10u64 + (b.to_u64() - 48u64)
+        i += 1
+    }
+    if neg { 0u64 - v } else { v }
+}
+
+pub fn we_parse_i64_plain(t: str) -> i64 {
+    let n = t.len()
+    let neg = n > 0 && t.byte(0) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let v: i64 = 0i64
+    let i: u64 = start
+    loop {
+        if i >= n { break }
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10i64 + (b.to_i64() - 48i64)
+        i += 1
+    }
+    if neg { 0i64 - v } else { v }
+}
+
+pub fn we_parse_f64_tok(t: str) -> f64 {
+    std.num.parse_f64(t) ?? 0.0
+}
+
+// ---------- float formatting (ryu-compatible for JSON, plus display helpers) ----------
+
+pub fn we_parse_i64_slice(s: str, start: u64, end: u64) -> i64 {
+    let neg: bool = false
+    let i: u64 = start
+    if i < end && s.byte(i) == 45u8 {
+        neg = true
+        i += 1
+    }
+    let v: i64 = 0
+    loop (k: u64 = i) {
+        if k >= end { break }
+        let b = s.byte(k)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10 + (b.to_i64() - 48)
+        continue(k + 1)
+    }
+    if neg { 0 - v } else { v }
+}
+
+pub fn we_format_f64(f: f64) -> str {
+    let bits = f.to_bits()
+    if (bits & 0x7FFFFFFFFFFFFFFF) == 0u64 {
+        if (bits >> 63) == 1u64 { return "-0.0" }
+        return "0.0"
+    }
+    let neg = bits >= 0x8000000000000000u64
+    let a: f64 = if neg { 0.0 - f } else { f }
+    let s = std.text.show(a)
+    let n = s.len()
+    let epos: u64 = n
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == 101u8 { epos = i; break }
+        continue(i + 1)
+    }
+    let mant = if epos < n { s[0..epos].clone() } else { s.clone() }
+    let eexp: i64 = if epos < n { we_parse_i64_slice(s, epos + 1, n) } else { 0i64 }
+    let db = std.bytes.Bytes.new()
+    let frac: u64 = 0
+    let seen_dot: bool = false
+    let mn = mant.len()
+    loop (i: u64 = 0) {
+        if i >= mn { break }
+        let b = mant.byte(i)
+        if b == 46u8 {
+            seen_dot = true
+        } else {
+            db.push_byte(b)
+            if seen_dot { frac += 1 }
+        }
+        continue(i + 1)
+    }
+    let digs = we_bt(db)
+    let dn = digs.len()
+    let a0 = loop (i: u64 = 0) {
+        if i >= dn { break dn }
+        if digs.byte(i) == 48u8 { continue(i + 1) }
+        break i
+    }
+    let a1 = loop (j: u64 = dn) {
+        if j <= a0 { break a0 }
+        if digs.byte(j - 1) == 48u8 { continue(j - 1) }
+        break j
+    }
+    let d = digs[a0..a1].clone()
+    let dlen = d.len()
+    let exp10: i64 = eexp - frac.to_i64() + (dn - a1).to_i64()
+    let kk: i64 = dlen.to_i64() + exp10
+    let out = std.bytes.Bytes.new()
+    if kk > 0 && kk <= 16 {
+        let kku = kk.to_u64()
+        if dlen <= kku {
+            out.push_str(d)
+            loop (i: u64 = dlen) {
+                if i >= kku { break }
+                out.push_byte(48u8)
+                continue(i + 1)
+            }
+            out.push_str(".0")
+        } else {
+            out.push_str(d[0..kku])
+            out.push_byte(46u8)
+            out.push_str(d[kku..dlen])
+        }
+    } else if kk > -5 && kk <= 0 {
+        out.push_str("0.")
+        let z = (0i64 - kk).to_u64()
+        loop (i: u64 = 0) {
+            if i >= z { break }
+            out.push_byte(48u8)
+            continue(i + 1)
+        }
+        out.push_str(d)
+    } else {
+        let ex = kk - 1
+        if dlen == 1 {
+            out.push_str(d)
+        } else {
+            out.push_str(d[0..1])
+            out.push_byte(46u8)
+            out.push_str(d[1..dlen])
+        }
+        out.push_byte(101u8)
+        if ex >= 0 {
+            out.push_byte(43u8)
+        }
+        out.push_str("${ex}")
+    }
+    let body = we_bt(out)
+    if neg { "-${body}" } else { body }
+}
+
+pub fn we_f64_round(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+// decimal fixed with `digits` fraction digits, half away from zero, no grouping
+pub fn we_fixed(x: f64, digits: u64) -> str {
+    let neg = x < 0.0
+    let a: f64 = if neg { 0.0 - x } else { x }
+    let scale: f64 = 1.0
+    let i: u64 = 0
+    loop {
+        if i >= digits { break }
+        scale = scale * 10.0
+        i += 1
+    }
+    let scaled = a * scale
+    let rounded = we_f64_round(scaled)
+    let s = "${rounded}"
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    if digits == 0 {
+        out.push_str(s)
+    } else {
+        if n <= digits {
+            out.push_str("0.")
+            let z = digits - n
+            loop (k: u64 = 0) {
+                if k >= z { break }
+                out.push_byte(48u8)
+                continue(k + 1)
+            }
+            out.push_str(s)
+        } else {
+            out.push_str(s[0..n - digits])
+            out.push_byte(46u8)
+            out.push_str(s[n - digits..n])
+        }
+    }
+    let body = we_bt(out)
+    if neg && rounded != 0i64 { "-${body}" } else { body }
+}
+
+// JS Intl maximumFractionDigits: 1 -- up to 1 digit, trimmed, no trailing .0
+pub fn we_trim_num(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return s.clone() }
+    let d: u64 = loop (i: u64 = 0) {
+        if i >= n { break n }
+        if s.byte(i) == 46u8 { break i }
+        continue(i + 1)
+    }
+    if d >= n { return s.clone() }
+    let end = loop (j: u64 = n) {
+        if j <= d + 1u64 { break d }
+        if s.byte(j - 1) == 48u8 { continue(j - 1) }
+        break j
+    }
+    s[0..end].clone()
+}
+
+pub fn we_group_digits(int_part: str) -> str {
+    let n = int_part.len()
+    if n <= 3u64 { return int_part.clone() }
+    let out = std.bytes.Bytes.new()
+    let first = n % 3u64
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let rem = n - i
+        if i > 0 && rem % 3u64 == 0u64 { out.push_byte(44u8) }
+        out.push_byte(int_part.byte(i))
+        i += 1
+    }
+    we_bt(out)
+}
+
+pub fn we_group_fixed(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return s.clone() }
+    let neg = s.byte(0) == 45u8
+    let body = if neg { s[1..n].clone() } else { s.clone() }
+    let dot: u64 = loop (i: u64 = 0) {
+        if i >= body.len() { break body.len() }
+        if body.byte(i) == 46u8 { break i }
+        continue(i + 1)
+    }
+    let int_part = body[0..dot].clone()
+    let rest = if dot < body.len() { body[dot..body.len()].clone() } else { "" }
+    let g = we_group_digits(int_part)
+    if neg { "-${g}${rest}" } else { "${g}${rest}" }
+}
+
+pub fn we_group_u64(v: u64) -> str {
+    we_group_digits("${v}")
+}
+
+// JS toFixed(digits) display string with grouping (Intl en-US currency/number)
+pub fn we_intl_fixed(x: f64, digits: u64) -> str {
+    we_group_fixed(we_fixed(x, digits))
+}
+
+// Intl maximumFractionDigits=1 formatting with grouping
+pub fn we_intl_max1(x: f64) -> str {
+    we_group_fixed(we_trim_num(we_fixed(x, 1)))
+}
+
+pub fn we_fmt_tokens(x: f64) -> str {
+    we_group_fixed("${we_f64_round(x)}")
+}
+
+// ---------- civil date helpers (UTC) ----------
+
+// days from civil (Howard Hinnant), input y-m-d
+pub fn we_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn we_civil_from_days(z: i64) -> (i64, i64, i64) {
+    let zz = z + 719468
+    let era = if zz >= 0 { zz / 146097 } else { (zz - 146096) / 146097 }
+    let doe = zz - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yy = y + (if m <= 2 { 1 } else { 0 })
+    (yy, m, d)
+}
+
+pub fn we_two_digit(v: i64) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+pub fn we_day_from_days(z: i64) -> str {
+    let (y, m, d) = we_civil_from_days(z)
+    "${y}-${we_two_digit(m)}-${we_two_digit(d)}"
+}
+
+pub fn we_days_from_key(key: str) -> i64 {
+    let n = key.len()
+    if n < 10 { return 0i64 }
+    let y = we_parse_i64_slice(key, 0, 4)
+    let m = we_parse_i64_slice(key, 5, 7)
+    let d = we_parse_i64_slice(key, 8, 10)
+    we_days_from_civil(y, m, d)
+}
+
+pub fn we_key_from_days(days: i64) -> str {
+    we_day_from_days(days)
+}
+
+// key +/- days
+pub fn we_add_days_key(key: str, delta: i64) -> str {
+    we_day_from_days(we_days_from_key(key) + delta)
+}
+
+// weekday from day key: 0=Monday .. 6=Sunday
+pub fn we_weekday_mon0_from_days(z: i64) -> i64 {
+    // 1970-01-01 was Thursday (index 3)
+    ((z + 3i64) % 7i64 + 7i64) % 7i64
+}
+
+pub fn we_most_recent_monday_key(key: str) -> str {
+    let z = we_days_from_key(key)
+    let past = we_weekday_mon0_from_days(z)
+    we_day_from_days(z - past)
+}
+
+// RFC3339-ish timestamp to epoch seconds (assumes Z or numeric offset; ignores subseconds)
+pub fn we_ts_secs(ts: str) -> i64 {
+    let n = ts.len()
+    if n < 19 { return 0i64 }
+    let y = we_parse_i64_slice(ts, 0, 4)
+    let mo = we_parse_i64_slice(ts, 5, 7)
+    let d = we_parse_i64_slice(ts, 8, 10)
+    let hh = we_parse_i64_slice(ts, 11, 13)
+    let mm = we_parse_i64_slice(ts, 14, 16)
+    let ss = we_parse_i64_slice(ts, 17, 19)
+    let days = we_days_from_civil(y, mo, d)
+    days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+}
+
+// day key from RFC3339 local time: UTC simplification (fixtures pass UTC timestamps)
+pub fn we_ts_day_key(ts: str) -> str {
+    let n = ts.len()
+    if n >= 10 { ts[0..10].clone() } else { ts.clone() }
+}
+
+// format epoch seconds as RFC3339 UTC ("YYYY-MM-DDTHH:MM:SSZ")
+pub fn we_ts_from_secs(secs: i64) -> str {
+    let days = secs / 86400i64
+    let rem = secs - days * 86400i64
+    let hh = rem / 3600i64
+    let mm = (rem - hh * 3600i64) / 60i64
+    let ss = rem - hh * 3600i64 - mm * 60i64
+    let day = we_day_from_days(days)
+    "${day}T${we_two_digit(hh)}:${we_two_digit(mm)}:${we_two_digit(ss)}Z"
+}
+
+// JS-style number string: integers without .0, otherwise ryu shortest
+pub fn we_js_num(v: f64) -> str {
+    let iv = v.to_i64()
+    if iv.to_f64() == v && iv > -1000000000000000i64 && iv < 1000000000000000i64 {
+        return "${iv}"
+    }
+    we_format_f64(v)
+}
+
+pub fn we_jnum(v: WeJVal, key: str) -> WeJVal {
+    WeJVal.Num(we_js_num(we_f(v, key)))
+}
+
+pub fn we_jnull() -> WeJVal { WeJVal.Null }
+pub fn we_js(s: str) -> WeJVal { WeJVal.Str(s.clone()) }

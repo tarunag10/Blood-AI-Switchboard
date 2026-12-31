@@ -1,0 +1,495 @@
+namespace switchboard
+
+// CLI entry for wave-b analytics/cache engines.
+// Commands:
+//   --print-token-xray [--input PATH]
+//   --semantic-cache-experiment FILE
+//   --exact-cache-inspect DB [--now SECS]
+//   --key-hash FILE
+
+fn wb_emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        std.sys.Stdio.write_out("\n")?
+        true
+    } catch {
+        e => false
+    }
+}
+
+fn wb_eprintln_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn wb_has_arg(a: Vec<str>, flag: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= a.len() { break false }
+        if a[i] == flag { break true }
+        continue(i + 1)
+    }
+}
+
+fn wb_arg_index(a: Vec<str>, flag: str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= a.len() { break std.u64.MAX }
+        if a[i] == flag { break i }
+        continue(i + 1)
+    }
+}
+
+fn wb_env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+fn wb_home_dir() -> str needs { std.sys.Env } {
+    match wb_env_opt("HOME") {
+        .Some(h) => { if h.len() > 0 { h } else { "/".clone() } }
+        .None => "/".clone(),
+    }
+}
+
+fn wb_data_local_dir() -> str needs { std.sys.Env } {
+    match wb_env_opt("XDG_DATA_HOME") {
+        .Some(x) => {
+            if x.len() > 0 && x.byte(0) == 47u8 { x } else { "${wb_home_dir()}/.local/share" }
+        }
+        .None => "${wb_home_dir()}/.local/share",
+    }
+}
+
+fn wb_app_data_dir() -> str needs { std.sys.Env } {
+    "${wb_data_local_dir()}/ai-switchboard"
+}
+
+fn wb_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { e => false }
+}
+
+fn wb_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { e => .None }
+}
+
+fn wb_jstr_opt(v: WbJ, key: str) -> Option<str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_str(x) {
+            .Some(s) => .Some("${s}")
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+fn wb_ju64_opt(v: WbJ, key: str) -> Option<u64> {
+    match wb_field_of(v, key) {
+        .Some(x) => wb_as_u64(x)
+        .None => .None
+    }
+}
+
+fn wb_jf64(v: WbJ, key: str) -> f64 {
+    match wb_field_of(v, key) {
+        .Some(.Num(t)) => std.num.parse_f64(t) ?? 0.0
+        _ => 0.0
+    }
+}
+
+fn wb_jarr_or_empty(v: WbJ, key: str) -> Vec<WbJ> {
+    match wb_field_of(v, key) {
+        .Some(x) => wb_as_items(x) ?? Vec.new<WbJ>()
+        .None => Vec.new<WbJ>()
+    }
+}
+
+fn wb_parse_usage_ev(v: WbJ) -> Result<WbUsageEvent, str> {
+    let id = wb_jstr_opt(v.clone(), "id") ?? ""
+    let ts_txt = wb_jstr_opt(v.clone(), "timestamp") ?? ""
+    let ts = match wb_parse_ts(ts_txt) {
+        .Some(t) => t
+        .None => return .Err("bad usage timestamp".clone())
+    }
+    let client = wb_jstr_opt(v.clone(), "client") ?? ""
+    let workspace = wb_jstr_opt(v.clone(), "workspace") ?? ""
+    let upstream = wb_jstr_opt(v.clone(), "upstreamTarget") ?? ""
+    let stage_saved: u64 = 0u64
+    let stages = wb_jarr_or_empty(v.clone(), "stages")
+    loop (i: u64 = 0) {
+        if i >= stages.len() { break }
+        let st = stages[i].clone()
+        match wb_ju64_opt(st, "estimatedTokensSaved") {
+            .Some(n) => stage_saved = stage_saved.saturating_add(n)
+            .None => ()
+        }
+        continue(i + 1)
+    }
+    let input_tokens = wb_ju64_opt(v.clone(), "estimatedInputTokens") ?? 0u64
+    let output_tokens = wb_ju64_opt(v.clone(), "estimatedOutputTokens") ?? 0u64
+    let outcome = wb_jstr_opt(v.clone(), "outcome") ?? "success"
+    .Ok(WbUsageEvent {
+        id: id, timestamp: ts, timestamp_text: wb_format_ts(ts),
+        client: client, workspace: workspace, upstream_target: upstream,
+        stage_saved: stage_saved, input_tokens: input_tokens,
+        output_tokens: output_tokens, outcome: outcome,
+    })
+}
+
+fn wb_parse_attr_ev(v: WbJ) -> Result<WbAttributionEvent, str> {
+    let id = wb_jstr_opt(v.clone(), "id") ?? ""
+    let obs_txt = wb_jstr_opt(v.clone(), "observedAt") ?? ""
+    let obs = match wb_parse_ts(obs_txt) {
+        .Some(t) => t
+        .None => return .Err("bad observedAt".clone())
+    }
+    let source = wb_jstr_opt(v.clone(), "source") ?? ""
+    let confidence = wb_jstr_opt(v.clone(), "confidence") ?? ""
+    let delta_tokens = wb_ju64_opt(v.clone(), "deltaTokensSaved") ?? 0u64
+    let delta_usd = wb_jf64(v.clone(), "deltaUsd")
+    let sent = wb_ju64_opt(v.clone(), "totalTokensSent") ?? 0u64
+    let request_delta = wb_ju64_opt(v.clone(), "requestDelta") ?? 0u64
+    let evidence: Vec<str> = Vec.new<str>()
+    let evs = wb_jarr_or_empty(v.clone(), "evidence")
+    loop (i: u64 = 0) {
+        if i >= evs.len() { break }
+        match wb_as_str(evs[i].clone()) {
+            .Some(s) => evidence.push("${s}")
+            .None => ()
+        }
+        continue(i + 1)
+    }
+    .Ok(WbAttributionEvent {
+        id: id, observed_at: obs, observed_text: wb_format_ts(obs),
+        source: source, confidence: confidence,
+        delta_tokens_saved: delta_tokens, delta_usd: delta_usd,
+        total_tokens_sent: sent, request_delta: request_delta,
+        evidence: evidence,
+    })
+}
+
+fn wb_parse_insight(v: WbJ) -> WbInsight {
+    WbInsight {
+        id: wb_jstr_opt(v.clone(), "id") ?? "",
+        severity: wb_jstr_opt(v.clone(), "severity") ?? "",
+        title: wb_jstr_opt(v.clone(), "title") ?? "",
+        evidence: wb_jstr_opt(v.clone(), "evidence") ?? "",
+    }
+}
+
+fn wb_parse_cache_ev(v: WbJ) -> Result<WbCacheEvidence, str> {
+    let obs_txt = wb_jstr_opt(v.clone(), "observedAt") ?? ""
+    let obs = match wb_parse_ts(obs_txt) {
+        .Some(t) => t
+        .None => return .Err("bad cacheMetrics observedAt".clone())
+    }
+    .Ok(WbCacheEvidence {
+        prompt_tokens: wb_ju64_opt(v.clone(), "promptTokens") ?? 0u64,
+        completion_tokens: wb_ju64_opt(v.clone(), "completionTokens") ?? 0u64,
+        cache_creation_tokens: wb_ju64_opt(v.clone(), "cacheCreationTokens") ?? 0u64,
+        cache_read_tokens: wb_ju64_opt(v.clone(), "cacheReadTokens") ?? 0u64,
+        observed_at: obs, observed_text: wb_format_ts(obs),
+    })
+}
+
+fn wb_parse_xray_input(root: WbJ, default_now: WbTs) -> Result<WbXrayInput, str> {
+    let now = match wb_jstr_opt(root.clone(), "now") {
+        .Some(t) => match wb_parse_ts(t) {
+            .Some(v) => v
+            .None => return .Err("bad now timestamp".clone())
+        }
+        .None => default_now
+    }
+    let usage: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    let uj = wb_jarr_or_empty(root.clone(), "usage")
+    loop (i: u64 = 0) {
+        if i >= uj.len() { break }
+        match wb_parse_usage_ev(uj[i].clone()) {
+            .Ok(u) => usage.push(u)
+            .Err(e) => return .Err(e)
+        }
+        continue(i + 1)
+    }
+    let attribution: Vec<WbAttributionEvent> = Vec.new<WbAttributionEvent>()
+    let aj = wb_jarr_or_empty(root.clone(), "attribution")
+    loop (i: u64 = 0) {
+        if i >= aj.len() { break }
+        match wb_parse_attr_ev(aj[i].clone()) {
+            .Ok(a) => attribution.push(a)
+            .Err(e) => return .Err(e)
+        }
+        continue(i + 1)
+    }
+    let insights: Vec<WbInsight> = Vec.new<WbInsight>()
+    let ij = wb_jarr_or_empty(root.clone(), "insights")
+    loop (i: u64 = 0) {
+        if i >= ij.len() { break }
+        insights.push(wb_parse_insight(ij[i].clone()))
+        continue(i + 1)
+    }
+    let cache_metrics: Option<WbCacheEvidence> = match wb_field_of(root.clone(), "cacheMetrics") {
+        .Some(x) => {
+            if x is .Null { .None } else {
+                match wb_parse_cache_ev(x) {
+                    .Ok(c) => .Some(c)
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        .None => .None
+    }
+    let provider_billed: Option<WbProviderBilled> = match wb_field_of(root.clone(), "headroomProviderBilled") {
+        .Some(x) => {
+            if x is .Null { .None } else { .Some(WbProviderBilled {
+                sent: wb_ju64_opt(x.clone(), "sent"),
+                saved: wb_ju64_opt(x, "saved"),
+            }) }
+        }
+        .None => .None
+    }
+    let content_class: Option<WbContentClass> = match wb_field_of(root.clone(), "contentClass") {
+        .Some(x) => {
+            if x is .Null { .None } else { .Some(WbContentClass {
+                tool_result_tokens: wb_ju64_opt(x.clone(), "toolResultTokens"),
+                history_tokens: wb_ju64_opt(x.clone(), "historyTokens"),
+                user_message_tokens: wb_ju64_opt(x, "userMessageTokens"),
+            }) }
+        }
+        .None => .None
+    }
+    .Ok(WbXrayInput {
+        now: now, usage: usage, attribution: attribution, insights: insights,
+        cache_metrics: cache_metrics, provider_billed: provider_billed,
+        content_class: content_class,
+    })
+}
+
+fn wb_empty_xray_input(now: WbTs) -> WbXrayInput {
+    WbXrayInput {
+        now: now, usage: Vec.new<WbUsageEvent>(),
+        attribution: Vec.new<WbAttributionEvent>(), insights: Vec.new<WbInsight>(),
+        cache_metrics: .None, provider_billed: .None, content_class: .None,
+    }
+}
+
+fn handle_token_xray(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ts = WbTs { secs: now_ns / 1_000_000_000i64, nanos: (now_ns % 1_000_000_000i64).to_u32() }
+    let path = "${wb_app_data_dir()}/analytics/token-xray-input.json"
+    if wb_has_arg(a.clone(), "--input") {
+        let idx = wb_arg_index(a, "--input")
+        if idx + 1u64 >= a.len() {
+            wb_eprintln_err("missing path for --input")
+            return 2u8
+        }
+        path = "${a[idx + 1u64]}"
+    }
+    let input: WbXrayInput = if wb_path_exists(path.clone()) {
+        match wb_read_text_opt(path.clone()) {
+            .Some(raw) => {
+                match wb_parse(raw) {
+                    .Ok(root) => match wb_parse_xray_input(root, now_ts) {
+                        .Ok(i) => i
+                        .Err(e) => {
+                            wb_eprintln_err("failed to build token xray snapshot: ${e}")
+                            return 1u8
+                        }
+                    }
+                    .Err(at) => {
+                        wb_eprintln_err("failed to build token xray snapshot: parsing ${path} at ${at}")
+                        return 1u8
+                    }
+                }
+            }
+            .None => {
+                wb_eprintln_err("failed to build token xray snapshot: reading ${path}: io error")
+                return 1u8
+            }
+        }
+    } else {
+        wb_empty_xray_input(now_ts)
+    }
+    let snap = wb_xray_build(input)
+    if wb_emit_line(wb_xray_snapshot_json(snap)) { return 0u8 }
+    1u8
+}
+
+fn handle_semantic_experiment(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let idx = wb_arg_index(a.clone(), "--semantic-cache-experiment")
+    let path = ""
+    if idx + 1u64 < a.len() { path = "${a[idx + 1u64]}" }
+    if path.len() == 0u64 && wb_has_arg(a.clone(), "--input") {
+        let i2 = wb_arg_index(a, "--input")
+        if i2 + 1u64 < a.len() { path = "${a[i2 + 1u64]}" }
+    }
+    if path.len() == 0u64 {
+        wb_eprintln_err("missing fixture path for --semantic-cache-experiment")
+        return 2u8
+    }
+    let raw = match wb_read_text_opt(path) {
+        .Some(t) => t
+        .None => {
+            wb_eprintln_err("failed to run semantic cache experiment: reading ${path}: io error")
+            return 1u8
+        }
+    }
+    let root = match wb_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => {
+            wb_eprintln_err("failed to run semantic cache experiment: parsing ${path} at ${at}")
+            return 1u8
+        }
+    }
+    match wb_field_of(root.clone(), "cases") {
+        .Some(cv) => {
+            match wb_as_items(cv) {
+                .Some(cases) => {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("{\"decisions\":[")
+                    loop (i: u64 = 0) {
+                        if i >= cases.len() { break }
+                        if i > 0u64 { out.push_byte(44u8) }
+                        match wb_sem_decision_from_case_j(cases[i].clone()) {
+                            .Ok(d) => out.push_str(wb_sem_decision_json(d))
+                            .Err(e) => {
+                                wb_eprintln_err("failed to run semantic cache experiment: ${e}")
+                                return 1u8
+                            }
+                        }
+                        continue(i + 1)
+                    }
+                    out.push_str("]}")
+                    if wb_emit_line(wb_bt(out)) { return 0u8 }
+                    return 1u8
+                }
+                .None => {
+                    wb_eprintln_err("failed to run semantic cache experiment: bad cases")
+                    return 1u8
+                }
+            }
+        }
+        .None => match wb_sem_decision_from_case_j(root) {
+            .Ok(d) => {
+                if wb_emit_line(wb_sem_decision_json(d)) { return 0u8 }
+                1u8
+            }
+            .Err(e) => {
+                wb_eprintln_err("failed to run semantic cache experiment: ${e}")
+                1u8
+            }
+        }
+    }
+}
+
+fn wb_ns_stat_json(ns: WbNamespaceStat) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"namespaceId\":")
+    out.push_str(wb_encode_string(wb_exact_namespace_diagnostic_id(ns.clone())))
+    out.push_str(",\"entries\":${ns.entries},\"hits\":${ns.hits},\"misses\":${ns.misses}}")
+    wb_bt(out)
+}
+
+fn handle_exact_inspect(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let idx = wb_arg_index(a.clone(), "--exact-cache-inspect")
+    if idx + 1u64 >= a.len() {
+        wb_eprintln_err("missing database path for --exact-cache-inspect")
+        return 2u8
+    }
+    let path = "${a[idx + 1u64]}"
+    let now_ns = std.sys.Clock.wall().ns
+    let now_secs = now_ns / 1_000_000_000i64
+    if wb_has_arg(a.clone(), "--now") {
+        let ni = wb_arg_index(a, "--now")
+        if ni + 1u64 < a.len() {
+            let txt = "${a[ni + 1u64]}"
+            now_secs = wb_parse_i64_slice(txt, 0u64, txt.len())
+        }
+    }
+    if !wb_path_exists(path.clone()) {
+        wb_eprintln_err("failed to inspect exact cache: database not found: ${path}")
+        return 1u8
+    }
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => {
+        wb_eprintln_err("failed to inspect exact cache: open failed")
+        return 1u8
+    } }
+    defer bsqlite.Database.close(move db)
+    let count = try { wb_exact_entry_count(mut db, now_secs)? } catch { e => {
+        wb_eprintln_err("failed to inspect exact cache: entry count failed")
+        return 1u8
+    } }
+    let stats = try { wb_exact_namespace_stats(mut db, now_secs)? } catch { e => {
+        wb_eprintln_err("failed to inspect exact cache: namespace stats failed")
+        return 1u8
+    } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entries\":${count},\"namespaces\":[")
+    loop (i: u64 = 0) {
+        if i >= stats.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wb_ns_stat_json(stats[i].clone()))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    if wb_emit_line(wb_bt(out)) { return 0u8 }
+    1u8
+}
+
+fn handle_key_hash(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let idx = wb_arg_index(a.clone(), "--key-hash")
+    if idx + 1u64 >= a.len() {
+        wb_eprintln_err("missing fixture path for --key-hash")
+        return 2u8
+    }
+    let path = "${a[idx + 1u64]}"
+    let raw = match wb_read_text_opt(path) {
+        .Some(t) => t
+        .None => {
+            wb_eprintln_err("failed to hash cache request: reading ${path}: io error")
+            return 1u8
+        }
+    }
+    let root = match wb_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => {
+            wb_eprintln_err("failed to hash cache request: parsing at ${at}")
+            return 1u8
+        }
+    }
+    let req = match wb_sc_request_from_j(root) {
+        .Ok(r) => r
+        .Err(e) => {
+            wb_eprintln_err("failed to hash cache request: ${e}")
+            return 1u8
+        }
+    }
+    let cacheable = wb_sc_cacheable(req.clone())
+    let hash = wb_sc_key_hash(req.clone())
+    let reasons = wb_sc_bypass_reasons(req)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"keyHash\":")
+    out.push_str(wb_encode_string(hash))
+    out.push_str(",\"cacheable\":${cacheable},\"bypassReasons\":[")
+    loop (i: u64 = 0) {
+        if i >= reasons.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wb_encode_string(reasons[i].clone()))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    if wb_emit_line(wb_bt(out)) { return 0u8 }
+    1u8
+}
+
+pub fn wb_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if wb_has_arg(args.clone(), "--print-token-xray") {
+        return handle_token_xray(args.clone())
+}
+    if wb_has_arg(args.clone(), "--semantic-cache-experiment") {
+        return handle_semantic_experiment(args.clone())
+}
+    if wb_has_arg(args.clone(), "--exact-cache-inspect") {
+        return handle_exact_inspect(args.clone())
+}
+    if wb_has_arg(args.clone(), "--key-hash") {
+        return handle_key_hash(args.clone())
+}
+    wb_eprintln_err("usage: wave_b --print-token-xray [--input PATH] | --semantic-cache-experiment FILE | --exact-cache-inspect DB [--now SECS] | --key-hash FILE")
+    2u8
+}

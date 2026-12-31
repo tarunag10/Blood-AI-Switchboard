@@ -1,0 +1,305 @@
+namespace switchboard
+
+// Managed marker blocks, backups, and JSON settings helpers.
+
+pub struct WaRes {
+    pub changed: bool,
+    pub backup: Option<str>,
+}
+
+pub fn wa_marker_start(prefix: str, block_id: str) -> str {
+    "# >>> ${prefix}:${block_id} >>>"
+}
+
+pub fn wa_marker_end(prefix: str, block_id: str) -> str {
+    "# <<< ${prefix}:${block_id} <<<"
+}
+
+pub fn wa_prefixes() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("ai-switchboard")
+    v.push("mac-ai-switchboard")
+    v.push("headroom")
+    v
+}
+
+pub fn wa_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let listing: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { e => .None }
+    match listing {
+        .None => {}
+        .Some(entries) => {
+            loop (i: u64 = 0) {
+                if i >= entries.len() { break }
+                out.push(entries[i].name.clone())
+                continue(i + 1)
+            }
+        }
+    }
+    out
+}
+
+pub fn wa_backup_if_exists(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !wa_path_exists(path) { return .None }
+    let stamp = wa_now_stamp()
+    let mut_backup = "${path}.headroom-backup-${stamp}"
+    if wa_path_exists(mut_backup) {
+        mut_backup = "${path}.headroom-backup-${stamp}-${wa_uuid_suffix()}"
+    }
+    if !wa_copy_file(path, mut_backup) { return .None }
+    // Prune old backups: keep the 3 most recent sorted by name.
+    let name = wa_basename(path)
+    let hp = "${name}.headroom-backup-"
+    let np = "${name}.nommer-backup-"
+    match wa_path_parent(path) {
+        .None => {}
+        .Some(parent) => {
+            let names = wa_list_names(parent)
+            let backups: Vec<str> = Vec.new<str>()
+            loop (i: u64 = 0) {
+                if i >= names.len() { break }
+                let n = names[i]
+                if wa_starts_at(n, 0, hp) || wa_starts_at(n, 0, np) {
+                    backups.push("${parent}/${n}")
+                }
+                continue(i + 1)
+            }
+            backups.sort()
+            if backups.len() > 3u64 {
+                let upto = backups.len() - 3u64
+                loop (i: u64 = 0) {
+                    if i >= upto { break }
+                    let _ = wa_remove_file(backups[i])
+                    continue(i + 1)
+                }
+            }
+        }
+    }
+    .Some(mut_backup)
+}
+
+pub fn wa_managed_block_updated_content(existing: str, block_id: str, block_body: str) -> str {
+    let pstart = wa_marker_start("ai-switchboard", block_id)
+    let pend = wa_marker_end("ai-switchboard", block_id)
+    let block = "${pstart}\n${block_body}\n${pend}\n"
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let slug = prefixes[i]
+        let ls = wa_marker_start(slug, block_id)
+        let le = wa_marker_end(slug, block_id)
+        let si = wa_find_opt(existing, ls)
+        let ei = wa_find_opt(existing, le)
+        if si is .Some(a) {
+            if ei is .Some(b) {
+                let end_with = b + le.len()
+                let out = std.bytes.Bytes.new()
+                out.push_str(existing[0..a])
+                out.push_str(block)
+                if end_with < existing.len() {
+                    let tail = existing[end_with..existing.len()]
+                    let tail2 = wa_trim_start_nl(tail)
+                    out.push_str(tail2)
+                }
+                return out.to_str() ?? ""
+            }
+        }
+        continue(i + 1)
+    }
+    let trimmed = existing.trim()
+    if trimmed.len() == 0 { return block }
+    let head = existing.trim_end()
+    "${head}\n${block}"
+}
+
+pub fn wa_upsert_managed_block(path: str, block_id: str, block_body: str) -> WaRes needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    match wa_path_parent(path) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let existing: str = if wa_path_exists(path) {
+        wa_read_text(path) ?? ""
+    } else {
+        "".clone()
+    }
+    let updated = wa_managed_block_updated_content(existing, block_id, block_body)
+    if updated == existing { return WaRes { changed: false, backup: .None } }
+    let backup = wa_backup_if_exists(path)
+    let _ = wa_write_text(path, updated)
+    WaRes { changed: true, backup: backup }
+}
+
+pub fn wa_find_managed_block_range(content: str, block_id: str) -> Option<(u64, u64)> {
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let slug = prefixes[i]
+        let st = wa_marker_start(slug, block_id)
+        let en = wa_marker_end(slug, block_id)
+        let si = wa_find_opt(content, st)
+        let ei = wa_find_opt(content, en)
+        if si is .Some(a) {
+            if ei is .Some(b) {
+                if a < b { return .Some((a, b)) }
+            }
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+pub fn wa_sidecar_marker_present(content: str, block_id: str) -> bool {
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let slug = prefixes[i]
+        let st = wa_marker_start(slug, block_id)
+        let en = wa_marker_end(slug, block_id)
+        if wa_contains(content, st) && wa_contains(content, en) { return true }
+        continue(i + 1)
+    }
+    false
+}
+
+pub fn wa_strip_marker_block_with_prefix(content: str, block_id: str, prefix: str) -> str {
+    let st = wa_marker_start(prefix, block_id)
+    let en = wa_marker_end(prefix, block_id)
+    let si = wa_find_opt(content, st)
+    let ei = wa_find_opt(content, en)
+    if si is .Some(a) {
+        if ei is .Some(b) {
+            let end_with = b + en.len()
+            if end_with <= content.len() {
+                let tail = wa_trim_start_nl(content[end_with..content.len()])
+                let head = content[0..a].trim_end()
+                let out = std.bytes.Bytes.new()
+                out.push_str(head)
+                if head.len() > 0 && tail.len() > 0 {
+                    out.push_byte(10u8)
+                }
+                out.push_str(tail)
+                return out.to_str() ?? ""
+            }
+        }
+    }
+    wa_dup_str(content)
+}
+
+pub fn wa_strip_marker_block(content: str, block_id: str) -> str {
+    let cur = wa_dup_str(content)
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let next = wa_strip_marker_block_with_prefix(cur, block_id, prefixes[i])
+        cur = next
+        continue(i + 1)
+    }
+    cur
+}
+
+pub fn wa_marker_block_contains(content: str, block_id: str, needle: str) -> bool {
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let slug = prefixes[i]
+        let st = wa_marker_start(slug, block_id)
+        let en = wa_marker_end(slug, block_id)
+        let si = wa_find_opt(content, st)
+        let ei = wa_find_opt(content, en)
+        if si is .Some(a) {
+            if ei is .Some(b) {
+                if a < b {
+                    let block = content[a..b]
+                    if wa_contains(block, needle) { return true }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+pub fn wa_remove_managed_block(path: str, block_id: str) -> WaRes needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !wa_path_exists(path) { return WaRes { changed: false, backup: .None } }
+    let existing = wa_read_text(path) ?? ""
+    let prefixes = wa_prefixes()
+    loop (i: u64 = 0) {
+        if i >= prefixes.len() { break }
+        let slug = prefixes[i]
+        let st = wa_marker_start(slug, block_id)
+        let en = wa_marker_end(slug, block_id)
+        let si = wa_find_opt(existing, st)
+        let ei = wa_find_opt(existing, en)
+        if si is .Some(a) {
+            if ei is .Some(b) {
+                if a >= b { return WaRes { changed: false, backup: .None } }
+                let end_with = b + en.len()
+                if end_with <= existing.len() {
+                    let tail = wa_trim_start_nl(existing[end_with..existing.len()])
+                    let head = existing[0..a].trim_end()
+                    let out = std.bytes.Bytes.new()
+                    out.push_str(head)
+                    if head.len() > 0 && tail.len() > 0 {
+                        out.push_byte(10u8)
+                    }
+                    out.push_str(tail)
+                    let built = out.to_str() ?? ""
+                    let ends_nl = built.len() > 0 && built.byte(built.len() - 1) == 10u8
+                    let final_s = if built.len() > 0 && !ends_nl { "${built}\n" } else { built }
+                    let backup = wa_backup_if_exists(path)
+                    let _ = wa_write_text(path, final_s)
+                    return WaRes { changed: true, backup: backup }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    WaRes { changed: false, backup: .None }
+}
+
+pub fn wa_write_file_if_changed(path: str, content: str) -> WaRes needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    match wa_path_parent(path) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let existing: Option<str> = if wa_path_exists(path) { .Some(wa_read_text(path) ?? "") } else { .None }
+    if existing is .Some(ex) {
+        if ex == content { return WaRes { changed: false, backup: .None } }
+    }
+    let backup = wa_backup_if_exists(path)
+    let _ = wa_write_text(path, content)
+    WaRes { changed: true, backup: backup }
+}
+
+pub fn wa_remove_shell_block(targets: Vec<str>, block_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let any = false
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        let r = wa_remove_managed_block(targets[i], block_id)
+        if r.changed { any = true }
+        continue(i + 1)
+    }
+    any
+}
+
+// ---- JSON settings helpers ----
+
+pub fn wa_parse_json_object(raw: str) -> Option<WaJVal> {
+    match wa_json_parse(raw) {
+        .Some(v) => {
+            if wa_jis_obj(v) { .Some(v) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+pub fn wa_write_json_pretty(path: str, v: WaJVal) -> bool needs { std.sys.Fs } {
+    wa_write_text(path, wa_jpretty(v))
+}
+
+pub fn wa_json_get_str(v: WaJVal, key: str) -> Option<str> {
+    match wa_jget(v, key) {
+        .Some(x) => wa_jstr(x),
+        .None => .None,
+    }
+}

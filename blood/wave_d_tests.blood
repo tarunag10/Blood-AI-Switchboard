@@ -1,0 +1,869 @@
+namespace switchboard
+
+// Ported Rust unit tests (doctor.rs, connector_issues.rs, client_managed_config.rs,
+// client_sidecar_rollbacks.rs, dedicated_cleanup_rollback.rs, managed_files.rs)
+// plus rollback contract tests.
+
+fn t_runtime(running: bool, reachable: bool, rtk: bool) -> WdRuntime {
+    WdRuntime {
+        installed: true, running: running, paused: false, auto_paused: false,
+        proxy_reachable: reachable, proxy_bind_address: "127.0.0.1:6767".clone(),
+        proxy_auth_status: "loopback_validated_unauthenticated".clone(),
+        kompress_enabled: Option<bool>.None,
+        startup_error: Option<str>.None, startup_error_hint: Option<str>.None,
+        repo_memory_mcp_configured: Option<bool>.None, repo_memory_mcp_error: Option<str>.None,
+        repo_memory_mcp_supervision_status: "unknown".clone(),
+        rtk_installed: rtk, rtk_enabled: rtk, rtk_path_configured: false, rtk_hook_configured: false,
+    }
+}
+
+fn t_connector(id: str, name: str, support: str, installed: bool, enabled: bool, verified: bool) -> WdConnector {
+    WdConnector {
+        client_id: id.clone(), name: name.clone(), support_status: support.clone(), installed: installed,
+        enabled: enabled, verified: verified,
+        detection_sources: wd_v1("test".clone()),
+        detection_evidence: wd_v1("detected".clone()),
+        config_locations: wd_v1("~/.config/test".clone()),
+        automation_gates: Vec.new<str>(), manual_workflow: Vec.new<str>(),
+        config_creation_steps: Vec.new<str>(),
+    }
+}
+
+fn wd_v1(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v
+}
+
+fn t_input(rt: WdRuntime) -> WdDoctorInput {
+    WdDoctorInput {
+        runtime: rt.clone(), codex_direct_bypass: false, provider_auth_error: Option<str>.None,
+        semantic_cache_enabled: true, connectors: Vec.new<WdConnector>(),
+        tools: Vec.new<WdTool>(), caveman_receipt_exists: false, caveman_level: "scoped".clone(),
+        caveman_guidance_matches: Option<bool>.None, ponytail_receipt_exists: false,
+        ponytail_hosts: Vec.new<str>(), desired_mode: Option<WdMode>.None,
+        retagging_enabled: true, codex_provider_block_matches: false,
+        repo_summary: Option<WdRepoSummary>.None, repo_corrupt: false,
+        upstream_issue: Option<WdUpstreamIssue>.None, byok_issue: Option<WdUpstreamIssue>.None,
+    }
+}
+
+test "optional_tool_repair_respects_absent_and_disabled_states" {
+    assert !wd_optional_tool_needs_repair(false, true, false)
+    assert !wd_optional_tool_needs_repair(true, false, false)
+    assert !wd_optional_tool_needs_repair(true, true, true)
+    assert wd_optional_tool_needs_repair(true, true, false)
+}
+
+test "planned_connector_doctor_body_includes_backend_metadata" {
+    let c = t_connector("gemini_cli".clone(), "Gemini CLI".clone(), "planned".clone(), true, false, false)
+    c.detection_sources = Vec.new<str>()
+    c.detection_sources.push("PATH: gemini".clone())
+    c.detection_sources.push("~/.gemini".clone())
+    c.detection_evidence = Vec.new<str>()
+    c.detection_evidence.push("Detected at /opt/homebrew/bin/gemini".clone())
+    c.config_locations = Vec.new<str>()
+    c.config_locations.push("~/.gemini".clone())
+    c.automation_gates = Vec.new<str>()
+    c.automation_gates.push("Back up provider settings before any routing change.".clone())
+    c.manual_workflow = Vec.new<str>()
+    c.manual_workflow.push("Use RTK-only mode for noisy output.".clone())
+    c.config_creation_steps = Vec.new<str>()
+    c.config_creation_steps.push("Detect config surface".clone())
+    let list: Vec<WdConnector> = Vec.new<WdConnector>()
+    list.push(c)
+    let body = wd_planned_connector_body(list)
+    assert wd_contains(body.clone(), "Gemini CLI detected".clone())
+    assert wd_contains(body.clone(), "Backend checks: PATH: gemini, ~/.gemini.".clone())
+    assert wd_contains(body.clone(), "Config locations watched: ~/.gemini.".clone())
+    assert wd_contains(body.clone(), "Detection evidence: Detected at /opt/homebrew/bin/gemini.".clone())
+    assert wd_contains(body.clone(), "Manual workflow: Use RTK-only mode".clone())
+    assert wd_contains(body.clone(), "automatic provider routing is not enabled for these tools yet".clone())
+    assert wd_contains(body.clone(), "Why setup is gated".clone())
+    assert wd_contains(body.clone(), "exact backups, consented apply, Doctor verification".clone())
+    assert wd_contains(body.clone(), "Safe today: use RTK-only mode or Repo Intelligence packs".clone())
+    assert wd_contains(body.clone(), "review provider and model settings manually".clone())
+}
+
+test "off_mode_violations_empty_when_runtime_clients_and_rtk_are_off" {
+    let rt = t_runtime(false, false, false)
+    assert wd_off_mode_violations(rt, 0u64).len() == 0u64
+}
+
+test "switchboard_mode_intent_disables_everything_in_off_mode" {
+    assert !wd_switchboard_mode_wants_headroom(Option<WdMode>.Some(WdMode.Off))
+    assert !wd_switchboard_mode_wants_rtk(Option<WdMode>.Some(WdMode.Off))
+}
+
+test "switchboard_mode_intent_keeps_rtk_only_without_headroom" {
+    assert !wd_switchboard_mode_wants_headroom(Option<WdMode>.Some(WdMode.Rtk))
+    assert wd_switchboard_mode_wants_rtk(Option<WdMode>.Some(WdMode.Rtk))
+}
+
+test "switchboard_mode_intent_defaults_to_full_optimization" {
+    assert wd_switchboard_mode_wants_headroom(Option<WdMode>.None)
+    assert wd_switchboard_mode_wants_rtk(Option<WdMode>.None)
+}
+
+test "off_mode_blocks_doctor_repairs_that_restore_headroom" {
+    let actions = wd_t5_actions()
+    let i: u64 = 0
+    loop {
+        if i >= actions.len() { break }
+        assert wd_switchboard_mode_blocks_doctor_repair(Option<WdMode>.Some(WdMode.Off), actions[i].clone())
+        i += 1
+    }
+}
+
+fn wd_t5_actions() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("repair_runtime".clone()); v.push("repair_client_setups".clone())
+    v.push("repair_client_setup:gemini_cli".clone()); v.push("repair_codex_setup".clone()); v.push("repair_all".clone())
+    v
+}
+
+test "rtk_only_blocks_doctor_repairs_that_restore_headroom" {
+    let actions = wd_t5_actions()
+    let i: u64 = 0
+    loop {
+        if i >= actions.len() { break }
+        assert wd_switchboard_mode_blocks_doctor_repair(Option<WdMode>.Some(WdMode.Rtk), actions[i].clone())
+        i += 1
+    }
+}
+
+test "headroom_modes_allow_headroom_repair_actions" {
+    let actions = wd_t5_actions()
+    let i: u64 = 0
+    loop {
+        if i >= actions.len() { break }
+        assert !wd_switchboard_mode_blocks_doctor_repair(Option<WdMode>.Some(WdMode.Headroom), actions[i].clone())
+        assert !wd_switchboard_mode_blocks_doctor_repair(Option<WdMode>.Some(WdMode.Full), actions[i].clone())
+        i += 1
+    }
+}
+
+test "repair_all_actions_skip_duplicate_managed_client_repairs" {
+    let issues: Vec<WdIssue> = Vec.new<WdIssue>()
+    issues.push(wd_issue("runtime".clone(), "runtime".clone(), "runtime".clone(), WdSeverity.Warning, Option<str>.Some("repair_runtime".clone())))
+    issues.push(wd_issue("all_clients".clone(), "all_clients".clone(), "all_clients".clone(), WdSeverity.Warning, Option<str>.Some("repair_client_setups".clone())))
+    issues.push(wd_issue("gemini_a".clone(), "gemini_a".clone(), "gemini_a".clone(), WdSeverity.Warning, Option<str>.Some("repair_client_setup:gemini_cli".clone())))
+    issues.push(wd_issue("gemini_b".clone(), "gemini_b".clone(), "gemini_b".clone(), WdSeverity.Warning, Option<str>.Some("repair_client_setup:gemini_cli".clone())))
+    issues.push(wd_issue("opencode".clone(), "opencode".clone(), "opencode".clone(), WdSeverity.Warning, Option<str>.Some("repair_client_setup:opencode".clone())))
+    issues.push(wd_issue("manual".clone(), "manual".clone(), "manual".clone(), WdSeverity.Warning, Option<str>.None))
+    issues.push(wd_issue("off_mode".clone(), "off_mode".clone(), "off_mode".clone(), WdSeverity.Warning, Option<str>.Some("verify_off_mode".clone())))
+    issues.push(wd_issue("rtk_a".clone(), "rtk_a".clone(), "rtk_a".clone(), WdSeverity.Warning, Option<str>.Some("repair_rtk_runtime".clone())))
+    issues.push(wd_issue("rtk_b".clone(), "rtk_b".clone(), "rtk_b".clone(), WdSeverity.Warning, Option<str>.Some("repair_rtk_runtime".clone())))
+    let report = WdReport { status: WdSeverity.Warning, summary: "repairable".clone(), issues: issues }
+    let acts = wd_normalized_repair_all_actions(report)
+    assert acts.len() == 3u64
+    assert acts[0] == "repair_runtime"
+    assert acts[1] == "repair_client_setups"
+    assert acts[2] == "repair_rtk_runtime"
+}
+
+test "repair_all_failure_summary_reports_every_failed_action" {
+    let failures: Vec<str> = Vec.new<str>()
+    failures.push("repair_client_setups: Gemini CLI verification failed".clone())
+    failures.push("repair_rtk_runtime: rtk install failed".clone())
+    match wd_summarize_repair_all_failures(failures) {
+        .Some(err) => {
+            assert wd_contains(err.clone(), "repair_all completed with failures".clone())
+            assert wd_contains(err.clone(), "repair_client_setups: Gemini CLI verification failed".clone())
+            assert wd_contains(err.clone(), "repair_rtk_runtime: rtk install failed".clone())
+        }
+        .None => { assert false }
+    }
+}
+
+test "repair_all_failure_summary_allows_successful_runs" {
+    assert wd_summarize_repair_all_failures(Vec.new<str>()) is .None
+}
+
+test "doctor_client_repair_reports_failed_post_write_verification" {
+    let failures: Vec<str> = Vec.new<str>()
+    failures.push("Gemini GEMINI_BASE_URL export was not found in shell profiles.".clone())
+    failures.push("Switchboard-managed Gemini CLI sidecar was not found.".clone())
+    match wd_ensure_doctor_client_repair_verified("gemini_cli".clone(), false, failures) {
+        .Some(err) => {
+            assert wd_contains(err.clone(), "gemini_cli repair applied but verification still failed".clone())
+            assert wd_contains(err.clone(), "GEMINI_BASE_URL export was not found".clone())
+            assert wd_contains(err.clone(), "sidecar was not found".clone())
+        }
+        .None => { assert false }
+    }
+    assert wd_ensure_doctor_client_repair_verified("gemini_cli".clone(), true, Vec.new<str>()) is .None
+}
+
+test "managed_client_batch_repair_summary_reports_partial_and_empty" {
+    let failures: Vec<str> = Vec.new<str>()
+    failures.push("Gemini CLI: gemini_cli repair applied but verification still failed: verification failed".clone())
+    match wd_summarize_managed_client_repair_batch(1u64, failures) {
+        .Some(err) => {
+            assert wd_contains(err.clone(), "repaired 1 managed client(s)".clone())
+            assert wd_contains(err.clone(), "Gemini CLI".clone())
+        }
+        .None => { assert false }
+    }
+    match wd_summarize_managed_client_repair_batch(0u64, Vec.new<str>()) {
+        .Some(err) => { assert err == "no installed supported clients found to repair" }
+        .None => { assert false }
+    }
+}
+
+test "non_headroom_doctor_repairs_remain_available_in_off_and_rtk_modes" {
+    let actions: Vec<str> = Vec.new<str>()
+    actions.push("verify_off_mode".clone()); actions.push("reset_codex_bypass".clone())
+    actions.push("repair_rtk_integrations".clone()); actions.push("repair_rtk_runtime".clone())
+    actions.push("repair_caveman_guidance".clone()); actions.push("repair_ponytail_plugin".clone())
+    actions.push("clear_repo_intelligence_index".clone()); actions.push("install_repo_memory_mcp".clone())
+    let modes: Vec<WdMode> = Vec.new<WdMode>()
+    modes.push(WdMode.Off); modes.push(WdMode.Rtk)
+    let m: u64 = 0
+    loop {
+        if m >= modes.len() { break }
+        let i: u64 = 0
+        loop {
+            if i >= actions.len() { break }
+            assert !wd_switchboard_mode_blocks_doctor_repair(Option<WdMode>.Some(modes[m]), actions[i].clone())
+            i += 1
+        }
+        m += 1
+    }
+}
+
+test "off_mode_doctor_issue_lists_active_routing_evidence" {
+    let rt = t_runtime(true, true, true)
+    let issues = wd_push_off_mode_issue(Vec.new<WdIssue>(), rt, 2u64)
+    assert issues.len() == 1u64
+    assert issues[0].id == "off_mode_not_clean"
+    assert wd_contains(issues[0].body.clone(), "Headroom engine is still reachable".clone())
+    assert wd_contains(issues[0].body.clone(), "managed clients are still routed".clone())
+    assert wd_contains(issues[0].body.clone(), "RTK is still enabled".clone())
+    if issues[0].repair_action is .Some(a1) { assert a1 == "verify_off_mode" }
+}
+
+test "repo_memory_mcp_doctor_issue_is_repairable_when_unconfigured" {
+    let rt = t_runtime(true, true, true)
+    rt.repo_memory_mcp_configured = Option<bool>.Some(false)
+    rt.repo_memory_mcp_error = Option<str>.Some("repo-memory missing from Claude MCP config".clone())
+    match wd_repo_memory_mcp_issue(rt.clone()) {
+        .Some(issue) => {
+            assert issue.id == "repo_memory_mcp_not_configured"
+            assert issue.repair_action is .Some("install_repo_memory_mcp")
+            assert wd_contains(issue.body.clone(), "repo-memory missing".clone())
+        }
+        .None => { assert false }
+    }
+    rt.repo_memory_mcp_configured = Option<bool>.Some(true)
+    rt.repo_memory_mcp_supervision_status = "verified_active".clone()
+    assert wd_repo_memory_mcp_issue(rt) is .None
+}
+
+test "repo_memory_mcp_doctor_issue_surfaces_failed_supervision" {
+    let rt = t_runtime(true, true, true)
+    rt.repo_memory_mcp_configured = Option<bool>.Some(true)
+    rt.repo_memory_mcp_supervision_status = "smoke_failed".clone()
+    match wd_repo_memory_mcp_issue(rt.clone()) {
+        .Some(i) => { assert i.id == "repo_memory_mcp_smoke_failed"; assert wd_contains(i.body.clone(), "read-only smoke check failed".clone()) }
+        .None => { assert false }
+    }
+    rt.repo_memory_mcp_supervision_status = "stale_config".clone()
+    match wd_repo_memory_mcp_issue(rt.clone()) {
+        .Some(i) => { assert i.id == "repo_memory_mcp_stale_config"; assert wd_contains(i.body.clone(), "descriptor is missing or unsafe".clone()) }
+        .None => { assert false }
+    }
+    rt.repo_memory_mcp_supervision_status = "service_unhealthy".clone()
+    match wd_repo_memory_mcp_issue(rt.clone()) {
+        .Some(i) => { assert i.id == "repo_memory_mcp_service_unhealthy"; assert wd_contains(i.body.clone(), "descriptor, script, or Node".clone()) }
+        .None => { assert false }
+    }
+    rt.repo_memory_mcp_supervision_status = "active".clone()
+    match wd_repo_memory_mcp_issue(rt) {
+        .Some(i) => { assert i.id == "repo_memory_mcp_needs_verification"; assert wd_contains(i.body.clone(), "without current app-process smoke proof".clone()) }
+        .None => { assert false }
+    }
+}
+
+test "codex_routing_issue_repairs_detected_but_unrouted_codex" {
+    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+    cs.push(t_connector("codex".clone(), "Codex".clone(), "managed".clone(), true, false, false))
+    match wd_codex_routing_issue(cs, WdMode.Full, false) {
+        .Some(issue) => {
+            assert issue.id == "codex_provider_mismatch"
+            assert issue.repair_action is .Some("repair_codex_setup")
+            assert wd_contains(issue.body.clone(), "Codex routing is repair ready".clone())
+            assert wd_contains(issue.body.clone(), "reversible managed setup".clone())
+            assert wd_contains(issue.body.clone(), "OPENAI_BASE_URL".clone())
+        }
+        .None => { assert false }
+    }
+}
+
+test "unrouted_managed_connector_issue_repairs_second_direct_tool" {
+    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+    cs.push(t_connector("codex".clone(), "Codex".clone(), "managed".clone(), true, true, true))
+    cs.push(t_connector("gemini_cli".clone(), "Gemini CLI".clone(), "managed".clone(), true, false, false))
+    let issues = wd_unrouted_managed_connector_issues(cs, WdMode.Full)
+    assert issues.len() == 1u64
+    assert issues[0].id == "gemini_cli_routing_not_configured"
+    assert issues[0].title == "Gemini CLI routing is repair ready"
+    assert issues[0].repair_action is .Some("repair_client_setup:gemini_cli")
+    assert wd_contains(issues[0].body.clone(), "this managed client setup".clone())
+    assert wd_contains(issues[0].body.clone(), "preserve user-owned config".clone())
+}
+
+test "unrouted_managed_sidecar_connector_issue_repairs_amazon_q" {
+    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+    cs.push(t_connector("amazon_q".clone(), "Amazon Q Developer CLI".clone(), "managed".clone(), true, false, false))
+    let issues = wd_unrouted_managed_connector_issues(cs, WdMode.Full)
+    assert issues.len() == 1u64
+    assert issues[0].id == "amazon_q_routing_not_configured"
+    assert issues[0].repair_action is .Some("repair_client_setup:amazon_q")
+    assert wd_contains(issues[0].body.clone(), "this managed client setup".clone())
+}
+
+test "unrouted_planned_connector_stays_manual" {
+    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+    cs.push(t_connector("aider".clone(), "Aider".clone(), "planned".clone(), true, false, false))
+    assert wd_unrouted_managed_connector_issues(cs, WdMode.Full).len() == 0u64
+}
+
+test "unverified_managed_connector_issue_repairs_only_that_tool" {
+    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+    cs.push(t_connector("gemini_cli".clone(), "Gemini CLI".clone(), "managed".clone(), true, true, false))
+    cs.push(t_connector("opencode".clone(), "OpenCode".clone(), "managed".clone(), true, true, true))
+    let issues = wd_unverified_managed_connector_issues(cs)
+    assert issues.len() == 1u64
+    assert issues[0].id == "gemini_cli_routing_config_mismatch"
+    assert issues[0].repair_action is .Some("repair_client_setup:gemini_cli")
+    assert wd_contains(issues[0].body.clone(), "no longer verifies".clone())
+}
+
+test "unverified_planned_connector_stays_manual" {
+    let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+    cs.push(t_connector("cursor".clone(), "Cursor".clone(), "planned".clone(), true, true, false))
+    assert wd_unverified_managed_connector_issues(cs).len() == 0u64
+}
+
+test "desktop_exec_parser_handles_plain_quoted_and_spaced_paths" {
+    match wd_parse_desktop_exec_path("[Desktop Entry]\nExec=/opt/ai-switchboard/ai-switchboard --autostart\n".clone()) {
+        .Some(p) => { assert p == "/opt/ai-switchboard/ai-switchboard" }
+        .None => { assert false }
+    }
+    match wd_parse_desktop_exec_path("Exec=\"/home/me/Apps/AI Switchboard.AppImage\" --autostart".clone()) {
+        .Some(p) => { assert p == "/home/me/Apps/AI Switchboard.AppImage" }
+        .None => { assert false }
+    }
+    assert wd_parse_desktop_exec_path("Name=AI Switchboard\n".clone()) is .None
+    assert wd_parse_desktop_exec_path("Exec=\n".clone()) is .None
+}
+
+test "exact_cache_recommended_only_when_eligible_and_disabled" {
+    let rt = t_runtime(true, true, false)
+    assert wd_exact_cache_recommended_issue(WdMode.Full, rt.clone(), true) is .None
+    assert wd_exact_cache_recommended_issue(WdMode.Rtk, rt.clone(), false) is .None
+    match wd_exact_cache_recommended_issue(WdMode.Headroom, rt, false) {
+        .Some(i) => { assert i.id == "exact_cache_recommended"; assert i.repair_action is .Some("enable_semantic_cache") }
+        .None => { assert false }
+    }
+}
+
+test "doctor_report_marks_no_clients_and_status_summary" {
+    provide { std.sys.Host, std.os.Libc } {
+    let input = t_input(t_runtime(false, false, false))
+    input.desired_mode = Option<WdMode>.Some(WdMode.Full)
+    input.runtime.installed = false
+    input.semantic_cache_enabled = true
+    input.retagging_enabled = true
+    let rep = wd_build_doctor_report(input, 1000000000000i64, Vec.new<WdIssue>())
+    assert wd_contains(rep.summary.clone(), "may need attention".clone())
+    let found = false
+    let i: u64 = 0
+    loop {
+        if i >= rep.issues.len() { break }
+        if rep.issues[i].id == "no_headroom_clients" { found = true }
+        i += 1
+    }
+    assert found
+    }
+}
+
+test "doctor_report_json_contract_fields" {
+    provide { std.sys.Host, std.os.Libc } {
+    let rt = t_runtime(false, false, false)
+    rt.repo_memory_mcp_configured = Option<bool>.Some(false)
+    let input = t_input(rt)
+    input.desired_mode = Option<WdMode>.Some(WdMode.Rtk)
+    let rep = wd_build_doctor_report(input, 1000000000000i64, Vec.new<WdIssue>())
+    let js = wd_doctor_report_json(rep)
+    assert wd_contains(js.clone(), "\"status\": \"warning\"".clone())
+    assert wd_contains(js.clone(), "\"issues\": [".clone())
+    assert wd_contains(js.clone(), "\"repairAction\":".clone())
+    assert wd_contains(js.clone(), "repo_memory_mcp_not_configured".clone())
+    }
+}
+
+test "repo_intelligence_issue_detects_missing_stale_and_corrupt" {
+    provide { std.sys.Host, std.os.Libc } {
+    // missing repo folder
+    let sum = WdRepoSummary { repo_root: "/nonexistent/wd-repo-xyz".clone(), indexed_at: "2020-01-01T00:00:00Z".clone(), indexer_version: Option<str>.Some("path-graph-v13".clone()), index_metadata: Option<WdIndexMeta>.None }
+    match wd_repo_intelligence_issue(sum, 0i64) {
+        .Some(i) => { assert i.id == "repo_intelligence_repo_missing"; assert i.repair_action is .Some("clear_repo_intelligence_index") }
+        .None => { assert false }
+    }
+    }
+}
+
+test "rollback_inventory_has_23_records_in_contract_order" {
+    let recs = wd_managed_change_records()
+    assert recs.len() == 23u64
+    assert recs[0].id == "claude-code-routing"
+    assert recs[0].marker_id == "ai-switchboard:claude_code"
+    assert recs[22].id == "plugins-backups"
+    assert recs[22].backup_path is .Some(_)
+    assert recs[18].id == "managed-storage"
+    assert recs[18].backup_path is .None
+}
+
+test "rollback_plan_modes_and_statuses_match_ts_contract" {
+    let recs = wd_managed_change_records()
+    let plans = wd_build_rollback_plans(recs)
+    assert plans.len() == 23u64
+    assert plans[0].mode == "backup_restore"
+    assert plans[0].status == "ready_for_review"
+    let i: u64 = 0
+    loop {
+        if i >= plans.len() { break }
+        if plans[i].record_id == "plugins-backups" { assert plans[i].mode == "managed_block_removal" }
+        if plans[i].record_id == "managed-storage" { assert plans[i].mode == "cleanup_inventory"; assert plans[i].status == "cleanup_only" }
+        i += 1
+    }
+    assert plans[0].target_summary == "~/.zshrc, ~/.zprofile, ~/.claude/settings.json, ~/.claude/settings.local.json"
+    assert plans[22].target_summary == "Managed footprint discovered by add-on health checks"
+}
+
+test "rollback_execution_preview_contract_and_undo_order" {
+    let recs = wd_managed_change_records()
+    let previews = wd_build_exec_previews(recs)
+    assert previews.len() == 23u64
+    assert previews[0].execution_status == "blocked_until_confirmed"
+    assert previews[0].confirmation_phrase == "Restore ai-switchboard:claude_code for Claude Code routing"
+    assert previews[0].undo_all_order == 1u64
+    assert previews[0].native_write_status == "not_executed"
+    assert previews[0].backend_action == "restore_backup_or_remove_marker"
+    assert wd_contains(previews[0].blocked_reason.clone(), "blocked until the user confirms".clone())
+    let i: u64 = 0
+    loop {
+        if i >= previews.len() { break }
+        if previews[i].plan.record_id == "managed-storage" {
+            assert previews[i].execution_status == "cleanup_inventory_only"
+            assert previews[i].backend_action == "cleanup_inventory_review"
+            assert previews[i].undo_all_order == 19u64
+        }
+        i += 1
+    }
+}
+
+test "rollback_undo_all_ts_preview_splits_15_executable_8_manual" {
+    let recs = wd_managed_change_records()
+    let text = wd_format_undo_all_preview(recs.clone())
+    assert wd_contains(text.clone(), "Executable native rows: 15".clone())
+    assert wd_contains(text.clone(), "Manual or cleanup rows: 8".clone())
+    assert wd_contains(text.clone(), "1. Codex routing (codex-routing) — Restore ai-switchboard:codex_cli for Codex routing".clone())
+    assert wd_contains(text.clone(), "- AI Switchboard runtime (managed-storage) — cleanup_inventory_only".clone())
+    let js = wd_undo_all_ts_json(recs)
+    assert wd_contains(js.clone(), "\"executable\": [".clone())
+    assert wd_contains(js.clone(), "\"manual\": [".clone())
+}
+
+test "rollback_inventory_text_and_json_contracts" {
+    let recs = wd_managed_change_records()
+    let text = wd_format_inventory(recs.clone())
+    assert wd_starts_at(text.clone(), 0, "AI Switchboard Rollback Center inventory".clone())
+    assert wd_contains(text.clone(), "## Claude Code routing".clone())
+    assert wd_contains(text.clone(), "## Add-ons".clone())
+    assert wd_ends_with(text.clone(), "Off mode must remove only Switchboard-owned marked changes.".clone())
+    let js = wd_inventory_json(recs)
+    assert wd_contains(js.clone(), "\"recordId\": \"claude-code-routing\"".clone())
+    assert wd_contains(js.clone(), "\"mode\": \"cleanup_inventory\"".clone())
+}
+
+test "rollback_support_sets_match_ts" {
+    assert wd_supports_native_record("codex-routing".clone())
+    assert wd_supports_native_record("zed-ai-routing".clone())
+    assert !wd_supports_native_record("managed-hooks".clone())
+    assert wd_supports_dedicated_record("managed-storage".clone())
+    assert wd_supports_dedicated_record("plugins-backups".clone())
+    assert !wd_supports_dedicated_record("codex-routing".clone())
+}
+
+test "block_apply_inserts_new_block_with_separator" {
+    let existing = "user config\n".clone()
+    let text = wd_apply_block(existing.clone(), "ai-switchboard:test".clone(), "  hello  \n".clone()) ?? "".clone()
+    assert text == "user config\nhello\n"
+    let text2 = wd_apply_block("user-no-newline".clone(), "ai-switchboard:test".clone(), "body".clone()) ?? "".clone()
+    assert text2 == "user-no-newline\nbody\n"
+}
+
+test "block_apply_replaces_legacy_marker_and_preserves_suffix" {
+    let existing = "top\n# >>> headroom:test >>>\nold\n# <<< headroom:test <<<\n\ntail\n".clone()
+    let text = wd_apply_block(existing, "ai-switchboard:test".clone(), "new".clone()) ?? "".clone()
+    assert text == "top\nnew\n\ntail\n"
+}
+
+test "block_apply_and_remove_missing_end_marker_fail" {
+    let existing = "# >>> ai-switchboard:test >>>\nbody\n".clone()
+    assert wd_apply_block(existing.clone(), "ai-switchboard:test".clone(), "new".clone()) is .None
+    assert wd_remove_block(existing, "ai-switchboard:test".clone()) is .None
+}
+
+test "block_remove_removes_block_and_reports_unchanged_when_absent" {
+    let existing = "a\n# >>> ai-switchboard:test >>>\nx\n# <<< ai-switchboard:test <<<\nb\n".clone()
+    let removed = wd_remove_block(existing, "ai-switchboard:test".clone()) ?? "".clone()
+    assert removed == "a\n\nb\n"
+    let same = wd_remove_block("plain\n".clone(), "ai-switchboard:test".clone()) ?? "".clone()
+    assert same == "plain\n"
+}
+
+test "diff_preview_requires_backup_and_confirmation_phrase" {
+    match wd_build_diff_preview("managed-storage".clone(), "~/x".clone(), Option<str>.None, "block".clone()) {
+        .Err(e) => { assert e == "managed-storage does not require a config backup." }
+        .Ok(_) => { assert false }
+    }
+    match wd_build_diff_preview("claude-code-routing".clone(), "  ~/.zshrc  ".clone(), Option<str>.Some("  ".clone()), "  block  ".clone()) {
+        .Ok(p) => {
+            assert p.target_path == "~/.zshrc"
+            assert p.confirmation_phrase == "Apply ai-switchboard:claude_code to ~/.zshrc"
+            assert p.current_managed_block is .None
+            assert p.proposed_managed_block == "block"
+            assert p.safety_notes.len() == 5u64
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "apply_plan_checks_exact_confirmation_and_filters_notes" {
+    let p = match wd_build_diff_preview("claude-code-routing".clone(), "~/.zshrc".clone(), Option<str>.None, "block".clone()) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return }
+    }
+    match wd_build_apply_plan(p.clone(), "x\n".clone(), "wrong".clone()) {
+        .Err(e) => { assert e == "confirmation phrase does not match managed config preview." }
+        .Ok(_) => { assert false }
+    }
+    match wd_build_apply_plan(p.clone(), "x\n".clone(), p.confirmation_phrase.clone()) {
+        .Ok(plan) => {
+            assert plan.changed
+            assert plan.next_text == "x\nblock\n"
+            assert !wd_contains_ci(wd_join(plan.safety_notes.clone(), " | "), "dry-run report".clone())
+            assert plan.safety_notes.len() == 7u64
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+test "native_preview_reports_blocked_marker_missing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-natprev")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wd_joinp(root.clone(), ".local/share".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let p = match wd_preview_managed_rollback("codex-routing".clone()) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; return }
+            }
+            assert p.owner == "Codex routing"
+            assert p.marker == "ai-switchboard:codex_cli"
+            assert p.status == "blocked"
+            assert !p.marker_present
+            assert p.confirmation_phrase == "Restore ai-switchboard:codex_cli for Codex routing"
+            match p.blocked_reason.clone() {
+                .Some(r) => { assert r == "Managed Codex routing marker is not present in the target config." }
+                .None => { assert false }
+            }
+        }
+    }
+}
+
+test "sidecar_preview_blocked_when_config_absent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-sideprev")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let p = match wd_preview_managed_rollback("cursor-routing".clone()) {
+                .Ok(p) => p,
+                .Err(_) => { assert false; return }
+            }
+            assert p.owner == "Cursor routing"
+            assert p.marker == "ai-switchboard:cursor"
+            assert p.status == "blocked"
+            assert p.backup_exists
+            assert p.blocked_reason is .Some("Managed Cursor routing marker is not present in the sidecar config.")
+        }
+    }
+}
+
+test "sidecar_execute_removes_block_clears_state_and_creates_backup" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-sideexec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wd_joinp(root.clone(), ".local/share".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = match wd_planned_sidecar_routing_path("cursor".clone()) { .Some(p) => p, .None => { assert false; return } }
+            let _ = wd_make_dir_all(wd_path_parent(path.clone()) ?? root.clone())
+            let body = "# >>> ai-switchboard:cursor >>>\nreversible Cursor routing-intent sidecar\nhttp://127.0.0.1:6767/v1\n# <<< ai-switchboard:cursor <<<\n"
+            let _ = wd_write_text(path.clone(), body)
+            // seed state with cursor configured
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_write_text(wd_setup_state_path(), "{\"configuredClients\":{\"cursor\":\"ts\"},\"rememberedClients\":{},\"managedShellFiles\":{},\"rememberedShellFiles\":{},\"rtkDisabled\":false,\"switchboardMode\":null,\"savingsMode\":null}\n")
+            match wd_execute_managed_rollback("cursor-routing".clone(), "".clone(), "wrong".clone()) {
+                .Err(e) => { assert e == "Rollback confirmation phrase does not match." }
+                .Ok(_) => { assert false }
+            }
+            let res = match wd_execute_managed_rollback("cursor-routing".clone(), "".clone(), "Restore ai-switchboard:cursor for Cursor routing".clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert res.restored_from == "Switchboard-owned cursor sidecar block removed."
+            assert res.safety_backup_path is .Some(_)
+            let content = wd_read_text(path.clone()) ?? ""
+            assert !wd_contains(content.clone(), "ai-switchboard:cursor".clone())
+            let st = wd_read_text(wd_setup_state_path()) ?? ""
+            assert !wd_contains(st.clone(), "\"cursor\"".clone())
+            assert wd_contains(res.verification[3].clone(), "Setup state was cleared for cursor Off-mode parity.".clone())
+        }
+    }
+}
+
+test "native_execute_restores_backup_and_validates_sibling_path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-natexec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wd_joinp(root.clone(), ".local/share".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let target = wd_grok_config_path()
+            let _ = wd_make_dir_all(wd_path_parent(target.clone()) ?? root.clone())
+            let managed = "# user\n# >>> ai-switchboard:grok >>>\nmodels_base_url = \"http://127.0.0.1:6767/v1\"\n# <<< ai-switchboard:grok <<<\n"
+            let _ = wd_write_text(target.clone(), managed)
+            let backup = "${target}.headroom-backup-20260101000000"
+            let _ = wd_write_text(backup.clone(), "# user original\n")
+            // wrong confirm
+            match wd_execute_managed_rollback("grok-routing".clone(), backup.clone(), "nope".clone()) {
+                .Err(e) => { assert e == "Rollback confirmation phrase does not match." }
+                .Ok(_) => { assert false }
+            }
+            // non-sibling backup error
+            let other = wd_joinp(root.clone(), "elsewhere.toml.headroom-backup-20260101000000".clone())
+            let _ = wd_write_text(other.clone(), "x".clone())
+            match wd_execute_managed_rollback("grok-routing".clone(), other, "Restore ai-switchboard:grok for Grok / xAI CLI routing".clone()) {
+                .Err(e) => { assert e == "Rollback backup must live next to the managed config." }
+                .Ok(_) => { assert false }
+            }
+            let res = match wd_execute_managed_rollback("grok-routing".clone(), backup.clone(), "Restore ai-switchboard:grok for Grok / xAI CLI routing".clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert res.restored_from == backup
+            assert res.safety_backup_path is .Some(_)
+            assert (wd_read_text(target) ?? "") == "# user original\n"
+        }
+    }
+}
+
+test "validate_managed_rollback_backup_path_errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-validate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let target = wd_joinp(root.clone(), "config.toml".clone())
+        let good = "${target}.headroom-backup-1"
+        let _ = wd_write_text(good.clone(), "x".clone())
+        let badname = wd_joinp(root.clone(), "config.toml.bak".clone())
+        let _ = wd_write_text(badname.clone(), "x".clone())
+        assert wd_validate_backup_path(target.clone(), good) is .None
+        match wd_validate_backup_path(target.clone(), badname) {
+            .Some(e) => { assert e == "Rollback backup must use the Switchboard headroom-backup naming pattern." }
+            .None => { assert false }
+        }
+        match wd_validate_backup_path(target, wd_joinp(root, "config.toml.headroom-backup-missing".clone())) {
+            .Some(e) => { assert e == "Rollback backup file does not exist." }
+            .None => { assert false }
+        }
+    }
+}
+
+test "latest_headroom_backup_picks_sorted_max" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-latest")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let target = wd_joinp(root.clone(), "config.toml".clone())
+        let _ = wd_write_text("${target}.headroom-backup-20260101000000".clone(), "a".clone())
+        let _ = wd_write_text("${target}.headroom-backup-20260102000000".clone(), "b".clone())
+        match wd_latest_backup(target, true) {
+            .Some(b) => { assert wd_ends_with(b.clone(), "config.toml.headroom-backup-20260102000000".clone()) }
+            .None => { assert false }
+        }
+    }
+}
+
+test "dedicated_repo_intelligence_preview_and_execute_contract" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-repo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wd_joinp(root.clone(), ".local/share".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let p0 = match wd_dedicated_preview("repo-intelligence".clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert p0.status == "blocked"
+            assert p0.blocked_reason is .Some("No saved Repo Intelligence summary exists in managed storage.")
+            let path = wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "repo-intelligence-latest.json".clone())
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_write_text(path.clone(), "{}".clone())
+            let p1 = match wd_dedicated_preview("repo-intelligence".clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert p1.status == "ready"
+            assert p1.marker_present
+            assert p1.confirmation_phrase == "Clear repo-intelligence-latest.json for Repo Intelligence"
+            match wd_execute_dedicated("repo-intelligence".clone(), "bad".clone()) {
+                .Err(e) => { assert e == "Rollback confirmation phrase does not match." }
+                .Ok(_) => { assert false }
+            }
+            let res = match wd_execute_dedicated("repo-intelligence".clone(), "Clear repo-intelligence-latest.json for Repo Intelligence".clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert !wd_path_exists(path)
+            assert res.verification.len() == 4u64
+        }
+    }
+}
+
+test "dedicated_login_item_preview_and_execute" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-login")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_CONFIG_HOME", wd_joinp(root.clone(), ".config".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let entry = wd_joinp(wd_joinp(wd_config_home(), "autostart".clone()), "ai-switchboard.desktop".clone())
+            let _ = wd_make_dir_all(wd_joinp(wd_config_home(), "autostart".clone()))
+            let _ = wd_write_text(entry.clone(), "[Desktop Entry]\nExec=/opt/ai-switchboard/ai-switchboard --autostart\n".clone())
+            let p = match wd_dedicated_preview("login-item".clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert p.status == "ready"
+            assert p.confirmation_phrase == "Remove com.tarunagarwal.mac-ai-switchboard XDG autostart entry for Launch at login"
+            let res = match wd_execute_dedicated("login-item".clone(), p.confirmation_phrase.clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert !wd_path_exists(entry)
+            assert wd_contains(res.restored_from.clone(), "Removed managed XDG autostart entries:".clone())
+        }
+    }
+}
+
+test "dedicated_managed_storage_preview_and_execute" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-storage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wd_joinp(root.clone(), ".local/share".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let app = wd_app_data_dir()
+            let _ = wd_make_dir_all(wd_joinp(app.clone(), "config".clone()))
+            let _ = wd_write_text(wd_joinp(wd_joinp(app.clone(), "config".clone()), "x.json".clone()), "{}".clone())
+            let p = match wd_dedicated_preview("managed-storage".clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert p.status == "ready"
+            assert p.marker == "managed storage path"
+            let res = match wd_execute_dedicated("managed-storage".clone(), "Delete managed storage for AI Switchboard runtime".clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert !wd_path_exists(app)
+            assert wd_contains(res.restored_from.clone(), "Removed managed runtime storage paths:".clone())
+            assert res.safety_backup_path is .None
+        }
+    }
+}
+
+test "native_undo_all_preview_and_execute_requires_confirmation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-undoall")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wd_joinp(root.clone(), ".local/share".clone()))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let p = wd_preview_undo_all()
+            assert p.status == "blocked"
+            assert p.ready.len() == 0u64
+            assert p.blocked.len() == 15u64
+            match wd_execute_undo_all("wrong".clone()) {
+                .Err(e) => { assert e == "Undo-all confirmation phrase does not match." }
+                .Ok(_) => { assert false }
+            }
+            // make one native row ready: grok config + backup
+            let target = wd_grok_config_path()
+            let _ = wd_make_dir_all(wd_path_parent(target.clone()) ?? root.clone())
+            let _ = wd_write_text(target.clone(), "# >>> ai-switchboard:grok >>>\nmodels_base_url = \"http://127.0.0.1:6767/v1\"\n# <<< ai-switchboard:grok <<<\n".clone())
+            let backup = "${target}.headroom-backup-20260101000000"
+            let _ = wd_write_text(backup.clone(), "# original\n".clone())
+            let p2 = wd_preview_undo_all()
+            assert p2.status == "ready"
+            assert p2.ready.len() == 1u64
+            assert p2.ready[0].record_id == "grok-routing"
+            let res = match wd_execute_undo_all("Undo all ready Switchboard native rollback rows".clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert res.executed.len() == 1u64
+            assert res.verification.len() == 4u64
+            assert wd_contains(res.verification[3].clone(), "Executed Grok / xAI CLI routing (grok-routing)".clone())
+            assert (wd_read_text(target) ?? "") == "# original\n"
+        }
+    }
+}
+
+test "doctor_finalize_status_ok_warning_error" {
+    let ok = wd_doctor_finalize(Vec.new<WdIssue>())
+    assert wd_severity_snake(ok.status) == "ok"
+    assert wd_contains(ok.summary.clone(), "No switchboard issues detected".clone())
+    let warn_list: Vec<WdIssue> = Vec.new<WdIssue>()
+    warn_list.push(wd_issue("w".clone(), "w".clone(), "w".clone(), WdSeverity.Warning, Option<str>.None))
+    let warn = wd_doctor_finalize(warn_list)
+    assert wd_severity_snake(warn.status) == "warning"
+    let err_list: Vec<WdIssue> = Vec.new<WdIssue>()
+    err_list.push(wd_issue("w".clone(), "w".clone(), "w".clone(), WdSeverity.Warning, Option<str>.None))
+    err_list.push(wd_issue("e".clone(), "e".clone(), "e".clone(), WdSeverity.Error, Option<str>.None))
+    let err = wd_doctor_finalize(err_list)
+    assert wd_severity_snake(err.status) == "error"
+    assert err.summary == "Doctor found a blocking switchboard issue."
+}
+
+test "managed_files_backup_prunes_to_three_and_keeps_content" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-backup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let path = wd_joinp(root.clone(), "provider.json".clone())
+        let _ = wd_write_text(path.clone(), "{\"token\":\"fixture-only\"}".clone())
+        let _ = wd_write_text("${path}.headroom-backup-20200101000000".clone(), "old1".clone())
+        let _ = wd_write_text("${path}.headroom-backup-20200102000000".clone(), "old2".clone())
+        let _ = wd_write_text("${path}.headroom-backup-20200103000000".clone(), "old3".clone())
+        let b = wd_backup_if_exists(path.clone())
+        assert b is .Some(_)
+        let names = wd_list_names(root.clone())
+        let count: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= names.len() { break }
+            if wd_contains(names[i].clone(), ".headroom-backup-".clone()) { count += 1u64 }
+            i += 1
+        }
+        assert count == 3u64
+    }
+}

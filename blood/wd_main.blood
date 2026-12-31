@@ -1,0 +1,370 @@
+namespace switchboard
+
+const WD_USAGE: str = "wave_d Blood port (AI Switchboard doctor + rollback center)\n\nUsage:\n  wave_d doctor [--json] [--home DIR] [--repair] [--dry-run]\n  wave_d rollback inventory [--json]\n  wave_d rollback plan <record> [--json]\n  wave_d rollback execution-previews [--json]\n  wave_d rollback exec-preview <record> [--json]\n  wave_d rollback undo-all-preview [--json]\n  wave_d rollback native-undo-all-preview [--json]\n  wave_d rollback preview <record> [--json]\n  wave_d rollback dedicated-preview <record> [--json]\n  wave_d rollback execute <record> --confirm PHRASE [--backup PATH] [--json]\n  wave_d rollback dedicated-execute <record> --confirm PHRASE [--json]\n  wave_d rollback undo-all --confirm PHRASE [--json]\n  wave_d rollback block-apply --marker ID --existing FILE --block TEXT\n  wave_d rollback block-remove --marker ID --existing FILE\n  wave_d rollback diff-preview <record> --target PATH --block TEXT [--current TEXT] [--json]\n  wave_d rollback apply-plan <record> --target PATH --block TEXT --existing FILE --confirm PHRASE [--current TEXT] [--json]\n"
+
+pub fn wd_emit(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch { e => false }
+}
+
+pub fn wd_emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    if wd_emit(s) { return wd_emit("\n".clone()) }
+    false
+}
+
+pub fn wd_arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == flag && i + 1u64 < args.len() { return Option<str>.Some(args[i + 1u64].clone()) }
+        i += 1
+    }
+    Option<str>.None
+}
+
+pub fn wd_has_arg(args: Vec<str>, flag: str) -> bool {
+    args.contains(flag)
+}
+
+pub fn wd_positional_after(args: Vec<str>, anchor: str, skip: u64) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == anchor {
+            let idx = i + 1u64 + skip
+            if idx < args.len() {
+                let cand = args[idx].clone()
+                if !wd_starts_at(cand.clone(), 0, "--".clone()) { return Option<str>.Some(cand) }
+            }
+            return Option<str>.None
+        }
+        i += 1
+    }
+    Option<str>.None
+}
+
+pub fn wd_setup_mode_str() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = wd_setup_state_root()
+    match wd_jget_str(root, "switchboardMode".clone()) { .Some(s) => s, .None => "".clone() }
+}
+
+pub fn wd_run_doctor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let input = wd_load_doctor_input()
+    match wd_arg_value(args.clone(), "--mode".clone()) {
+        .Some(m) => { input.desired_mode = wd_mode_parse(wd_ascii_lower(m)) }
+        .None => {}
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let linux = wd_linux_platform_issues()
+    let report = wd_build_doctor_report(input.clone(), now_ns, linux)
+    let as_json = wd_has_arg(args.clone(), "--json".clone())
+    if wd_has_arg(args.clone(), "--dry-run".clone()) {
+        let actions = wd_repair_plan(report.clone())
+        let _ = wd_emit_line(wd_repair_plan_json(actions, report))
+        return 0u8
+    }
+    if wd_has_arg(args.clone(), "--repair".clone()) {
+        let actions = wd_repair_plan(report)
+        let executable = wd_repair_executable_actions(actions.clone())
+        let deferred = wd_repair_deferred_actions(actions)
+        let executed: Vec<str> = Vec.new<str>()
+        let failures: Vec<str> = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= executable.len() { break }
+            let action = executable[i].clone()
+            match wd_execute_repair_action(action.clone(), input.clone()) {
+                .Some(err) => failures.push("${action}: ${err}".clone()),
+                .None => executed.push(action.clone()),
+            }
+            i += 1
+        }
+        let summary = wd_summarize_repair_all_failures(failures.clone())
+        let _ = wd_emit_line(wd_repair_result_json(executed, failures, deferred))
+        match summary {
+            .Some(_) => return 1u8,
+            .None => return 0u8,
+        }
+    }
+    if as_json {
+        let _ = wd_emit_line(wd_doctor_report_json(report))
+    } else {
+        let out = std.bytes.Bytes.new()
+        out.push_str("status: ${wd_severity_snake(report.status)}\n")
+        out.push_str("summary: ${report.summary}\n")
+        let j: u64 = 0
+        loop {
+            if j >= report.issues.len() { break }
+            let it = report.issues[j].clone()
+            out.push_str("- [${wd_severity_snake(it.severity)}] ${it.id}: ${it.title}\n")
+            out.push_str("  ${it.body}\n")
+            match it.repair_action.clone() {
+                .Some(a) => out.push_str("  repairAction: ${a}\n"),
+                .None => {}
+            }
+            j += 1
+        }
+        let _ = wd_emit(out.to_str() ?? "")
+    }
+    0u8
+}
+
+pub fn wd_backend_preview_text(p: WdRollbackPreview) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("record: ${p.record_id}\nowner: ${p.owner}\ntarget: ${p.target_path}\n")
+    out.push_str("marker: ${p.marker}\n")
+    match p.backup_path.clone() { .Some(b) => out.push_str("backup: ${b}\n"), .None => out.push_str("backup: none\n") }
+    out.push_str("status: ${p.status}\nmarkerPresent: ${p.marker_present}\nbackupExists: ${p.backup_exists}\n")
+    out.push_str("confirmation: ${p.confirmation_phrase}\nproposed: ${p.proposed_action}\n")
+    match p.blocked_reason.clone() { .Some(r) => out.push_str("blockedReason: ${r}\n"), .None => {} }
+    out.to_str() ?? ""
+}
+
+pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let sub = match wd_positional_after(args.clone(), "rollback".clone(), 0u64) { .Some(s) => s, .None => { let _ = wd_emit_line(WD_USAGE.clone()); return 2u8 } }
+    let want_json = wd_has_arg(args.clone(), "--json".clone())
+    if sub == "inventory" || sub == "plans" {
+        let recs = wd_managed_change_records()
+        if want_json {
+            let _ = wd_emit_line(wd_inventory_json(recs))
+        } else {
+            let _ = wd_emit_line(wd_format_inventory(recs))
+        }
+        return 0u8
+    }
+    if sub == "plan" {
+        let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
+        match wd_find_record(id.clone()) {
+            .Some(rec) => {
+                let plan = wd_build_rollback_plan(rec)
+                if want_json {
+                    let _ = wd_emit_line(wd_jpretty(WdJVal.Obj(wd_plan_members(plan))))
+                } else {
+                    let _ = wd_emit_line(wd_format_rollback_plan(plan))
+                }
+                return 0u8
+            }
+            .None => { std.sys.Stdio.eprintln("unknown managed change record: ${id}"); return 1u8 }
+        }
+    }
+    if sub == "execution-previews" {
+        let recs = wd_managed_change_records()
+        if want_json {
+            let _ = wd_emit_line(wd_exec_previews_json(recs))
+        } else {
+            let previews = wd_build_exec_previews(recs)
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            loop {
+                if i >= previews.len() { break }
+                if i > 0u64 { out.push_str("\n") }
+                out.push_str(wd_format_exec_preview(previews[i].clone()))
+                i += 1
+            }
+            let _ = wd_emit(out.to_str() ?? "")
+        }
+        return 0u8
+    }
+    if sub == "exec-preview" {
+        let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
+        let recs = wd_managed_change_records()
+        let idx: u64 = std.u64.MAX
+        let rec_opt: Option<WdChangeRecord> = Option<WdChangeRecord>.None
+        let i: u64 = 0
+        loop {
+            if i >= recs.len() { break }
+            if recs[i].id == id { idx = i; rec_opt = Option<WdChangeRecord>.Some(recs[i].clone()) }
+            i += 1
+        }
+        match rec_opt {
+            .Some(rec) => {
+                let prev = wd_build_exec_preview(rec, idx)
+                if want_json {
+                    let _ = wd_emit_line(wd_jpretty(WdJVal.Obj(wd_exec_preview_members(prev))))
+                } else {
+                    let _ = wd_emit_line(wd_format_exec_preview(prev))
+                }
+                return 0u8
+            }
+            .None => { std.sys.Stdio.eprintln("unknown managed change record: ${id}"); return 1u8 }
+        }
+    }
+    if sub == "undo-all-preview" {
+        let recs = wd_managed_change_records()
+        if want_json {
+            let _ = wd_emit_line(wd_undo_all_ts_json(recs))
+        } else {
+            let _ = wd_emit_line(wd_format_undo_all_preview(recs))
+        }
+        return 0u8
+    }
+    if sub == "native-undo-all-preview" {
+        let p = wd_preview_undo_all()
+        if want_json { let _ = wd_emit_line(wd_undo_all_preview_json(p)) }
+        else {
+            let out = std.bytes.Bytes.new()
+            out.push_str("status: ${p.status}\nconfirmation: ${p.confirmation_phrase}\nready: ${p.ready.len()}\nblocked: ${p.blocked.len()}\n")
+            let i: u64 = 0
+            loop {
+                if i >= p.ready.len() { break }
+                out.push_str("- ready ${p.ready[i].record_id}\n")
+                i += 1u64
+            }
+            let j: u64 = 0
+            loop {
+                if j >= p.blocked.len() { break }
+                out.push_str("- blocked ${p.blocked[j].record_id}\n")
+                j += 1u64
+            }
+            let _ = wd_emit(out.to_str() ?? "")
+        }
+        return 0u8
+    }
+    if sub == "preview" || sub == "dedicated-preview" {
+        let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
+        let res = if sub == "dedicated-preview" || wd_supports_dedicated_record(id.clone()) {
+            wd_dedicated_preview(id.clone())
+        } else {
+            wd_preview_managed_rollback(id.clone())
+        }
+        match res {
+            .Ok(p) => {
+                if want_json { let _ = wd_emit_line(wd_rollback_preview_json(p)) }
+                else { let _ = wd_emit_line(wd_backend_preview_text(p)) }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+    }
+    if sub == "execute" || sub == "dedicated-execute" {
+        let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
+        let confirm = wd_arg_value(args.clone(), "--confirm".clone()) ?? "".clone()
+        let backup = wd_arg_value(args.clone(), "--backup".clone()) ?? "".clone()
+        let res = if sub == "dedicated-execute" || wd_supports_dedicated_record(id.clone()) {
+            wd_execute_dedicated(id.clone(), confirm)
+        } else {
+            wd_execute_managed_rollback(id.clone(), backup, confirm)
+        }
+        match res {
+            .Ok(r) => {
+                if want_json { let _ = wd_emit_line(wd_rollback_result_json(r)) }
+                else { let _ = wd_emit_line("restored ${r.record_id} (${r.owner}): ${r.restored_from}") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+    }
+    if sub == "undo-all" {
+        let confirm = wd_arg_value(args.clone(), "--confirm".clone()) ?? "".clone()
+        match wd_execute_undo_all(confirm) {
+            .Ok(r) => {
+                if want_json { let _ = wd_emit_line(wd_undo_all_result_json(r)) }
+                else { let _ = wd_emit_line("undo-all executed ${r.executed.len()} row(s)") }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+    }
+    if sub == "block-apply" || sub == "block-remove" {
+        let marker = wd_arg_value(args.clone(), "--marker".clone()) ?? "".clone()
+        let file = match wd_arg_value(args.clone(), "--existing".clone()) { .Some(f) => f, .None => return 2u8 }
+        let existing = match wd_read_text(file) { .Some(t) => t, .None => return 1u8 }
+        if sub == "block-apply" {
+            let block = wd_arg_value(args.clone(), "--block".clone()) ?? "".clone()
+            if block.trim().len() == 0u64 { std.sys.Stdio.eprintln("proposedManagedBlock is required."); return 1u8 }
+            match wd_apply_block(existing.clone(), marker.clone(), block) {
+                .Some(next) => {
+                    let changed = next != existing
+                    let obj: Vec<WdJMember> = Vec.new<WdJMember>()
+                    wd_jm_push(mut obj, "text", WdJVal.Str(next))
+                    wd_jm_push(mut obj, "changed", WdJVal.Bool(changed))
+                    let _ = wd_emit_line(wd_jpretty(WdJVal.Obj(obj)))
+                    return 0u8
+                }
+                .None => { std.sys.Stdio.eprintln("managed marker ${marker} is missing an end marker."); return 1u8 }
+            }
+        } else {
+            match wd_remove_block(existing.clone(), marker.clone()) {
+                .Some(next) => {
+                    let changed = next != existing
+                    let obj: Vec<WdJMember> = Vec.new<WdJMember>()
+                    wd_jm_push(mut obj, "text", WdJVal.Str(next))
+                    wd_jm_push(mut obj, "changed", WdJVal.Bool(changed))
+                    let _ = wd_emit_line(wd_jpretty(WdJVal.Obj(obj)))
+                    return 0u8
+                }
+                .None => { std.sys.Stdio.eprintln("managed marker ${marker} is missing an end marker."); return 1u8 }
+            }
+        }
+    }
+    if sub == "diff-preview" || sub == "apply-plan" {
+        let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
+        let target = wd_arg_value(args.clone(), "--target".clone()) ?? "".clone()
+        let block = wd_arg_value(args.clone(), "--block".clone()) ?? "".clone()
+        let current_opt: Option<str> = match wd_arg_value(args.clone(), "--current-file".clone()) {
+            .Some(f) => wd_read_text(f),
+            .None => wd_arg_value(args.clone(), "--current".clone()),
+        }
+        let preview = match wd_build_diff_preview(id.clone(), target, current_opt, block) {
+            .Ok(p) => p,
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+        if sub == "diff-preview" {
+            if want_json { let _ = wd_emit_line(wd_jpretty(WdJVal.Obj(wd_diff_preview_members(preview)))) }
+            else { let _ = wd_emit_line(wd_format_diff_preview(preview)) }
+            return 0u8
+        }
+        let confirm = wd_arg_value(args.clone(), "--confirm".clone()) ?? "".clone()
+        let existing_file = match wd_arg_value(args.clone(), "--existing".clone()) { .Some(f) => f, .None => return 2u8 }
+        let existing = wd_read_text(existing_file) ?? "".clone()
+        match wd_build_apply_plan(preview, existing, confirm) {
+            .Ok(plan) => {
+                if want_json { let _ = wd_emit_line(wd_jpretty(WdJVal.Obj(wd_apply_plan_members(plan)))) }
+                else { let _ = wd_emit_line(wd_format_apply_plan(plan)) }
+                return 0u8
+            }
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+    }
+    let _ = wd_emit_line(WD_USAGE.clone());
+    2u8
+}
+
+pub fn wd_dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if args.len() >= 1u64 && args[0] == "doctor" { return wd_run_doctor(args) }
+    if args.len() >= 1u64 && args[0] == "doctor-pure" {
+        let _ = wd_emit_line(wd_eval_doctor_pure(args))
+        return 0u8
+    }
+    if args.len() >= 1u64 && args[0] == "rollback" { return wd_run_rollback(args) }
+    if args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        let _ = wd_emit_line(WD_USAGE.clone())
+        return 0u8
+    }
+    let _ = wd_emit_line(WD_USAGE.clone());
+    2u8
+}
+
+pub fn wd_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let home_opt = wd_arg_value(args.clone(), "--home".clone())
+    match home_opt {
+        .Some(home) => {
+            let patch = std.sys.EnvPatch.new()
+            patch = patch.clone().set("HOME".clone(), home.clone()) catch { e => std.sys.EnvPatch.new() }
+            patch = patch.clone().set("XDG_CONFIG_HOME".clone(), wd_joinp(home.clone(), ".config".clone())) catch { e => std.sys.EnvPatch.new() }
+            patch = patch.clone().set("XDG_DATA_HOME".clone(), wd_joinp(home.clone(), ".local/share".clone())) catch { e => std.sys.EnvPatch.new() }
+            patch = patch.clone().set("XDG_CACHE_HOME".clone(), wd_joinp(home.clone(), ".cache".clone())) catch { e => std.sys.EnvPatch.new() }
+            patch = patch.unset("CODEX_HOME".clone())
+            patch = patch.unset("CONTINUE_PATH_ROOT".clone())
+            patch = patch.unset("AIDER_CONFIG_PATH".clone())
+            patch = patch.unset("GOOSE_PATH_ROOT".clone())
+            provide { std.sys.Env.Overlay(move patch) } {
+                wd_dispatch(args)
+            }
+        }
+        .None => wd_dispatch(args),
+    }
+}
+

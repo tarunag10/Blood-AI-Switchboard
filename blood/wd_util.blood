@@ -1,0 +1,464 @@
+namespace switchboard
+
+// Shared utility helpers (namespace wave_d).
+
+pub fn wd_dup_str(x: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(x)
+    wd_bt(b)
+}
+
+pub fn wd_bt(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+pub fn wd_starts_at(s: str, at: u64, needle: str) -> bool {
+    let n = needle.len()
+    if at + n > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        if s.byte(at + i) != needle.byte(i) { return false }
+        continue(i + 1)
+    }
+}
+
+pub fn wd_utrim(s: str) -> str {
+    s.trim()
+}
+
+pub fn wd_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    wd_bt(out)
+}
+
+pub fn wd_home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => { if h.len() > 0 { h } else { "/".clone() } }
+        .None => "/".clone(),
+    }
+}
+
+pub fn wd_env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+pub fn wd_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => { if v.len() > 0 { .Some(v) } else { .None } }
+        .None => .None,
+    }
+}
+
+pub fn wd_joinp(a: str, b: str) -> str {
+    if a.len() == 0 { return b.clone() }
+    if a.byte(a.len() - 1) == 47u8 { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+pub fn wd_path_file_name(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0u64 { return .None }
+    loop {
+        if n <= 1u64 { break }
+        if path.byte(n - 1) != 47u8 { break }
+    }
+    let trimmed = path[0..n]
+    if trimmed == "/" || trimmed == "." || trimmed == ".." { return .None }
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if trimmed.byte(i) == 47u8 { start = i + 1 }
+        continue(i + 1)
+    }
+    let name = trimmed[start..n]
+    if name.len() == 0u64 { return .None }
+    .Some(name.clone())
+}
+
+pub fn wd_path_parent(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0u64 { return .None }
+    let mut_n = n
+    loop {
+        if mut_n <= 1u64 { break }
+        if path.byte(mut_n - 1) != 47u8 { break }
+        mut_n -= 1
+    }
+    let trimmed = path[0..mut_n]
+    let found: u64 = 0
+    let last: u64 = std.u64.MAX
+    loop (i: u64 = 0) {
+        if i >= trimmed.len() { break }
+        if trimmed.byte(i) == 47u8 { last = i; found = 1 }
+        continue(i + 1)
+    }
+    if found == 0u64 { return .None }
+    if last == 0u64 { return .Some("/".clone()) }
+    .Some(trimmed[0..last].clone())
+}
+
+pub fn wd_basename(path: str) -> str {
+    match wd_path_file_name(path) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+// ---- filesystem helpers ----
+
+pub fn wd_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { e => false }
+}
+
+pub fn wd_read_text(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { e => .None }
+}
+
+pub fn wd_write_text(p: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.write_text(p, text)?
+        true
+    } catch { e => false }
+    ok
+}
+
+pub fn wd_make_dir_all(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(p)?; true } catch { e => false }
+}
+
+pub fn wd_remove_file(p: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    try { std.os.unlink_bytes(std.bytes.of_str(p).view_of())?; true } catch { e => false }
+}
+
+pub fn wd_copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.copy_file(from, to)?; true } catch { e => false }
+}
+
+pub fn wd_remove_dir_all(p: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let listing: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(p)?) } catch { e => .None }
+    match listing {
+        .None => {
+            // Not a directory (or missing): try unlink file.
+            wd_remove_file(p)
+        }
+        .Some(entries) => {
+            let ok = true
+            loop (i: u64 = 0) {
+                if i >= entries.len() { break }
+                let child = wd_joinp(p, entries[i].name)
+                let exists = wd_path_exists(child)
+                if exists {
+                    // Try listing child to decide directory; recurse; fallback unlink.
+                    let is_dir: bool = try { let _ = std.sys.Fs.list(child)?; true } catch { e => false }
+                    if is_dir {
+                        let _ = wd_remove_dir_all(child)
+                    } else {
+                        let _ = wd_remove_file(child)
+                    }
+                }
+                continue(i + 1)
+            }
+            try { std.os.rmdir_bytes(std.bytes.of_str(p).view_of())?; true } catch { e => false }
+        }
+    }
+}
+
+pub fn wd_shell_quote(value: str) -> str {
+    let s = value.replace("\\", "\\\\")
+    let s2 = s.replace("\"", "\\\"")
+    let s3 = s2.replace("$", "\\$")
+    s3.replace("`", "\\`")
+}
+
+pub fn wd_all_shell_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(".zprofile")
+    v.push(".zshrc")
+    v.push(".bash_profile")
+    v.push(".bash_login")
+    v.push(".profile")
+    v.push(".bashrc")
+    v
+}
+
+pub fn wd_claude_settings_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_home_dir(), ".claude"), "settings.json")
+}
+
+pub fn wd_claude_settings_candidates() -> Vec<str> needs { std.sys.Env } {
+    let v: Vec<str> = Vec.new<str>()
+    let dir = wd_joinp(wd_home_dir(), ".claude")
+    v.push(wd_joinp(dir.clone(), "settings.json"))
+    v.push(wd_joinp(dir, "settings.local.json"))
+    v
+}
+
+pub fn wd_headroom_rtk_hook_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".claude"), "hooks"), "headroom-rtk-rewrite.sh")
+}
+
+pub fn wd_headroom_markitdown_hook_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".claude"), "hooks"), "headroom-markitdown-read.sh")
+}
+
+pub fn wd_codex_home() -> str needs { std.sys.Env } {
+    match wd_env_nonempty("CODEX_HOME") {
+        .Some(v) => v,
+        .None => wd_joinp(wd_home_dir(), ".codex"),
+    }
+}
+
+pub fn wd_codex_config_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_codex_home(), "config.toml")
+}
+
+pub fn wd_rtk_codex_agents_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_codex_home(), "AGENTS.md")
+}
+
+pub fn wd_vscode_settings_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".config"), "Code"), "User/settings.json")
+}
+
+pub fn wd_opencode_config_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".config"), "opencode"), "opencode.json")
+}
+pub fn wd_grok_config_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_home_dir(), ".grok"), "config.toml")
+}
+pub fn wd_windsurf_config_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".config"), "Windsurf"), "User"), "settings.json")
+}
+pub fn wd_zed_config_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".config"), "zed"), "settings.json")
+}
+pub fn wd_continue_config_path() -> str needs { std.sys.Env } {
+    let dir = match wd_env_opt("CONTINUE_PATH_ROOT") {
+        .Some(v) => v,
+        .None => match wd_env_opt("HOME") {
+            .Some(h) => wd_joinp(h, ".continue"),
+            .None => wd_joinp(wd_home_dir(), ".continue"),
+        },
+    }
+    wd_joinp(dir, "config.yaml")
+}
+pub fn wd_aider_config_path() -> str needs { std.sys.Env } {
+    match wd_env_opt("AIDER_CONFIG_PATH") {
+        .Some(v) => v,
+        .None => wd_joinp(wd_home_dir(), ".aider.conf.yml"),
+    }
+}
+
+pub fn wd_data_local_dir() -> str needs { std.sys.Env } {
+    match wd_env_nonempty("XDG_DATA_HOME") {
+        .Some(x) => x,
+        .None => wd_joinp(wd_home_dir(), ".local/share"),
+    }
+}
+
+pub fn wd_config_home() -> str needs { std.sys.Env } {
+    match wd_env_nonempty("XDG_CONFIG_HOME") {
+        .Some(x) => x,
+        .None => wd_joinp(wd_home_dir(), ".config"),
+    }
+}
+
+pub fn wd_cache_home() -> str needs { std.sys.Env } {
+    match wd_env_nonempty("XDG_CACHE_HOME") {
+        .Some(x) => x,
+        .None => wd_joinp(wd_home_dir(), ".cache"),
+    }
+}
+
+pub fn wd_tmp_dir() -> str needs { std.sys.Env } {
+    match wd_env_opt("TMPDIR") {
+        .Some(x) => { if x.len() > 0 { x } else { "/tmp".clone() } }
+        .None => "/tmp".clone(),
+    }
+}
+
+pub fn wd_app_data_dir() -> str needs { std.sys.Env } {
+    wd_joinp(wd_data_local_dir(), "ai-switchboard")
+}
+
+pub fn wd_setup_state_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_app_data_dir(), "config"), "client-setup.json")
+}
+
+pub fn wd_goose_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    match wd_env_opt("GOOSE_PATH_ROOT") {
+        .Some(root) => wd_joinp(wd_joinp(root, "config"), "config.yaml"),
+        .None => {
+            let home = wd_home_dir()
+            let lib = wd_joinp(wd_joinp(wd_joinp(wd_joinp(wd_joinp(home.clone(), "Library"), "Application Support"), "Block"), "goose"), "config.yaml")
+            let cfg = wd_joinp(wd_joinp(wd_joinp(home, ".config"), "goose"), "config.yaml")
+            if wd_path_exists(lib.clone()) { return lib }
+            if wd_path_exists(cfg.clone()) { return cfg }
+            lib
+        }
+    }
+}
+
+// sidecar root: platform config dir mapping for Library/Application Support.
+pub fn wd_sidecar_root(client_id: str) -> Option<str> needs { std.sys.Env } {
+    let parts: Vec<str> = Vec.new<str>()
+    if client_id == "gemini_cli" {
+        parts.push(".gemini")
+    } else if client_id == "opencode" {
+        parts.push(".config")
+        parts.push("opencode")
+    } else if client_id == "cursor" {
+        parts.push(".config")
+        parts.push("Cursor")
+    } else if client_id == "grok_cli" {
+        parts.push(".config")
+        parts.push("xai")
+    } else if client_id == "aider" {
+        parts.push(".config")
+        parts.push("aider")
+    } else if client_id == "continue" {
+        parts.push(".continue")
+    } else if client_id == "goose" {
+        parts.push(".config")
+        parts.push("goose")
+    } else if client_id == "qwen_code" {
+        parts.push(".qwen")
+    } else if client_id == "amazon_q" {
+        parts.push(".aws")
+        parts.push("amazonq")
+    } else if client_id == "windsurf" {
+        parts.push(".config")
+        parts.push("Windsurf")
+    } else if client_id == "zed_ai" {
+        parts.push(".config")
+        parts.push("zed")
+    } else {
+        return .None
+    }
+    let p = wd_home_dir()
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        p = wd_joinp(p, parts[i])
+        i += 1
+    }
+    .Some(p)
+}
+
+pub fn wd_planned_sidecar_routing_path(client_id: str) -> Option<str> needs { std.sys.Env } {
+    match wd_sidecar_root(client_id) {
+        .Some(root) => .Some(wd_joinp(root, "ai-switchboard-routing.md")),
+        .None => .None,
+    }
+}
+
+pub fn wd_now_stamp() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let dt = std.time.utc(t)
+    // "YYYY-MM-DD HH:MM:SS" -> YYYYMMDDHHMMSS
+    let s = std.time.format_datetime_utc(dt)
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if out.len() >= 14u64 { break }
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { out.push_byte(b) }
+        continue(i + 1)
+    }
+    wd_bt(out)
+}
+
+pub fn wd_uuid_suffix() -> str needs { std.sys.Clock } {
+    // Deterministic-ish hex token accepted by the backup normalize regex.
+    let t = std.sys.Clock.wall().ns
+    let seed: u64 = t.to_u64() & 0xffffffffffffffffu64
+    let out = std.bytes.Bytes.new()
+    let x = seed
+    loop (i: u64 = 0) {
+        if i >= 8 { break }
+        let nib = (x >> ((7u64 - i) * 4u64)) & 15u64
+        let c: u8 = if nib < 10u64 { 48u8 + nib.to_u8() } else { 87u8 + nib.to_u8() }
+        out.push_byte(c)
+        continue(i + 1)
+    }
+    wd_bt(out)
+}
+
+pub fn wd_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        let at = s.find(needle)?
+        .Some(at)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+pub fn wd_trim_end_nl(s: str) -> str {
+    let n = s.len()
+    let e: u64 = 0
+    let i: u64 = n
+    loop {
+        if i <= 0u64 { break }
+        if s.byte(i - 1) == 10u8 { i -= 1; continue }
+        e = i
+        break
+    }
+    s[0..e].clone()
+}
+
+pub fn wd_trim_start_nl(s: str) -> str {
+    let n = s.len()
+    let b: u64 = loop (i: u64 = 0) {
+        if i >= n { break n }
+        if s.byte(i) == 10u8 { continue(i + 1) }
+        break i
+    }
+    s[b..n].clone()
+}
+
+pub fn wd_trim_end_ws(s: str) -> str {
+    std.text.trim_end(s).clone()
+}
+
+pub fn wd_trim_start_ws(s: str) -> str {
+    std.text.trim_start(s).clone()
+}
+
+pub fn wd_contains(s: str, needle: str) -> bool {
+    wd_find_opt(s, needle) is .Some(_)
+}
+
+pub fn wd_split_lines(s: str) -> Vec<str> {
+    s.split("\n")
+}
+
+pub fn wd_dedupe_strs(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        let cur = xs[i].clone()
+        let seen: bool = loop (k: u64 = 0) {
+            if k >= out.len() { break false }
+            if out[k] == cur { break true }
+            continue(k + 1)
+        }
+        if !seen { out.push(move cur) }
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn wd_ends_with(s: str, suffix: str) -> bool {
+    let n = s.len()
+    let m = suffix.len()
+    if m > n { return false }
+    wd_starts_at(s, n - m, suffix)
+}

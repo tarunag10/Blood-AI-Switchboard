@@ -1,0 +1,852 @@
+namespace switchboard
+
+// JSON value tree, serde_json-compatible wc_pretty/wc_compact printer, and an
+// RFC 8259 parser.
+
+pub enum WcJ {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<WcJ>),
+    Obj(Vec<WcJField>),
+}
+
+pub struct WcJField {
+    pub key: str,
+    pub val: WcJ,
+}
+
+pub fn wc_jnull() -> WcJ { .Null }
+pub fn wc_jbool(b: bool) -> WcJ { .Bool(b) }
+pub fn wc_jnum(n: u64) -> WcJ { .Num("${n}") }
+pub fn wc_jnum_i(n: i64) -> WcJ { .Num("${n}") }
+pub fn wc_jnum_s(s: str) -> WcJ { .Num("${s}") }
+pub fn wc_jstr(s: str) -> WcJ { .Str("${s}") }
+
+pub fn wc_clone_j(v: WcJ) -> WcJ {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Num(t) => .Num("${t}")
+        .Str(s) => .Str("${s}")
+        .Arr(items) => {
+            let out: Vec<WcJ> = Vec.new<WcJ>()
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                out.push(wc_clone_j(items[i]))
+                continue(i + 1)
+            }
+            .Arr(out)
+        }
+        .Obj(members) => {
+            let out: Vec<WcJField> = Vec.new<WcJField>()
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                out.push(WcJField { key: "${members[i].key}", val: wc_clone_j(members[i].val) })
+                continue(i + 1)
+            }
+            .Obj(out)
+        }
+    }
+}
+
+pub fn wc_jarr(items: Vec<WcJ>) -> WcJ {
+    let out: Vec<WcJ> = Vec.new<WcJ>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        out.push(wc_clone_j(items[i]))
+        continue(i + 1)
+    }
+    .Arr(out)
+}
+
+pub fn wc_jobj(fields: Vec<WcJField>) -> WcJ {
+    let out: Vec<WcJField> = Vec.new<WcJField>()
+    loop (i: u64 = 0) {
+        if i >= fields.len() { break }
+        out.push(WcJField { key: "${fields[i].key}", val: wc_clone_j(fields[i].val) })
+        continue(i + 1)
+    }
+    .Obj(out)
+}
+
+pub fn wc_fld(k: str, v: WcJ) -> WcJField {
+    WcJField { key: "${k}", val: wc_clone_j(v) }
+}
+
+pub fn wc_bt(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+pub fn wc_parse_i64_slice(s: str, start: u64, end: u64) -> i64 {
+    let neg: bool = false
+    let i: u64 = start
+    if i < end && s.byte(i) == 45u8 {
+        neg = true
+        i += 1
+    }
+    let v: i64 = 0
+    loop (k: u64 = i) {
+        if k >= end { break }
+        let b = s.byte(k)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10 + (b.to_i64() - 48)
+        continue(k + 1)
+    }
+    if neg { 0 - v } else { v }
+}
+
+// ryu-compatible shortest float formatting matching serde_json output.
+pub fn wc_format_f64(f: f64) -> str {
+    let bits = f.to_bits()
+    if (bits & 0x7FFFFFFFFFFFFFFF) == 0u64 {
+        if (bits >> 63) == 1u64 { return "-0.0" }
+        return "0.0"
+    }
+    let neg = bits >= 0x8000000000000000u64
+    let a: f64 = if neg { 0.0 - f } else { f }
+    let s = std.text.show(a)
+    let n = s.len()
+    let epos: u64 = n
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == 101u8 { epos = i; break }
+        continue(i + 1)
+    }
+    let mant = if epos < n { s[0..epos].clone() } else { s.clone() }
+    let eexp: i64 = if epos < n { wc_parse_i64_slice(s, epos + 1, n) } else { 0i64 }
+    let db = std.bytes.Bytes.new()
+    let frac: u64 = 0
+    let seen_dot: bool = false
+    let mn = mant.len()
+    loop (i: u64 = 0) {
+        if i >= mn { break }
+        let b = mant.byte(i)
+        if b == 46u8 {
+            seen_dot = true
+        } else {
+            db.push_byte(b)
+            if seen_dot { frac += 1 }
+        }
+        continue(i + 1)
+    }
+    let digs = wc_bt(db)
+    let dn = digs.len()
+    let a0 = loop (i: u64 = 0) {
+        if i >= dn { break dn }
+        if digs.byte(i) == 48u8 { continue(i + 1) }
+        break i
+    }
+    let a1 = loop (j: u64 = dn) {
+        if j <= a0 { break a0 }
+        if digs.byte(j - 1) == 48u8 { continue(j - 1) }
+        break j
+    }
+    let d = digs[a0..a1].clone()
+    let dlen = d.len()
+    let exp10: i64 = eexp - frac.to_i64() + (dn - a1).to_i64()
+    let kk: i64 = dlen.to_i64() + exp10
+    let out = std.bytes.Bytes.new()
+    if kk > 0 && kk <= 16 {
+        let kku = kk.to_u64()
+        if dlen <= kku {
+            out.push_str(d)
+            loop (i: u64 = dlen) {
+                if i >= kku { break }
+                out.push_byte(48u8)
+                continue(i + 1)
+            }
+            out.push_str(".0")
+        } else {
+            out.push_str(d[0..kku])
+            out.push_byte(46u8)
+            out.push_str(d[kku..dlen])
+        }
+    } else if kk > -5 && kk <= 0 {
+        out.push_str("0.")
+        let z = (0i64 - kk).to_u64()
+        loop (i: u64 = 0) {
+            if i >= z { break }
+            out.push_byte(48u8)
+            continue(i + 1)
+        }
+        out.push_str(d)
+    } else {
+        let ex = kk - 1
+        if dlen == 1 {
+            out.push_str(d)
+        } else {
+            out.push_str(d[0..1])
+            out.push_byte(46u8)
+            out.push_str(d[1..dlen])
+        }
+        out.push_byte(101u8)
+        if ex >= 0 {
+            out.push_byte(43u8)
+        }
+        out.push_str("${ex}")
+    }
+    let body = wc_bt(out)
+    if neg { "-${body}" } else { body }
+}
+
+priv fn wc_hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+pub fn wc_encode_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(wc_hex_lower(b >> 4))
+            out.push_byte(wc_hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.push_byte(34u8)
+    wc_bt(out)
+}
+
+pub fn wc_compact(v: WcJ) -> str {
+    let out = std.bytes.Bytes.new()
+    wc_push_compact(mut out, v)
+    wc_bt(out)
+}
+
+priv fn wc_push_indent(mut out: std.bytes.Bytes, level: u64) {
+    loop (i: u64 = 0) {
+        if i >= level { break }
+        out.push_str("  ")
+        continue(i + 1)
+    }
+}
+
+priv fn wc_push_compact(mut out: std.bytes.Bytes, v: WcJ) {
+    match v {
+        .Null => { out.push_str("null") }
+        .Bool(b) => { if b { out.push_str("true") } else { out.push_str("false") } }
+        .Num(t) => { out.push_str(t) }
+        .Str(s) => { out.push_str(wc_encode_string(s)) }
+        .Arr(items) => {
+            out.push_byte(91u8)
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                if i > 0 { out.push_byte(44u8) }
+                wc_push_compact(mut out, items[i])
+                continue(i + 1)
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(members) => {
+            out.push_byte(123u8)
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                if i > 0 { out.push_byte(44u8) }
+                out.push_str(wc_encode_string(members[i].key))
+                out.push_byte(58u8)
+                wc_push_compact(mut out, members[i].val)
+                continue(i + 1)
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn wc_pretty(v: WcJ) -> str {
+    let out = std.bytes.Bytes.new()
+    wc_push_pretty(mut out, v, 0)
+    wc_bt(out)
+}
+
+priv fn wc_push_pretty(mut out: std.bytes.Bytes, v: WcJ, level: u64) {
+    match v {
+        .Null => { out.push_str("null") }
+        .Bool(b) => { if b { out.push_str("true") } else { out.push_str("false") } }
+        .Num(t) => { out.push_str(t) }
+        .Str(s) => { out.push_str(wc_encode_string(s)) }
+        .Arr(items) => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[\n")
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                if i > 0 { out.push_str(",\n") }
+                wc_push_indent(mut out, level + 1)
+                wc_push_pretty(mut out, items[i], level + 1)
+                continue(i + 1)
+            }
+            out.push_byte(10u8)
+            wc_push_indent(mut out, level)
+            out.push_byte(93u8)
+        }
+        .Obj(members) => {
+            if members.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\n")
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                if i > 0 { out.push_str(",\n") }
+                wc_push_indent(mut out, level + 1)
+                out.push_str(wc_encode_string(members[i].key))
+                out.push_str(": ")
+                wc_push_pretty(mut out, members[i].val, level + 1)
+                continue(i + 1)
+            }
+            out.push_byte(10u8)
+            wc_push_indent(mut out, level)
+            out.push_byte(125u8)
+        }
+    }
+}
+
+// ---------- parsing ----------
+
+pub struct WcJP {
+    pub s: str,
+    pub i: u64,
+}
+
+priv fn wc_skip_ws(mut p: WcJP) {
+    let n = p.s.len()
+    loop (k: u64 = p.i) {
+        if k >= n {
+            p.i = k
+            break
+        }
+        let b = p.s.byte(k)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { continue(k + 1) }
+        p.i = k
+        break
+    }
+}
+
+priv fn wc_parse_hex4(mut p: WcJP) -> Result<u64, u64> {
+    let v: u64 = 0
+    let n = p.s.len()
+    loop (k: u64 = 0) {
+        if k >= 4 { break }
+        if p.i >= n { return .Err(1u64) }
+        let b = p.s.byte(p.i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { b.to_u64() - 48 }
+            else if b >= 65u8 && b <= 70u8 { b.to_u64() - 55 }
+            else if b >= 97u8 && b <= 102u8 { b.to_u64() - 87 }
+            else { return .Err(1u64) }
+        v = v * 16 + d
+        p.i += 1
+        continue(k + 1)
+    }
+    .Ok(v)
+}
+
+priv fn wc_push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0u64 + (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0u64 + (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0u64 + (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn wc_parse_string(mut p: WcJP) -> Result<str, u64> {
+    let n = p.s.len()
+    p.i += 1
+    let out = std.bytes.Bytes.new()
+    loop (iter: u64 = 0) {
+        if p.i >= n { return .Err(1u64) }
+        let b = p.s.byte(p.i)
+        if b == 34u8 {
+            p.i += 1
+            return .Ok(wc_bt(out))
+        }
+        if b == 92u8 {
+            p.i += 1
+            if p.i >= n { return .Err(1u64) }
+            let e = p.s.byte(p.i)
+            if e == 34u8 { out.push_byte(34u8); p.i += 1; continue(iter + 1) }
+            if e == 92u8 { out.push_byte(92u8); p.i += 1; continue(iter + 1) }
+            if e == 47u8 { out.push_byte(47u8); p.i += 1; continue(iter + 1) }
+            if e == 98u8 { out.push_byte(8u8); p.i += 1; continue(iter + 1) }
+            if e == 102u8 { out.push_byte(12u8); p.i += 1; continue(iter + 1) }
+            if e == 110u8 { out.push_byte(10u8); p.i += 1; continue(iter + 1) }
+            if e == 114u8 { out.push_byte(13u8); p.i += 1; continue(iter + 1) }
+            if e == 116u8 { out.push_byte(9u8); p.i += 1; continue(iter + 1) }
+            if e == 117u8 {
+                p.i += 1
+                let v = match wc_parse_hex4(mut p) {
+                    .Ok(x) => x,
+                    .Err(er) => return .Err(er),
+                }
+                if v >= 0xD800 && v <= 0xDBFF {
+                    if p.i + 6 > n { return .Err(1u64) }
+                    if p.s.byte(p.i) != 92u8 || p.s.byte(p.i + 1) != 117u8 { return .Err(1u64) }
+                    p.i += 2
+                    let lo = match wc_parse_hex4(mut p) {
+                        .Ok(x) => x,
+                        .Err(er) => return .Err(er),
+                    }
+                    if lo < 0xDC00 || lo > 0xDFFF { return .Err(1u64) }
+                    let cp = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+                    wc_push_utf8(mut out, cp)
+                    continue(iter + 1)
+                }
+                if v >= 0xDC00 && v <= 0xDFFF { return .Err(1u64) }
+                wc_push_utf8(mut out, v)
+                continue(iter + 1)
+            }
+            return .Err(1u64)
+        }
+        if b < 32u8 { return .Err(1u64) }
+        out.push_byte(b)
+        p.i += 1
+        continue(iter + 1)
+    }
+}
+
+priv fn wc_is_digit_b(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn wc_starts_at(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= lit.len() { break true }
+        if s.byte(at + i) != lit.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn wc_parse_number(mut p: WcJP) -> Result<WcJ, u64> {
+    let n = p.s.len()
+    let start = p.i
+    if p.i >= n { return .Err(1u64) }
+    if p.s.byte(p.i) == 45u8 { p.i += 1 }
+    if p.i >= n { return .Err(1u64) }
+    let c = p.s.byte(p.i)
+    if c == 48u8 {
+        p.i += 1
+        if p.i < n && wc_is_digit_b(p.s.byte(p.i)) { return .Err(1u64) }
+    } else if c >= 49u8 && c <= 57u8 {
+        p.i += 1
+        loop (iter: u64 = 0) {
+            if p.i >= n { break }
+            if wc_is_digit_b(p.s.byte(p.i)) { p.i += 1; continue(iter + 1) }
+            break
+        }
+    } else {
+        return .Err(1u64)
+    }
+    if p.i < n && p.s.byte(p.i) == 46u8 {
+        p.i += 1
+        if p.i >= n || !wc_is_digit_b(p.s.byte(p.i)) { return .Err(1u64) }
+        loop (iter: u64 = 0) {
+            if p.i >= n { break }
+            if wc_is_digit_b(p.s.byte(p.i)) { p.i += 1; continue(iter + 1) }
+            break
+        }
+    }
+    if p.i < n && (p.s.byte(p.i) == 101u8 || p.s.byte(p.i) == 69u8) {
+        p.i += 1
+        if p.i < n && (p.s.byte(p.i) == 43u8 || p.s.byte(p.i) == 45u8) { p.i += 1 }
+        if p.i >= n || !wc_is_digit_b(p.s.byte(p.i)) { return .Err(1u64) }
+        loop (iter: u64 = 0) {
+            if p.i >= n { break }
+            if wc_is_digit_b(p.s.byte(p.i)) { p.i += 1; continue(iter + 1) }
+            break
+        }
+    }
+    .Ok(.Num(p.s[start..p.i].clone()))
+}
+
+priv fn wc_parse_value(mut p: WcJP, depth: u64) -> Result<WcJ, u64> {
+    if depth > 128 { return .Err(1u64) }
+    wc_skip_ws(mut p)
+    let n = p.s.len()
+    if p.i >= n { return .Err(1u64) }
+    let b = p.s.byte(p.i)
+    if b == 123u8 {
+        p.i += 1
+        let members: Vec<WcJField> = Vec.new<WcJField>()
+        wc_skip_ws(mut p)
+        if p.i < n && p.s.byte(p.i) == 125u8 {
+            p.i += 1
+            return .Ok(.Obj(members))
+        }
+        loop (round: u64 = 0) {
+            wc_skip_ws(mut p)
+            if p.i >= n || p.s.byte(p.i) != 34u8 { return .Err(1u64) }
+            let key = match wc_parse_string(mut p) {
+                .Ok(k) => k,
+                .Err(er) => return .Err(er),
+            }
+            wc_skip_ws(mut p)
+            if p.i >= n || p.s.byte(p.i) != 58u8 { return .Err(1u64) }
+            p.i += 1
+            let val = match wc_parse_value(mut p, depth + 1) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            let fi: u64 = loop (k: u64 = 0) {
+                if k >= members.len() { break std.u64.MAX }
+                if members[k].key == key { break k }
+                continue(k + 1)
+            }
+            if fi == std.u64.MAX {
+                members.push(move WcJField { key: key, val: val })
+            } else {
+                members[fi].val = val
+            }
+            wc_skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 { p.i += 1; continue(round + 1) }
+            if c == 125u8 {
+                p.i += 1
+                return .Ok(.Obj(members))
+            }
+            return .Err(1u64)
+        }
+    }
+    if b == 91u8 {
+        p.i += 1
+        let items: Vec<WcJ> = Vec.new<WcJ>()
+        wc_skip_ws(mut p)
+        if p.i < n && p.s.byte(p.i) == 93u8 {
+            p.i += 1
+            return .Ok(.Arr(items))
+        }
+        loop (round: u64 = 0) {
+            wc_skip_ws(mut p)
+            let val = match wc_parse_value(mut p, depth + 1) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            items.push(move val)
+            wc_skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 { p.i += 1; continue(round + 1) }
+            if c == 93u8 {
+                p.i += 1
+                return .Ok(.Arr(items))
+            }
+            return .Err(1u64)
+        }
+    }
+    if b == 34u8 {
+        let s = match wc_parse_string(mut p) {
+            .Ok(x) => x,
+            .Err(er) => return .Err(er),
+        }
+        return .Ok(.Str(s))
+    }
+    if b == 116u8 {
+        if wc_starts_at(p.s, p.i, "true") {
+            p.i += 4
+            return .Ok(.Bool(true))
+        }
+        return .Err(1u64)
+    }
+    if b == 102u8 {
+        if wc_starts_at(p.s, p.i, "false") {
+            p.i += 5
+            return .Ok(.Bool(false))
+        }
+        return .Err(1u64)
+    }
+    if b == 110u8 {
+        if wc_starts_at(p.s, p.i, "null") {
+            p.i += 4
+            return .Ok(.Null)
+        }
+        return .Err(1u64)
+    }
+    if b == 45u8 || wc_is_digit_b(b) {
+        return wc_parse_number(mut p)
+    }
+    .Err(1u64)
+}
+
+pub fn wc_parse(text: str) -> Result<WcJ, u64> {
+    let p = WcJP { s: text.clone(), i: 0 }
+    let parsed = wc_parse_value(mut p, 1)
+    match parsed {
+        .Err(e) => .Err(e),
+        .Ok(v) => {
+            wc_skip_ws(mut p)
+            if p.i != p.s.len() { return .Err(1u64) }
+            .Ok(v)
+        }
+    }
+}
+
+// ---------- accessors ----------
+
+pub fn wc_field_of(v: WcJ, key: str) -> Option<WcJ> {
+    match v {
+        .Obj(members) => {
+            loop (i: u64 = 0) {
+                if i >= members.len() { break .None }
+                if members[i].key == key { break .Some(wc_clone_j(members[i].val)) }
+                continue(i + 1)
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn wc_as_str(v: WcJ) -> Option<str> {
+    match v {
+        .Str(s) => .Some("${s}"),
+        _ => .None,
+    }
+}
+
+pub fn wc_as_bool(v: WcJ) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn wc_as_u64(v: WcJ) -> Option<u64> {
+    match v {
+        .Num(t) => {
+            let n = t.len()
+            if n == 0 { return .None }
+            let ok = loop (i: u64 = 0) {
+                if i >= n { break true }
+                let b = t.byte(i)
+                if b < 48u8 || b > 57u8 { break false }
+                continue(i + 1)
+            }
+            if !ok { return .None }
+            .Some(std.num.parse_u64(t) ?? 0)
+        }
+        _ => .None,
+    }
+}
+
+pub fn wc_as_items(v: WcJ) -> Option<Vec<WcJ>> {
+    match v {
+        .Arr(items) => {
+            let out: Vec<WcJ> = Vec.new<WcJ>()
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                out.push(wc_clone_j(items[i]))
+                continue(i + 1)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+pub fn wc_as_members(v: WcJ) -> Option<Vec<WcJField>> {
+    match v {
+        .Obj(members) => {
+            let out: Vec<WcJField> = Vec.new<WcJField>()
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                out.push(WcJField { key: "${members[i].key}", val: wc_clone_j(members[i].val) })
+                continue(i + 1)
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+// ---------- typed field helpers ----------
+
+pub fn wc_jbool_field(v: WcJ, key: str) -> bool {
+    match wc_field_of(v, key) {
+        .Some(x) => wc_as_bool(x) ?? false
+        .None => false
+    }
+}
+
+pub fn wc_jnum_field(v: WcJ, key: str) -> u64 {
+    match wc_field_of(v, key) {
+        .Some(x) => wc_as_u64(x) ?? 0u64
+        .None => 0u64
+    }
+}
+
+pub fn wc_jnum_field_or(v: WcJ, key: str, def: u64) -> u64 {
+    match wc_field_of(v, key) {
+        .Some(x) => wc_as_u64(x) ?? def
+        .None => def
+    }
+}
+
+pub fn wc_jstr_field(v: WcJ, key: str) -> str {
+    match wc_field_of(v, key) {
+        .Some(x) => match wc_as_str(x) {
+            .Some(s) => s
+            .None => "".clone()
+        }
+        .None => "".clone()
+    }
+}
+
+pub fn wc_jstr_opt(v: WcJ, key: str) -> Option<str> {
+    match wc_field_of(v, key) {
+        .Some(x) => wc_as_str(x)
+        .None => .None
+    }
+}
+
+// ---------- object transforms (preserve/augment JSON key order) ----------
+
+pub fn wc_obj_set(root: WcJ, key: str, val: WcJ) -> WcJ {
+    match root {
+        .Obj(members) => {
+            let out: Vec<WcJField> = Vec.new<WcJField>()
+            let replaced = false
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                if members[i].key == key {
+                    out.push(WcJField { key: "${key}", val: wc_clone_j(val) })
+                    replaced = true
+                } else {
+                    out.push(WcJField { key: "${members[i].key}", val: wc_clone_j(members[i].val) })
+                }
+                continue(i + 1)
+            }
+            if !replaced {
+                out.push(WcJField { key: "${key}", val: wc_clone_j(val) })
+            }
+            .Obj(out)
+        }
+        _ => {
+            let members: Vec<WcJField> = Vec.new<WcJField>()
+            members.push(WcJField { key: "${key}", val: wc_clone_j(val) })
+            .Obj(members)
+        }
+    }
+}
+
+pub fn wc_obj_remove(root: WcJ, key: str) -> WcJ {
+    match root {
+        .Obj(members) => {
+            let out: Vec<WcJField> = Vec.new<WcJField>()
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                if members[i].key == key {
+                    continue(i + 1)
+                }
+                out.push(WcJField { key: "${members[i].key}", val: wc_clone_j(members[i].val) })
+                continue(i + 1)
+            }
+            .Obj(out)
+        }
+        other => wc_clone_j(other)
+    }
+}
+
+pub fn wc_obj_get_or_empty(root: WcJ, key: str) -> WcJ {
+    match wc_field_of(root.clone(), key) {
+        .Some(x) => match x {
+            .Obj(_) => x
+            _ => .Obj(Vec.new<WcJField>())
+        }
+        .None => .Obj(Vec.new<WcJField>())
+    }
+}
+
+// Recursively sort object keys (serde_json::Value default BTreeMap order).
+pub fn wc_sort_keys(v: WcJ) -> WcJ {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Num(t) => .Num("${t}")
+        .Str(s) => .Str("${s}")
+        .Arr(items) => {
+            let out: Vec<WcJ> = Vec.new<WcJ>()
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                out.push(wc_sort_keys(items[i].clone()))
+                continue(i + 1)
+            }
+            .Arr(out)
+        }
+        .Obj(members) => {
+            let n = members.len()
+            let keys: Vec<str> = Vec.new<str>()
+            let vals: Vec<WcJ> = Vec.new<WcJ>()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                keys.push("${members[i].key}")
+                vals.push(wc_sort_keys(members[i].val.clone()))
+                continue(i + 1)
+            }
+            // insertion sort by key ascending (stable; keys unique in JSON objects)
+            let k: u64 = 1
+            loop {
+                if k >= n { break }
+                let ck = keys[k].clone()
+                let cv = wc_clone_j(vals[k])
+                let pos = k
+                loop {
+                    if pos == 0u64 { break }
+                    if wc_str_le(keys[pos - 1].clone(), ck.clone()) { break }
+                    keys[pos] = keys[pos - 1].clone()
+                    vals[pos] = wc_clone_j(vals[pos - 1])
+                    pos -= 1
+                }
+                keys[pos] = ck
+                vals[pos] = cv
+                k += 1
+            }
+            let out: Vec<WcJField> = Vec.new<WcJField>()
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                out.push(WcJField { key: keys[i].clone(), val: wc_clone_j(vals[i]) })
+                continue(i + 1)
+            }
+            .Obj(out)
+        }
+    }
+}
+
+pub fn wc_str_le(a: str, b: str) -> bool {
+    a == b || a < b
+}
+
+pub fn wc_jint(n: i64) -> WcJ {
+    .Num("${n}")
+}
+
+// Optional index-of helper (std.text.find fails NotFound when absent).
+pub fn wc_find(s: str, needle: str) -> Option<u64> {
+    let idx = s.find(needle) catch { e => std.u64.MAX }
+    if idx == std.u64.MAX { .None } else { .Some(idx) }
+}

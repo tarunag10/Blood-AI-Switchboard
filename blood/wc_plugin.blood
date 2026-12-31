@@ -1,0 +1,815 @@
+namespace switchboard
+
+// Port of src-tauri/src/plugin_promotion_gate.rs: fail-closed promotion gate
+// for six extension categories sharing evidence metadata but distinct contracts.
+
+pub const WC_PLUGIN_REJ_NAMES: str = "MissingPluginId,MissingProvenance,InvalidProvenanceSource,MissingSourceRevision,InvalidSourceRevision,InvalidArtifactDigest,MissingLicense,InvalidLicenseSource,LicenseNotAllowed,MissingNetworkDeclaration,MissingNoNetworkVerification,MissingNetworkDestination,InsecureNetworkDestination,NetworkOptInRequired,NetworkSecretRedactionRequired,MissingDeterministicFixtures,FixtureReplayNotDeterministic,InvalidFixtureDigest,MissingQualityEvidence,QualityNotMeasured,InsufficientQualitySamples,SuccessfulTaskRateBelowThreshold,WrongOmissionRateAboveThreshold,InvalidQualityRate,MissingRollbackContract,MissingUninstallContract,MissingWriteVerificationFixture,InvalidVersionPin,MissingUpdateSource,InsecureUpdateSource,MissingCategoryContract,ContextProviderMustBeReadOnly,EndpointRequiresExplicitEnrollment,TelemetryMustBeContentFree,TelemetryMustSupportLocalOnly"
+
+// PascalCase variant name -> serde snake_case output name.
+pub fn wc_plugin_rej_snake(pascal: str) -> str {
+    if pascal == "MissingPluginId" { return "missing_plugin_id" }
+    if pascal == "MissingProvenance" { return "missing_provenance" }
+    if pascal == "InvalidProvenanceSource" { return "invalid_provenance_source" }
+    if pascal == "MissingSourceRevision" { return "missing_source_revision" }
+    if pascal == "InvalidSourceRevision" { return "invalid_source_revision" }
+    if pascal == "InvalidArtifactDigest" { return "invalid_artifact_digest" }
+    if pascal == "MissingLicense" { return "missing_license" }
+    if pascal == "InvalidLicenseSource" { return "invalid_license_source" }
+    if pascal == "LicenseNotAllowed" { return "license_not_allowed" }
+    if pascal == "MissingNetworkDeclaration" { return "missing_network_declaration" }
+    if pascal == "MissingNoNetworkVerification" { return "missing_no_network_verification" }
+    if pascal == "MissingNetworkDestination" { return "missing_network_destination" }
+    if pascal == "InsecureNetworkDestination" { return "insecure_network_destination" }
+    if pascal == "NetworkOptInRequired" { return "network_opt_in_required" }
+    if pascal == "NetworkSecretRedactionRequired" { return "network_secret_redaction_required" }
+    if pascal == "MissingDeterministicFixtures" { return "missing_deterministic_fixtures" }
+    if pascal == "FixtureReplayNotDeterministic" { return "fixture_replay_not_deterministic" }
+    if pascal == "InvalidFixtureDigest" { return "invalid_fixture_digest" }
+    if pascal == "MissingQualityEvidence" { return "missing_quality_evidence" }
+    if pascal == "QualityNotMeasured" { return "quality_not_measured" }
+    if pascal == "InsufficientQualitySamples" { return "insufficient_quality_samples" }
+    if pascal == "SuccessfulTaskRateBelowThreshold" { return "successful_task_rate_below_threshold" }
+    if pascal == "WrongOmissionRateAboveThreshold" { return "wrong_omission_rate_above_threshold" }
+    if pascal == "InvalidQualityRate" { return "invalid_quality_rate" }
+    if pascal == "MissingRollbackContract" { return "missing_rollback_contract" }
+    if pascal == "MissingUninstallContract" { return "missing_uninstall_contract" }
+    if pascal == "MissingWriteVerificationFixture" { return "missing_write_verification_fixture" }
+    if pascal == "InvalidVersionPin" { return "invalid_version_pin" }
+    if pascal == "MissingUpdateSource" { return "missing_update_source" }
+    if pascal == "InsecureUpdateSource" { return "insecure_update_source" }
+    if pascal == "MissingCategoryContract" { return "missing_category_contract" }
+    if pascal == "ContextProviderMustBeReadOnly" { return "context_provider_must_be_read_only" }
+    if pascal == "EndpointRequiresExplicitEnrollment" { return "endpoint_requires_explicit_enrollment" }
+    if pascal == "TelemetryMustBeContentFree" { return "telemetry_must_be_content_free" }
+    if pascal == "TelemetryMustSupportLocalOnly" { return "telemetry_must_support_local_only" }
+    "missing_category_contract"
+}
+
+pub struct WcPluginManifest {
+    pub id: str,
+    pub version_pin: str,
+    pub has_provenance: bool,
+    pub source_url: str,
+    pub source_revision: str,
+    pub artifact_sha256: str,
+    pub has_license: bool,
+    pub spdx_id: str,
+    pub license_source_url: str,
+    // network kind: "missing" | "no_network" | "declared_destinations"
+    pub network_kind: str,
+    pub no_network_fixture: str,
+    pub has_no_network_fixture: bool,
+    pub destinations: Vec<str>,
+    pub explicit_user_opt_in: bool,
+    pub secrets_redacted: bool,
+    pub has_fixtures: bool,
+    pub fixture_count: u64,
+    pub deterministic_replay: bool,
+    pub fixture_bundle_sha256: str,
+    pub has_quality: bool,
+    pub quality_measured: bool,
+    pub quality_sample_count: u64,
+    pub successful_task_rate_bp: u64,
+    pub wrong_omission_rate_bp: u64,
+    // state effect: "read_only" | "writes_state"
+    pub state_kind: str,
+    pub has_rollback_contract: bool,
+    pub rollback_contract: str,
+    pub has_uninstall_contract: bool,
+    pub uninstall_contract: str,
+    pub has_write_fixture: bool,
+    pub write_fixture: str,
+    pub has_update_source: bool,
+    pub update_source: str,
+}
+
+pub struct WcPluginCandidate {
+    pub category: str,
+    pub manifest: WcPluginManifest,
+    pub lifecycle_control: bool,
+    pub request_transform_contract: str,
+    pub bounded_action: str,
+    pub host_engine_required: bool,
+    pub read_only_context: bool,
+    pub context_pack_schema: str,
+    pub client_id: str,
+    pub detect_plan_apply_verify_contract: bool,
+    pub protocol: str,
+    pub explicit_user_enrollment: bool,
+    pub content_free_schema: bool,
+    pub local_only_supported: bool,
+}
+
+pub struct WcPluginPolicy {
+    pub allowed_spdx_licenses: Vec<str>,
+    pub minimum_quality_samples: u64,
+    pub minimum_successful_task_rate_basis_points: u64,
+    pub maximum_wrong_omission_rate_basis_points: u64,
+}
+
+pub fn wc_plugin_default_policy() -> WcPluginPolicy {
+    let allowed: Vec<str> = Vec.new<str>()
+    allowed.push("Apache-2.0".clone())
+    allowed.push("BSD-2-Clause".clone())
+    allowed.push("BSD-3-Clause".clone())
+    allowed.push("MIT".clone())
+    allowed.push("MPL-2.0".clone())
+    WcPluginPolicy {
+        allowed_spdx_licenses: allowed,
+        minimum_quality_samples: 30u64,
+        minimum_successful_task_rate_basis_points: 9_800u64,
+        maximum_wrong_omission_rate_basis_points: 100u64,
+    }
+}
+
+pub struct WcPluginDecision {
+    pub promoted: bool,
+    pub rejections: Vec<str>,
+}
+
+// ---------------- validators ----------------
+
+pub fn wc_plugin_valid_sha256(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= value.len() { break true }
+        let b = value.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lo = b >= 97u8 && b <= 102u8
+        let up = b >= 65u8 && b <= 70u8
+        if !digit && !lo && !up { break false }
+        continue(i + 1)
+    }
+}
+
+fn wc_is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn wc_url_host_ok(host: str) -> bool {
+    if host.len() == 0u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= host.len() { break true }
+        let b = host.byte(i)
+        if wc_is_space_byte(b) { break false }
+        if b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 64u8 || b == 58u8 || b == 91u8 || b == 93u8 {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+// Mirrors url::Url::parse + checks from valid_https_url:
+// https scheme, host present, no username/password/query/fragment.
+pub fn wc_plugin_valid_https_url(value: str) -> bool {
+    let scheme_end = match wc_find(value.clone(), "://".clone()) {
+        .Some(i) => i
+        .None => return false
+    }
+    if scheme_end == 0u64 { return false }
+    let scheme = std.text.ascii_lower_str(value[0u64..scheme_end].clone())
+    if scheme != "https" { return false }
+    // scheme chars: alpha first then alpha/digit/+/./-
+    let sb = value.byte(0)
+    if !(sb >= 97u8 && sb <= 122u8) { return false }
+    loop (i: u64 = 1) {
+        if i >= scheme_end { break }
+        let b = value.byte(i)
+        let alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 43u8 && b != 45u8 && b != 46u8 { return false }
+        continue(i + 1)
+    }
+    let rest = value[scheme_end + 3u64..value.len()].clone()
+    // No query/fragment anywhere in the URL.
+    if rest.contains("?") || rest.contains("#") { return false }
+    // Authority ends at first '/'
+    let slash = wc_find(rest.clone(), "/".clone())
+    let authority = match slash {
+        .Some(i) => rest[0u64..i].clone()
+        .None => rest.clone()
+    }
+    if authority.len() == 0u64 { return false }
+    // userinfo
+    let hostport = match wc_find(authority.clone(), "@".clone()) {
+        .Some(at) => {
+            let userinfo = authority[0u64..at].clone()
+            if userinfo.contains(":") { return false }
+            if userinfo.len() > 0u64 { return false }
+            authority[at + 1u64..authority.len()].clone()
+        }
+        .None => authority
+    }
+    if hostport.len() == 0u64 { return false }
+    // host + optional port
+    if hostport.byte(0) == 91u8 {
+        let close = match wc_find(hostport.clone(), "]".clone()) {
+            .Some(i) => i
+            .None => return false
+        }
+        let host = hostport[1u64..close].clone()
+        if !wc_url_host_ok(host) { return false }
+        let trail = hostport[close + 1u64..hostport.len()].clone()
+        if trail.len() > 0u64 {
+            if trail.byte(0) != 58u8 { return false }
+            let port = trail[1u64..trail.len()].clone()
+            if port.len() > 0u64 && !wc_port_ok(port) { return false }
+        }
+        return true
+    }
+    let colon = wc_find(hostport.clone(), ":".clone())
+    match colon {
+        .Some(idx) => {
+            let host = hostport[0u64..idx].clone()
+            if !wc_url_host_ok(host) { return false }
+            let port = hostport[idx + 1u64..hostport.len()].clone()
+            if port.len() > 0u64 && !wc_port_ok(port) { return false }
+            true
+        }
+        .None => wc_url_host_ok(hostport)
+    }
+}
+
+fn wc_port_ok(port: str) -> bool {
+    let v = 0u64
+    loop (i: u64 = 0) {
+        if i >= port.len() { break }
+        let b = port.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        v = v * 10u64 + (b.to_u64() - 48u64)
+        if v > 65_535u64 { return false }
+        continue(i + 1)
+    }
+    v <= 65_535u64
+}
+
+pub fn wc_plugin_valid_source_revision(value: str) -> bool {
+    let trimmed = value.trim().clone()
+    if value != trimmed { return false }
+    if value.len() < 7u64 { return false }
+    let normalized = std.text.ascii_lower_str(value)
+    if normalized == "latest" || normalized == "main" || normalized == "master" || normalized == "dev" || normalized == "head" {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= value.len() { break true }
+        let b = value.byte(i)
+        let alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 46u8 && b != 45u8 && b != 95u8 && b != 47u8 && b != 43u8 { break false }
+        continue(i + 1)
+    }
+}
+
+pub fn wc_plugin_valid_version_pin(value: str) -> bool {
+    let trimmed = value.trim().clone()
+    if trimmed.len() == 0u64 { return false }
+    if value != trimmed { return false }
+    let lower = std.text.ascii_lower_str(value)
+    if lower == "latest" || lower == "main" || lower == "master" || lower == "dev" { return false }
+    if value.contains("*") || value.contains("^") || value.contains("~") || value.contains(">") || value.contains("<") || value.contains("=") {
+        return false
+    }
+    let has_digit = false
+    let ok = loop (i: u64 = 0) {
+        if i >= value.len() { break true }
+        let b = value.byte(i)
+        let alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if digit { has_digit = true }
+        if !alpha && !digit && b != 46u8 && b != 45u8 && b != 43u8 { break false }
+        continue(i + 1)
+    }
+    has_digit && ok
+}
+
+fn wc_missing_str(present: bool, value: str) -> bool {
+    if !present { return true }
+    value.trim().len() == 0u64
+}
+
+// ---------------- evaluate ----------------
+
+fn wc_plugin_validate_provenance(m: WcPluginManifest, mut rej: Vec<str>) {
+    if !m.has_provenance {
+        rej.push("MissingProvenance".clone())
+        return
+    }
+    if !wc_plugin_valid_https_url(m.source_url) {
+        rej.push("InvalidProvenanceSource".clone())
+    }
+    if m.source_revision.trim().len() == 0u64 {
+        rej.push("MissingSourceRevision".clone())
+    } else if !wc_plugin_valid_source_revision(m.source_revision) {
+        rej.push("InvalidSourceRevision".clone())
+    }
+    if !wc_plugin_valid_sha256(m.artifact_sha256) {
+        rej.push("InvalidArtifactDigest".clone())
+    }
+}
+
+fn wc_plugin_validate_license(m: WcPluginManifest, policy: WcPluginPolicy, mut rej: Vec<str>) {
+    if !m.has_license {
+        rej.push("MissingLicense".clone())
+        return
+    }
+    if !wc_plugin_valid_https_url(m.license_source_url) {
+        rej.push("InvalidLicenseSource".clone())
+    }
+    let allowed = false
+    loop (i: u64 = 0) {
+        if i >= policy.allowed_spdx_licenses.len() { break }
+        if policy.allowed_spdx_licenses[i] == m.spdx_id { allowed = true }
+        continue(i + 1)
+    }
+    if !allowed {
+        rej.push("LicenseNotAllowed".clone())
+    }
+}
+
+fn wc_plugin_validate_network(m: WcPluginManifest, mut rej: Vec<str>) {
+    if m.network_kind == "missing" {
+        rej.push("MissingNetworkDeclaration".clone())
+        return
+    }
+    if m.network_kind == "no_network" {
+        if wc_missing_str(m.has_no_network_fixture, m.no_network_fixture) {
+            rej.push("MissingNoNetworkVerification".clone())
+        }
+        return
+    }
+    if m.network_kind == "declared_destinations" {
+        if m.destinations.len() == 0u64 {
+            rej.push("MissingNetworkDestination".clone())
+        }
+        let insecure = false
+        loop (i: u64 = 0) {
+            if i >= m.destinations.len() { break }
+            if !wc_plugin_valid_https_url(m.destinations[i]) { insecure = true }
+            continue(i + 1)
+        }
+        if insecure {
+            rej.push("InsecureNetworkDestination".clone())
+        }
+        if !m.explicit_user_opt_in {
+            rej.push("NetworkOptInRequired".clone())
+        }
+        if !m.secrets_redacted {
+            rej.push("NetworkSecretRedactionRequired".clone())
+        }
+        return
+    }
+    rej.push("MissingNetworkDeclaration".clone())
+}
+
+fn wc_plugin_validate_fixtures(m: WcPluginManifest, mut rej: Vec<str>) {
+    if !m.has_fixtures {
+        rej.push("MissingDeterministicFixtures".clone())
+        return
+    }
+    if m.fixture_count == 0u64 || !m.deterministic_replay {
+        rej.push("FixtureReplayNotDeterministic".clone())
+    }
+    if !wc_plugin_valid_sha256(m.fixture_bundle_sha256) {
+        rej.push("InvalidFixtureDigest".clone())
+    }
+}
+
+fn wc_plugin_validate_quality(m: WcPluginManifest, policy: WcPluginPolicy, mut rej: Vec<str>) {
+    if !m.has_quality {
+        rej.push("MissingQualityEvidence".clone())
+        return
+    }
+    if !m.quality_measured {
+        rej.push("QualityNotMeasured".clone())
+    }
+    if m.successful_task_rate_bp > 10_000u64 || m.wrong_omission_rate_bp > 10_000u64 {
+        rej.push("InvalidQualityRate".clone())
+    }
+    if m.quality_sample_count < policy.minimum_quality_samples {
+        rej.push("InsufficientQualitySamples".clone())
+    }
+    if m.successful_task_rate_bp < policy.minimum_successful_task_rate_basis_points {
+        rej.push("SuccessfulTaskRateBelowThreshold".clone())
+    }
+    if m.wrong_omission_rate_bp > policy.maximum_wrong_omission_rate_basis_points {
+        rej.push("WrongOmissionRateAboveThreshold".clone())
+    }
+}
+
+fn wc_plugin_validate_state_effect(m: WcPluginManifest, mut rej: Vec<str>) {
+    if m.state_kind != "writes_state" { return }
+    if wc_missing_str(m.has_rollback_contract, m.rollback_contract) {
+        rej.push("MissingRollbackContract".clone())
+    }
+    if wc_missing_str(m.has_uninstall_contract, m.uninstall_contract) {
+        rej.push("MissingUninstallContract".clone())
+    }
+    if wc_missing_str(m.has_write_fixture, m.write_fixture) {
+        rej.push("MissingWriteVerificationFixture".clone())
+    }
+}
+
+fn wc_plugin_validate_category(c: WcPluginCandidate, mut rej: Vec<str>) {
+    if c.category == "OptimizationEngine" {
+        if !c.lifecycle_control || c.request_transform_contract.trim().len() == 0u64 {
+            rej.push("MissingCategoryContract".clone())
+        }
+        return
+    }
+    if c.category == "OptimizationAddon" {
+        if c.bounded_action.trim().len() == 0u64 || !c.host_engine_required {
+            rej.push("MissingCategoryContract".clone())
+        }
+        return
+    }
+    if c.category == "ContextProvider" {
+        if !c.read_only_context {
+            rej.push("ContextProviderMustBeReadOnly".clone())
+        }
+        if c.context_pack_schema.trim().len() == 0u64 {
+            rej.push("MissingCategoryContract".clone())
+        }
+        return
+    }
+    if c.category == "CodingClientAdapter" {
+        if c.client_id.trim().len() == 0u64 || !c.detect_plan_apply_verify_contract {
+            rej.push("MissingCategoryContract".clone())
+        }
+        return
+    }
+    if c.category == "InferenceEndpointProfile" {
+        if c.protocol.trim().len() == 0u64 {
+            rej.push("MissingCategoryContract".clone())
+        }
+        if !c.explicit_user_enrollment {
+            rej.push("EndpointRequiresExplicitEnrollment".clone())
+        }
+        return
+    }
+    if c.category == "TelemetryExporter" {
+        if !c.content_free_schema {
+            rej.push("TelemetryMustBeContentFree".clone())
+        }
+        if !c.local_only_supported {
+            rej.push("TelemetryMustSupportLocalOnly".clone())
+        }
+        return
+    }
+}
+
+fn wc_sort_dedup_str(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        out.push(xs[i].clone())
+        continue(i + 1)
+    }
+    // insertion sort ascending
+    let k: u64 = 1
+    loop {
+        if k >= out.len() { break }
+        let cur = out[k].clone()
+        let pos = k
+        loop {
+            if pos == 0u64 { break }
+            if wc_str_le(out[pos - 1].clone(), cur.clone()) { break }
+            out[pos] = out[pos - 1].clone()
+            pos -= 1
+        }
+        out[pos] = cur
+        k += 1
+    }
+    let dedup: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= out.len() { break }
+        let mut_keep = true
+        if i > 0u64 && out[i] == out[i - 1u64] { mut_keep = false }
+        if mut_keep { dedup.push(out[i].clone()) }
+        continue(i + 1)
+    }
+    dedup
+}
+
+pub fn wc_plugin_evaluate(candidate: WcPluginCandidate, policy: WcPluginPolicy) -> WcPluginDecision {
+    let m = candidate.manifest
+    let rej: Vec<str> = Vec.new<str>()
+    if m.id.trim().len() == 0u64 {
+        rej.push("MissingPluginId".clone())
+    }
+    wc_plugin_validate_provenance(m.clone(), mut rej)
+    wc_plugin_validate_license(m.clone(), policy.clone(), mut rej)
+    wc_plugin_validate_network(m.clone(), mut rej)
+    wc_plugin_validate_fixtures(m.clone(), mut rej)
+    wc_plugin_validate_quality(m.clone(), policy.clone(), mut rej)
+    wc_plugin_validate_state_effect(m.clone(), mut rej)
+    if !wc_plugin_valid_version_pin(m.version_pin.clone()) {
+        rej.push("InvalidVersionPin".clone())
+    }
+    if !m.has_update_source {
+        rej.push("MissingUpdateSource".clone())
+    } else if !wc_plugin_valid_https_url(m.update_source.clone()) {
+        rej.push("InsecureUpdateSource".clone())
+    }
+    wc_plugin_validate_category(candidate.clone(), mut rej)
+    let sorted = wc_sort_dedup_str(rej)
+    WcPluginDecision {
+        promoted: sorted.len() == 0u64,
+        rejections: sorted,
+    }
+}
+
+pub fn wc_plugin_decision_json(d: WcPluginDecision) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"promoted\":${d.promoted},\"rejections\":[")
+    loop (i: u64 = 0) {
+        if i >= d.rejections.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_encode_string(wc_plugin_rej_snake(d.rejections[i].clone())))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wc_bt(out)
+}
+
+// ---------------- JSON mapping ----------------
+
+fn wc_opt_str_from_j(v: WcJ, key: str) -> Option<str> {
+    match wc_field_of(v, key) {
+        .Some(x) => match x {
+            .Null => .None
+            .Str(s) => .Some(s)
+            _ => .Some("".clone())
+        }
+        .None => .None
+    }
+}
+
+fn wc_manifest_from_j(m: WcJ) -> WcPluginManifest {
+    let has_prov = false
+    let source_url = "".clone()
+    let source_revision = "".clone()
+    let artifact_sha256 = "".clone()
+    match wc_field_of(m.clone(), "provenance") {
+        .Some(p) => {
+            match p {
+                .Null => ()
+                _ => {
+                    has_prov = true
+                    source_url = wc_jstr_field(p.clone(), "sourceUrl")
+                    source_revision = wc_jstr_field(p.clone(), "sourceRevision")
+                    artifact_sha256 = wc_jstr_field(p, "artifactSha256")
+                }
+            }
+        }
+        .None => ()
+    }
+    let has_lic = false
+    let spdx_id = "".clone()
+    let license_source_url = "".clone()
+    match wc_field_of(m.clone(), "license") {
+        .Some(l) => {
+            match l {
+                .Null => ()
+                _ => {
+                    has_lic = true
+                    spdx_id = wc_jstr_field(l.clone(), "spdxId")
+                    license_source_url = wc_jstr_field(l, "licenseSourceUrl")
+                }
+            }
+        }
+        .None => ()
+    }
+    let network_kind = "missing".clone()
+    let no_net_fixture = "".clone()
+    let has_no_net_fixture = false
+    let dests: Vec<str> = Vec.new<str>()
+    let opt_in = false
+    let secrets_redacted = false
+    match wc_field_of(m.clone(), "network") {
+        .Some(n) => {
+            let kind = wc_jstr_field(n.clone(), "kind")
+            if kind.len() > 0u64 { network_kind = kind.clone() }
+            if kind == "no_network" {
+                match wc_opt_str_from_j(n.clone(), "deterministic_verification_fixture") {
+                    .Some(s) => {
+                        has_no_net_fixture = true
+                        no_net_fixture = s
+                    }
+                    .None => ()
+                }
+            }
+            if kind == "declared_destinations" {
+                match wc_field_of(n.clone(), "destinations") {
+                    .Some(dv) => {
+                        match wc_as_items(dv) {
+                            .Some(items) => {
+                                loop (i: u64 = 0) {
+                                    if i >= items.len() { break }
+                                    match wc_as_str(items[i].clone()) {
+                                        .Some(s) => dests.push(s)
+                                        .None => dests.push("".clone())
+                                    }
+                                    continue(i + 1)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+                opt_in = wc_jbool_field(n.clone(), "explicit_user_opt_in")
+                secrets_redacted = wc_jbool_field(n, "secrets_redacted")
+            }
+        }
+        .None => ()
+    }
+    let has_fixtures = false
+    let fixture_count = 0u64
+    let deterministic_replay = false
+    let fixture_bundle = "".clone()
+    match wc_field_of(m.clone(), "deterministicFixtures") {
+        .Some(f) => {
+            match f {
+                .Null => ()
+                _ => {
+                    has_fixtures = true
+                    fixture_count = wc_jnum_field(f.clone(), "fixtureCount")
+                    deterministic_replay = wc_jbool_field(f.clone(), "deterministicReplay")
+                    fixture_bundle = wc_jstr_field(f, "fixtureBundleSha256")
+                }
+            }
+        }
+        .None => ()
+    }
+    let has_quality = false
+    let q_measured = false
+    let q_samples = 0u64
+    let q_task_rate = 0u64
+    let q_omission = 0u64
+    match wc_field_of(m.clone(), "quality") {
+        .Some(q) => {
+            match q {
+                .Null => ()
+                _ => {
+                    has_quality = true
+                    q_measured = wc_jbool_field(q.clone(), "measured")
+                    q_samples = wc_jnum_field(q.clone(), "sampleCount")
+                    q_task_rate = wc_jnum_field(q.clone(), "successfulTaskRateBasisPoints")
+                    q_omission = wc_jnum_field(q, "wrongOmissionRateBasisPoints")
+                }
+            }
+        }
+        .None => ()
+    }
+    let state_kind = "read_only".clone()
+    let has_rb = false
+    let rb = "".clone()
+    let has_un = false
+    let un = "".clone()
+    let has_wf = false
+    let wf = "".clone()
+    match wc_field_of(m.clone(), "stateEffect") {
+        .Some(s) => {
+            let kind = wc_jstr_field(s.clone(), "kind")
+            if kind.len() > 0u64 { state_kind = kind.clone() }
+            if kind == "writes_state" {
+                match wc_opt_str_from_j(s.clone(), "rollback_contract") {
+                    .Some(v) => { has_rb = true; rb = v }
+                    .None => ()
+                }
+                match wc_opt_str_from_j(s.clone(), "uninstall_contract") {
+                    .Some(v) => { has_un = true; un = v }
+                    .None => ()
+                }
+                match wc_opt_str_from_j(s.clone(), "deterministic_write_verification_fixture") {
+                    .Some(v) => { has_wf = true; wf = v }
+                    .None => ()
+                }
+            }
+        }
+        .None => ()
+    }
+    let has_update = false
+    let update = "".clone()
+    match wc_opt_str_from_j(m.clone(), "updateSource") {
+        .Some(u) => { has_update = true; update = u }
+        .None => ()
+    }
+    WcPluginManifest {
+        id: wc_jstr_field(m.clone(), "id"),
+        version_pin: wc_jstr_field(m.clone(), "versionPin"),
+        has_provenance: has_prov,
+        source_url: source_url,
+        source_revision: source_revision,
+        artifact_sha256: artifact_sha256,
+        has_license: has_lic,
+        spdx_id: spdx_id,
+        license_source_url: license_source_url,
+        network_kind: network_kind,
+        no_network_fixture: no_net_fixture,
+        has_no_network_fixture: has_no_net_fixture,
+        destinations: dests,
+        explicit_user_opt_in: opt_in,
+        secrets_redacted: secrets_redacted,
+        has_fixtures: has_fixtures,
+        fixture_count: fixture_count,
+        deterministic_replay: deterministic_replay,
+        fixture_bundle_sha256: fixture_bundle,
+        has_quality: has_quality,
+        quality_measured: q_measured,
+        quality_sample_count: q_samples,
+        successful_task_rate_bp: q_task_rate,
+        wrong_omission_rate_bp: q_omission,
+        state_kind: state_kind,
+        has_rollback_contract: has_rb,
+        rollback_contract: rb,
+        has_uninstall_contract: has_un,
+        uninstall_contract: un,
+        has_write_fixture: has_wf,
+        write_fixture: wf,
+        has_update_source: has_update,
+        update_source: update,
+    }
+}
+
+pub fn wc_plugin_candidate_from_j(root: WcJ) -> WcPluginCandidate {
+    let category = wc_jstr_field(root.clone(), "category")
+    let contract = match wc_field_of(root.clone(), "contract") {
+        .Some(c) => c
+        .None => WcJ.Null
+    }
+    let manifest = match wc_field_of(contract.clone(), "manifest") {
+        .Some(m) => wc_manifest_from_j(m)
+        .None => wc_manifest_from_j(.Null)
+    }
+    WcPluginCandidate {
+        category: category,
+        manifest: manifest,
+        lifecycle_control: wc_jbool_field(contract.clone(), "lifecycleControl"),
+        request_transform_contract: wc_jstr_field(contract.clone(), "requestTransformContract"),
+        bounded_action: wc_jstr_field(contract.clone(), "boundedAction"),
+        host_engine_required: wc_jbool_field(contract.clone(), "hostEngineRequired"),
+        read_only_context: wc_jbool_field(contract.clone(), "readOnlyContext"),
+        context_pack_schema: wc_jstr_field(contract.clone(), "contextPackSchema"),
+        client_id: wc_jstr_field(contract.clone(), "clientId"),
+        detect_plan_apply_verify_contract: wc_jbool_field(contract.clone(), "detectPlanApplyVerifyContract"),
+        protocol: wc_jstr_field(contract.clone(), "protocol"),
+        explicit_user_enrollment: wc_jbool_field(contract.clone(), "explicitUserEnrollment"),
+        content_free_schema: wc_jbool_field(contract.clone(), "contentFreeSchema"),
+        local_only_supported: wc_jbool_field(contract, "localOnlySupported"),
+    }
+}
+
+pub fn wc_plugin_policy_from_j(root: WcJ) -> WcPluginPolicy {
+    let p = wc_plugin_default_policy()
+    if root is .Null { return p }
+    let allowed: Vec<str> = Vec.new<str>()
+    let mut_use_default = true
+    match wc_field_of(root.clone(), "allowedSpdxLicenses") {
+        .Some(v) => {
+            match wc_as_items(v) {
+                .Some(items) => {
+                    mut_use_default = false
+                    loop (i: u64 = 0) {
+                        if i >= items.len() { break }
+                        match wc_as_str(items[i].clone()) {
+                            .Some(s) => allowed.push(s)
+                            .None => ()
+                        }
+                        continue(i + 1)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    if mut_use_default {
+        loop (i: u64 = 0) {
+            if i >= p.allowed_spdx_licenses.len() { break }
+            allowed.push(p.allowed_spdx_licenses[i].clone())
+            continue(i + 1)
+        }
+    }
+    WcPluginPolicy {
+        allowed_spdx_licenses: allowed,
+        minimum_quality_samples: wc_jnum_field_or(root.clone(), "minimumQualitySamples", p.minimum_quality_samples),
+        minimum_successful_task_rate_basis_points: wc_jnum_field_or(root.clone(), "minimumSuccessfulTaskRateBasisPoints", p.minimum_successful_task_rate_basis_points),
+        maximum_wrong_omission_rate_basis_points: wc_jnum_field_or(root, "maximumWrongOmissionRateBasisPoints", p.maximum_wrong_omission_rate_basis_points),
+    }
+}
+
+pub fn wc_plugin_eval_json_text(raw: str) -> Result<str, str> {
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return .Err("parsing plugin candidate at ${at}")
+    }
+    let candidate = wc_plugin_candidate_from_j(root.clone())
+    let policy = match wc_field_of(root, "policy") {
+        .Some(p) => wc_plugin_policy_from_j(p)
+        .None => wc_plugin_default_policy()
+    }
+    let d = wc_plugin_evaluate(candidate, policy)
+    .Ok(wc_plugin_decision_json(d))
+}

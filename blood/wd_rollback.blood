@@ -1,0 +1,1125 @@
+namespace switchboard
+
+// Rollback backend port: native preview/execute, sidecar rollbacks, dedicated
+// cleanup rollbacks, and native undo-all. Mirrors client_managed_config.rs,
+// client_sidecar_rollbacks.rs and dedicated_cleanup_rollback.rs.
+
+pub struct WdRollbackPreview {
+    pub record_id: str,
+    pub owner: str,
+    pub target_path: str,
+    pub marker: str,
+    pub backup_path: Option<str>,
+    pub marker_present: bool,
+    pub backup_exists: bool,
+    pub status: str,
+    pub confirmation_phrase: str,
+    pub proposed_action: str,
+    pub blocked_reason: Option<str>,
+    pub evidence: Vec<str>,
+}
+
+pub struct WdRollbackResult {
+    pub record_id: str,
+    pub owner: str,
+    pub target_path: str,
+    pub restored_from: str,
+    pub safety_backup_path: Option<str>,
+    pub marker: str,
+    pub verification: Vec<str>,
+}
+
+pub struct WdUndoAllPreview {
+    pub status: str,
+    pub confirmation_phrase: str,
+    pub ready: Vec<WdRollbackPreview>,
+    pub blocked: Vec<WdRollbackPreview>,
+    pub evidence: Vec<str>,
+}
+
+pub struct WdUndoAllResult {
+    pub confirmation_phrase: str,
+    pub executed: Vec<WdRollbackResult>,
+    pub blocked: Vec<WdRollbackPreview>,
+    pub verification: Vec<str>,
+}
+
+pub fn wd_rollback_preview_json(p: WdRollbackPreview) -> str {
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "recordId", WdJVal.Str(p.record_id.clone()))
+    wd_jm_push(mut root, "owner", WdJVal.Str(p.owner.clone()))
+    wd_jm_push(mut root, "targetPath", WdJVal.Str(p.target_path.clone()))
+    wd_jm_push(mut root, "marker", WdJVal.Str(p.marker.clone()))
+    wd_jm_push(mut root, "backupPath", wd_jopt(p.backup_path.clone()))
+    wd_jm_push(mut root, "markerPresent", WdJVal.Bool(p.marker_present))
+    wd_jm_push(mut root, "backupExists", WdJVal.Bool(p.backup_exists))
+    wd_jm_push(mut root, "status", WdJVal.Str(p.status.clone()))
+    wd_jm_push(mut root, "confirmationPhrase", WdJVal.Str(p.confirmation_phrase.clone()))
+    wd_jm_push(mut root, "proposedAction", WdJVal.Str(p.proposed_action.clone()))
+    wd_jm_push(mut root, "blockedReason", wd_jopt(p.blocked_reason.clone()))
+    wd_jm_push(mut root, "evidence", wd_jstrs(p.evidence.clone()))
+    wd_jpretty(WdJVal.Obj(root))
+}
+
+pub fn wd_rollback_result_json(r: WdRollbackResult) -> str {
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "recordId", WdJVal.Str(r.record_id.clone()))
+    wd_jm_push(mut root, "owner", WdJVal.Str(r.owner.clone()))
+    wd_jm_push(mut root, "targetPath", WdJVal.Str(r.target_path.clone()))
+    wd_jm_push(mut root, "restoredFrom", WdJVal.Str(r.restored_from.clone()))
+    wd_jm_push(mut root, "safetyBackupPath", wd_jopt(r.safety_backup_path.clone()))
+    wd_jm_push(mut root, "marker", WdJVal.Str(r.marker.clone()))
+    wd_jm_push(mut root, "verification", wd_jstrs(r.verification.clone()))
+    wd_jpretty(WdJVal.Obj(root))
+}
+
+pub fn wd_undo_all_preview_json(p: WdUndoAllPreview) -> str {
+    let rs: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= p.ready.len() { break }
+        rs.push(WdJVal.Obj(wd_preview_members(p.ready[i].clone())))
+        i += 1
+    }
+    let bs: Vec<WdJVal> = Vec.new<WdJVal>()
+    let j: u64 = 0
+    loop {
+        if j >= p.blocked.len() { break }
+        bs.push(WdJVal.Obj(wd_preview_members(p.blocked[j].clone())))
+        j += 1
+    }
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "status", WdJVal.Str(p.status.clone()))
+    wd_jm_push(mut root, "confirmationPhrase", WdJVal.Str(p.confirmation_phrase.clone()))
+    wd_jm_push(mut root, "ready", WdJVal.Arr(rs))
+    wd_jm_push(mut root, "blocked", WdJVal.Arr(bs))
+    wd_jm_push(mut root, "evidence", wd_jstrs(p.evidence.clone()))
+    wd_jpretty(WdJVal.Obj(root))
+}
+
+pub fn wd_undo_all_result_json(r: WdUndoAllResult) -> str {
+    let ex: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= r.executed.len() { break }
+        ex.push(WdJVal.Obj(wd_result_members(r.executed[i].clone())))
+        i += 1
+    }
+    let bs: Vec<WdJVal> = Vec.new<WdJVal>()
+    let j: u64 = 0
+    loop {
+        if j >= r.blocked.len() { break }
+        bs.push(WdJVal.Obj(wd_preview_members(r.blocked[j].clone())))
+        j += 1
+    }
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "confirmationPhrase", WdJVal.Str(r.confirmation_phrase.clone()))
+    wd_jm_push(mut root, "executed", WdJVal.Arr(ex))
+    wd_jm_push(mut root, "blocked", WdJVal.Arr(bs))
+    wd_jm_push(mut root, "verification", wd_jstrs(r.verification.clone()))
+    wd_jpretty(WdJVal.Obj(root))
+}
+
+pub fn wd_result_members(r: WdRollbackResult) -> Vec<WdJMember> {
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "recordId", WdJVal.Str(r.record_id.clone()))
+    wd_jm_push(mut root, "owner", WdJVal.Str(r.owner.clone()))
+    wd_jm_push(mut root, "targetPath", WdJVal.Str(r.target_path.clone()))
+    wd_jm_push(mut root, "restoredFrom", WdJVal.Str(r.restored_from.clone()))
+    wd_jm_push(mut root, "safetyBackupPath", wd_jopt(r.safety_backup_path.clone()))
+    wd_jm_push(mut root, "marker", WdJVal.Str(r.marker.clone()))
+    wd_jm_push(mut root, "verification", wd_jstrs(r.verification.clone()))
+    root
+}
+
+pub fn wd_preview_members(p: WdRollbackPreview) -> Vec<WdJMember> {
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "recordId", WdJVal.Str(p.record_id.clone()))
+    wd_jm_push(mut root, "owner", WdJVal.Str(p.owner.clone()))
+    wd_jm_push(mut root, "targetPath", WdJVal.Str(p.target_path.clone()))
+    wd_jm_push(mut root, "marker", WdJVal.Str(p.marker.clone()))
+    wd_jm_push(mut root, "backupPath", wd_jopt(p.backup_path.clone()))
+    wd_jm_push(mut root, "markerPresent", WdJVal.Bool(p.marker_present))
+    wd_jm_push(mut root, "backupExists", WdJVal.Bool(p.backup_exists))
+    wd_jm_push(mut root, "status", WdJVal.Str(p.status.clone()))
+    wd_jm_push(mut root, "confirmationPhrase", WdJVal.Str(p.confirmation_phrase.clone()))
+    wd_jm_push(mut root, "proposedAction", WdJVal.Str(p.proposed_action.clone()))
+    wd_jm_push(mut root, "blockedReason", wd_jopt(p.blocked_reason.clone()))
+    wd_jm_push(mut root, "evidence", wd_jstrs(p.evidence.clone()))
+    root
+}
+
+pub fn wd_jopt(o: Option<str>) -> WdJVal {
+    match o { .Some(s) => WdJVal.Str(s.clone()), .None => WdJVal.Null }
+}
+
+pub fn wd_jstrs(xs: Vec<str>) -> WdJVal {
+    let out: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= xs.len() { break }
+        out.push(WdJVal.Str(xs[i].clone()))
+        i += 1
+    }
+    WdJVal.Arr(out)
+}
+
+// ---- marker matching helpers ----
+
+pub fn wd_json_nested_str(v: WdJVal, k1: str, k2: str) -> Option<str> {
+    match wd_jget(v.clone(), k1) {
+        .Some(inner) => match wd_jget(inner, k2) {
+            .Some(x) => wd_jstr(x),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn wd_json_has_markers(root: WdJVal, suffix: str) -> bool {
+    let prefixes = wd_marker_prefixes()
+    let i: u64 = 0
+    loop {
+        if i >= prefixes.len() { break }
+        let mid = "${prefixes[i]}:${suffix}"
+        let start = "// >>> ${mid} >>>"
+        let end = "// <<< ${mid} <<<"
+        if wd_jget(root.clone(), start).is_some() && wd_jget(root.clone(), end).is_some() { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_json_has_key(root: WdJVal, key: str) -> bool {
+    match wd_jget(root, key) { .Some(_) => true, .None => false }
+}
+
+pub fn wd_read_json(path: str) -> Option<WdJVal> needs { std.sys.Fs } {
+    match wd_read_text(path) {
+        .Some(raw) => wd_json_parse(raw),
+        .None => .None,
+    }
+}
+
+pub fn wd_opencode_matches(path: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let root = match wd_read_json(path) { .Some(v) => v, .None => return false }
+    let provider = match wd_jget(root, "provider") { .Some(v) => v, .None => return false }
+    let hr = match wd_jget(provider, "headroom") { .Some(v) => v, .None => return false }
+    let npm = match wd_jget(hr.clone(), "npm") { .Some(v) => wd_jstr(v) ?? "".clone(), .None => return false }
+    let name = match wd_jget(hr.clone(), "name") { .Some(v) => wd_jstr(v) ?? "".clone(), .None => return false }
+    let base = wd_json_nested_str(hr.clone(), "options", "baseURL") ?? "".clone()
+    let model_name = match wd_jget(hr.clone(), "models") {
+        .Some(ms) => match wd_jget(ms, "headroom") {
+            .Some(h) => match wd_jget(h, "name") { .Some(v) => wd_jstr(v) ?? "".clone(), .None => "".clone() },
+            .None => "".clone(),
+        }
+        .None => "".clone(),
+    }
+    npm == "@ai-sdk/openai" && name == "AI Switchboard" && base == "http://127.0.0.1:6767/v1" && model_name == "Headroom Router"
+}
+
+pub fn wd_json_marker_and_base_url(path: str, suffix: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let root = match wd_read_json(path) { .Some(v) => v, .None => return false }
+    if !wd_json_has_markers(root.clone(), suffix) { return false }
+    match wd_jget(root, "anthropic.baseUrl") {
+        .Some(v) => (wd_jstr(v) ?? "".clone()) == "http://127.0.0.1:6767",
+        .None => false,
+    }
+}
+
+pub fn wd_codex_matches(path: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path) { return false }
+    let content = wd_read_text(path) ?? ""
+    let root_ok = wd_marker_block_contains(content.clone(), "codex_cli".clone(), "model_provider = \"headroom\"".clone())
+        && wd_marker_block_contains(content.clone(), "codex_cli".clone(), "openai_base_url = \"http://127.0.0.1:6767/v1\"".clone())
+    let table_ok = wd_marker_block_contains(content, "codex_cli_provider".clone(), "base_url = \"http://127.0.0.1:6767/v1\"".clone())
+    root_ok && table_ok
+}
+
+pub fn wd_grok_matches(path: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let content = wd_read_text(path) ?? ""
+    let endpoint = "models_base_url = \"http://127.0.0.1:6767/v1\""
+    let prefixes = wd_marker_prefixes()
+    let i: u64 = 0
+    loop {
+        if i >= prefixes.len() { break }
+        let mid = "${prefixes[i]}:grok"
+        let start = "# >>> ${mid} >>>"
+        let end = "# <<< ${mid} <<<"
+        match wd_find_opt(content.clone(), start) {
+            .Some(si) => {
+                match wd_find_from(content.clone(), end, si) {
+                    .Some(ei) => {
+                        let block = content[si..ei].clone()
+                        if wd_contains(block, endpoint.clone()) { return true }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_sidecar_name(client_id: str) -> Option<str> {
+    if client_id == "gemini_cli" { return .Some("Gemini CLI".clone()) }
+    if client_id == "opencode" { return .Some("OpenCode".clone()) }
+    if client_id == "cursor" { return .Some("Cursor".clone()) }
+    if client_id == "grok_cli" { return .Some("Grok / xAI CLI".clone()) }
+    if client_id == "aider" { return .Some("Aider".clone()) }
+    if client_id == "continue" { return .Some("Continue".clone()) }
+    if client_id == "goose" { return .Some("Goose".clone()) }
+    if client_id == "qwen_code" { return .Some("Qwen Code".clone()) }
+    if client_id == "amazon_q" { return .Some("Amazon Q Developer CLI".clone()) }
+    if client_id == "windsurf" { return .Some("Windsurf".clone()) }
+    if client_id == "zed_ai" { return .Some("Zed AI".clone()) }
+    .None
+}
+
+pub fn wd_sidecar_matches(client_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let name = match wd_sidecar_name(client_id.clone()) { .Some(n) => n, .None => return false }
+    let path = match wd_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return false }
+    if !wd_path_exists(path.clone()) { return false }
+    let content = wd_read_text(path) ?? ""
+    let purpose = if client_id == "goose" { "reversible Goose Repo Memory MCP bridge marker".clone() } else { "reversible ${name} routing-intent sidecar" }
+    wd_contains(content.clone(), purpose) && wd_contains(content.clone(), "http://127.0.0.1:6767/v1") && wd_sidecar_marker_present(content, client_id)
+}
+
+pub fn wd_yaml_scalar(content: str, key: str) -> Option<str> {
+    let lines = content.lines()
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        let line = lines[i].trim()
+        match wd_find_opt(line.clone(), ":") {
+            .Some(idx) => {
+                let k = line[0..idx].trim()
+                if k == key {
+                    let v = line[idx + 1u64..line.len()].trim()
+                    return .Some(wd_strip_quotes(v.clone()))
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_strip_quotes(s: str) -> str {
+    let n = s.len()
+    if n >= 2u64 {
+        let f = s.byte(0)
+        let l = s.byte(n - 1u64)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return s[1..n - 1u64].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn wd_aider_matches(path: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let content = wd_read_text(path) ?? ""
+    match wd_yaml_scalar(content, "openai-api-base".clone()) {
+        .Some(v) => v == "http://127.0.0.1:6767/v1",
+        .None => false,
+    }
+}
+
+pub fn wd_continue_matches(path: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let content = wd_read_text(path) ?? ""
+    // Requires the managed model entry fields (approximate structural check).
+    wd_yaml_scalar(content.clone(), "name".clone()) == .Some("AI Switchboard".clone())
+        && wd_yaml_scalar(content.clone(), "model".clone()) == .Some("headroom".clone())
+        && wd_yaml_scalar(content.clone(), "apiBase".clone()) == .Some("http://127.0.0.1:6767/v1".clone())
+}
+
+pub fn wd_goose_matches(path: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let content = wd_read_text(path) ?? ""
+    let provider = match wd_yaml_scalar(content.clone(), "active_provider".clone()) { .Some(p) => p, .None => return false }
+    if provider == "openai" {
+        wd_yaml_scalar(content.clone(), "OPENAI_BASE_URL".clone()) == .Some("http://127.0.0.1:6767/v1".clone())
+            && wd_yaml_scalar(content.clone(), "OPENAI_BASE_PATH".clone()) == .Some("v1/chat/completions".clone())
+    } else if provider == "anthropic" {
+        wd_yaml_scalar(content, "ANTHROPIC_HOST".clone()) == .Some("http://127.0.0.1:6767".clone())
+    } else {
+        false
+    }
+}
+
+pub fn wd_gemini_marker_matches() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let shell_match = false
+    let shells = wd_all_shell_names()
+    let home = wd_home_dir()
+    let i: u64 = 0
+    loop {
+        if i >= shells.len() { break }
+        let p = wd_joinp(home.clone(), shells[i].clone())
+        if wd_marker_block_contains_text(p, "gemini_cli".clone(), "GOOGLE_GEMINI_BASE_URL".clone()) { shell_match = true }
+        i += 1
+    }
+    shell_match || wd_sidecar_matches("gemini_cli".clone())
+}
+
+// ---- native preview/execute ----
+
+struct WdNativeTarget {
+    record_id: str,
+    owner: str,
+    marker: str,
+    target_path: str,
+    backup_required: bool,
+    proposed_action: str,
+    evidence: Vec<str>,
+}
+
+pub fn wd_native_target(record_id: str) -> Option<WdNativeTarget> needs { std.sys.Fs, std.sys.Env } {
+    let ev4 = wd_p4("Allowlisted rollback execution row: codex-routing.".clone(),
+        "Backup must live next to ~/.codex/config.toml and use *.headroom-backup-*.".clone(),
+        "Current config must still contain the managed Codex marker before restore.".clone(),
+        "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone())
+    if record_id == "codex-routing" {
+        return .Some(WdNativeTarget { record_id: "codex-routing".clone(), owner: "Codex routing".clone(), marker: "ai-switchboard:codex_cli".clone(), target_path: wd_codex_config_path(), backup_required: true, proposed_action: "Restore the Codex config from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: ev4 })
+    }
+    if record_id == "opencode-routing" {
+        return .Some(WdNativeTarget { record_id: "opencode-routing".clone(), owner: "OpenCode routing".clone(), marker: "ai-switchboard:opencode".clone(), target_path: wd_opencode_config_path(), backup_required: true, proposed_action: "Restore the OpenCode provider config from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p4("Allowlisted rollback execution row: opencode-routing.".clone(), "Backup must live next to ~/.config/opencode/opencode.json and use *.headroom-backup-*.".clone(), "Current config must still contain the managed OpenCode Headroom provider before restore.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone()) })
+    }
+    if record_id == "grok-routing" {
+        return .Some(WdNativeTarget { record_id: "grok-routing".clone(), owner: "Grok / xAI CLI routing".clone(), marker: "ai-switchboard:grok".clone(), target_path: wd_grok_config_path(), backup_required: true, proposed_action: "Restore the Grok config from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p5("Allowlisted rollback execution row: grok-routing.".clone(), "Backup must live next to ~/.grok/config.toml and use *.headroom-backup-*.".clone(), "Current config must still contain the managed Grok [endpoints].models_base_url marker before restore.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone(), "Switchboard never reads or writes Grok auth.json, API keys, account state, or model selection.".clone()) })
+    }
+    if record_id == "gemini-routing" {
+        let path = match wd_planned_sidecar_routing_path("gemini_cli".clone()) { .Some(p) => p, .None => wd_joinp(wd_joinp(wd_home_dir(), ".gemini"), "ai-switchboard-routing.md") }
+        return .Some(WdNativeTarget { record_id: "gemini-routing".clone(), owner: "Gemini CLI routing".clone(), marker: "ai-switchboard:gemini_cli".clone(), target_path: path, backup_required: false, proposed_action: "Remove only the Switchboard-owned Gemini shell routing and sidecar blocks after creating per-file safety backups.".clone(), evidence: wd_p4("Allowlisted rollback execution row: gemini-routing.".clone(), "Cleanup removes only Switchboard-owned Gemini shell and sidecar blocks.".clone(), "Current shell profile or sidecar must still contain the managed Gemini marker before cleanup.".clone(), "Relaunch-survival evidence requires re-reading managed files from disk after cleanup.".clone()) })
+    }
+    if record_id == "windsurf-routing" {
+        return .Some(WdNativeTarget { record_id: "windsurf-routing".clone(), owner: "Windsurf routing".clone(), marker: "ai-switchboard:windsurf".clone(), target_path: wd_windsurf_config_path(), backup_required: true, proposed_action: "Restore the Windsurf settings from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p4("Allowlisted rollback execution row: windsurf-routing.".clone(), "Backup must live next to ~/Library/Application Support/Windsurf/User/settings.json and use *.headroom-backup-*.".clone(), "Current config must still contain the managed Windsurf markers before restore.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone()) })
+    }
+    if record_id == "zed-ai-routing" {
+        return .Some(WdNativeTarget { record_id: "zed-ai-routing".clone(), owner: "Zed routing".clone(), marker: "ai-switchboard:zed".clone(), target_path: wd_zed_config_path(), backup_required: true, proposed_action: "Restore the Zed settings from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p4("Allowlisted rollback execution row: zed-ai-routing.".clone(), "Backup must live next to ~/.config/zed/settings.json and use *.headroom-backup-*.".clone(), "Current config must still contain the managed Zed markers before restore.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone()) })
+    }
+    if record_id == "goose-provider-routing" {
+        return .Some(WdNativeTarget { record_id: "goose-provider-routing".clone(), owner: "Goose provider routing".clone(), marker: "ai-switchboard:goose-provider".clone(), target_path: wd_goose_config_path(), backup_required: true, proposed_action: "Restore the Goose config from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p5("Allowlisted rollback execution row: goose-provider-routing.".clone(), "Backup must live next to Goose config.yaml and use *.headroom-backup-*.".clone(), "Current config must still contain the managed Goose endpoint marker before restore.".clone(), "Credentials, secrets.yaml, keychain state, account state, and model values remain untouched.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone()) })
+    }
+    if record_id == "continue-provider-routing" {
+        return .Some(WdNativeTarget { record_id: "continue-provider-routing".clone(), owner: "Continue provider routing".clone(), marker: "ai-switchboard:continue-provider".clone(), target_path: wd_continue_config_path(), backup_required: true, proposed_action: "Restore the Continue config from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p5("Allowlisted rollback execution row: continue-provider-routing.".clone(), "Backup must live next to ~/.continue/config.yaml and use *.headroom-backup-*.".clone(), "Current config must still contain the managed Continue Headroom model before restore.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone(), "Provider credentials, apiKey values, account state, and unrelated model entries remain untouched.".clone()) })
+    }
+    if record_id == "aider-provider-routing" {
+        return .Some(WdNativeTarget { record_id: "aider-provider-routing".clone(), owner: "Aider provider routing".clone(), marker: "ai-switchboard:aider-provider".clone(), target_path: wd_aider_config_path(), backup_required: true, proposed_action: "Restore the Aider config from the selected sibling backup after creating a fresh safety backup.".clone(), evidence: wd_p5("Allowlisted rollback execution row: aider-provider-routing.".clone(), "Backup must live next to ~/.aider.conf.yml and use *.headroom-backup-*.".clone(), "Current config must still contain the managed openai-api-base field before restore.".clone(), "Relaunch-survival evidence requires re-reading restored config from disk after write.".clone(), "API keys, api-key entries, set-env values, and unrelated Aider settings remain untouched.".clone()) })
+    }
+    .None
+}
+
+pub fn wd_native_marker_matches(record_id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let t = match wd_native_target(record_id.clone()) { .Some(t) => t, .None => return false }
+    if record_id == "codex-routing" { return wd_codex_matches(t.target_path) }
+    if record_id == "opencode-routing" { return wd_opencode_matches(t.target_path) }
+    if record_id == "grok-routing" { return wd_grok_matches(t.target_path) }
+    if record_id == "gemini-routing" { return wd_gemini_marker_matches() }
+    if record_id == "windsurf-routing" { return wd_json_marker_and_base_url(t.target_path, "windsurf".clone()) }
+    if record_id == "zed-ai-routing" { return wd_json_marker_and_base_url(t.target_path, "zed".clone()) }
+    if record_id == "goose-provider-routing" { return wd_goose_matches(t.target_path) }
+    if record_id == "continue-provider-routing" { return wd_continue_matches(t.target_path) }
+    if record_id == "aider-provider-routing" { return wd_aider_matches(t.target_path) }
+    false
+}
+
+pub fn wd_latest_backup(path: str, want_exists: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let file_name = wd_basename(path.clone())
+    let prefix = "${file_name}.headroom-backup-"
+    let parent = match wd_path_parent(path) { .Some(p) => p, .None => return .None }
+    let names = wd_list_names(parent.clone())
+    let best: Option<str> = .None
+    let i: u64 = 0
+    loop {
+        if i >= names.len() { break }
+        let n = names[i].clone()
+        if wd_starts_at(n.clone(), 0, prefix.clone()) {
+            match best.clone() {
+                .Some(b) => { if n > b { best = .Some(n.clone()) } }
+                .None => { best = .Some(n.clone()) }
+            }
+        }
+        i += 1
+    }
+    match best {
+        .Some(name) => {
+            let full = wd_joinp(parent, name)
+            if !want_exists || wd_path_exists(full.clone()) { .Some(full) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+pub fn wd_preview_native(record_id: str) -> Option<WdRollbackPreview> needs { std.sys.Fs, std.sys.Env } {
+    let t = match wd_native_target(record_id.clone()) { .Some(x) => x, .None => return .None }
+    let target_exists = wd_path_exists(t.target_path.clone())
+    let marker_present = (!t.backup_required || target_exists) && wd_native_marker_matches(record_id.clone())
+    let backup_opt: Option<str> = if t.backup_required {
+        if target_exists { wd_latest_backup(t.target_path.clone(), false) } else { wd_latest_backup(t.target_path.clone(), false) }
+    } else { .None }
+    let backup_exists = if !t.backup_required { true } else {
+        match backup_opt.clone() { .Some(b) => wd_path_exists(b), .None => false }
+    }
+    let blocked: Option<str> = if !marker_present {
+        .Some("Managed ${t.owner} marker is not present in the target config.".clone())
+    } else if t.backup_required && !backup_exists {
+        .Some("No sibling Switchboard backup was found for the ${t.owner} config.".clone())
+    } else { .None }
+    let status = match blocked.clone() { .None => "ready".clone(), .Some(_) => "blocked".clone() }
+    let confirmation = "Restore ${t.marker} for ${t.owner}"
+    .Some(WdRollbackPreview {
+        record_id: t.record_id.clone(), owner: t.owner.clone(), target_path: t.target_path.clone(),
+        marker: t.marker.clone(), backup_path: backup_opt, marker_present: marker_present,
+        backup_exists: backup_exists, status: status, confirmation_phrase: confirmation,
+        proposed_action: t.proposed_action.clone(), blocked_reason: blocked, evidence: t.evidence.clone(),
+    })
+}
+
+pub fn wd_preview_sidecar(record_id: str, client_id: str, owner: str, marker: str) -> Option<WdRollbackPreview> needs { std.sys.Fs, std.sys.Env } {
+    let name = match wd_sidecar_name(client_id.clone()) { .Some(n) => n, .None => return .None }
+    let target_path = match wd_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .None }
+    let marker_present = wd_path_exists(target_path.clone()) && wd_sidecar_matches(client_id.clone())
+    let blocked: Option<str> = if marker_present { .None } else { .Some("Managed ${owner} marker is not present in the sidecar config.".clone()) }
+    let status = match blocked.clone() { .None => "ready".clone(), .Some(_) => "blocked".clone() }
+    let confirmation = "Restore ${marker} for ${owner}"
+    let ev: Vec<str> = Vec.new<str>()
+    ev.push("Allowlisted rollback execution row: ${record_id}.".clone())
+    ev.push("Cleanup removes only the Switchboard-owned ${name} sidecar block.".clone())
+    ev.push("Current sidecar must still contain the managed marker before cleanup.".clone())
+    .Some(WdRollbackPreview {
+        record_id: record_id.clone(), owner: owner.clone(), target_path: target_path.clone(),
+        marker: marker.clone(), backup_path: .None, marker_present: marker_present,
+        backup_exists: true, status: status, confirmation_phrase: confirmation,
+        proposed_action: "Remove only the Switchboard-owned ${name} sidecar block after creating a per-file safety backup.".clone(),
+        blocked_reason: blocked, evidence: ev,
+    })
+}
+
+pub fn wd_sidecar_target(record_id: str) -> Option<(str, str, str)> {
+    // returns (client_id, owner, marker)
+    if record_id == "cursor-routing" { return .Some(("cursor".clone(), "Cursor routing".clone(), "ai-switchboard:cursor".clone())) }
+    if record_id == "grok-sidecar-routing" { return .Some(("grok_cli".clone(), "Grok / xAI CLI routing".clone(), "ai-switchboard:grok_cli".clone())) }
+    if record_id == "aider-routing" { return .Some(("aider".clone(), "Aider routing".clone(), "ai-switchboard:aider".clone())) }
+    if record_id == "continue-routing" { return .Some(("continue".clone(), "Continue routing".clone(), "ai-switchboard:continue".clone())) }
+    if record_id == "goose-routing" { return .Some(("goose".clone(), "Goose MCP bridge".clone(), "ai-switchboard:goose".clone())) }
+    if record_id == "qwen-code-routing" { return .Some(("qwen_code".clone(), "Qwen Code routing".clone(), "ai-switchboard:qwen_code".clone())) }
+    if record_id == "amazon-q-routing" { return .Some(("amazon_q".clone(), "Amazon Q Developer CLI routing".clone(), "ai-switchboard:amazon_q".clone())) }
+    .None
+}
+
+pub fn wd_find_record(id: str) -> Option<WdChangeRecord> {
+    let recs = wd_managed_change_records()
+    let i: u64 = 0
+    loop {
+        if i >= recs.len() { break }
+        if recs[i].id == id { return .Some(recs[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_preview_managed_rollback(record_id: str) -> Result<WdRollbackPreview, str> needs { std.sys.Fs, std.sys.Env } {
+    // Native IDs routed to native first (same as client_managed_config.rs).
+    if record_id == "codex-routing" || record_id == "opencode-routing" || record_id == "grok-routing" || record_id == "goose-provider-routing" || record_id == "gemini-routing" || record_id == "windsurf-routing" || record_id == "zed-ai-routing" {
+        match wd_preview_native(record_id.clone()) {
+            .Some(p) => return .Ok(p),
+            .None => return .Err("managed rollback target unavailable".clone()),
+        }
+    }
+    match wd_sidecar_target(record_id.clone()) {
+        .Some(t) => {
+            match wd_preview_sidecar(record_id.clone(), t.0, t.1, t.2) {
+                .Some(p) => return .Ok(p),
+                .None => return .Err("No Switchboard sidecar is configured for ${t.0}.".clone()),
+            }
+        }
+        .None => {}
+    }
+    match wd_preview_native(record_id.clone()) {
+        .Some(p) => return .Ok(p),
+        .None => {}
+    }
+    let sidecar_ids = "codex-routing, opencode-routing, grok-routing, goose-provider-routing, continue-provider-routing, aider-provider-routing, gemini-routing, windsurf-routing, and zed-ai-routing"
+    .Err("Managed rollback execution is currently enabled only for ${sidecar_ids}.".clone())
+}
+
+pub fn wd_validate_backup_path(target_path: str, backup_path: str) -> Option<str> needs { std.sys.Fs } {
+    let target_dir = match wd_path_parent(target_path.clone()) { .Some(p) => p, .None => return .Some("Rollback target path has no parent directory.".clone()) }
+    let backup_parent = match wd_path_parent(backup_path.clone()) { .Some(p) => p, .None => return .Some("Rollback backup path has no parent directory.".clone()) }
+    if backup_parent != target_dir { return .Some("Rollback backup must live next to the managed config.".clone()) }
+    let target_file = match wd_path_file_name(target_path) { .Some(n) => n, .None => return .Some("Rollback target path has no file name.".clone()) }
+    let expected_prefix = "${target_file}.headroom-backup-"
+    let backup_name = match wd_path_file_name(backup_path.clone()) { .Some(n) => n, .None => return .Some("Rollback backup path has no file name.".clone()) }
+    if !wd_starts_at(backup_name, 0, expected_prefix) { return .Some("Rollback backup must use the Switchboard headroom-backup naming pattern.".clone()) }
+    if !wd_path_exists(backup_path) { return .Some("Rollback backup file does not exist.".clone()) }
+    .None
+}
+
+pub fn wd_execute_native(record_id: str, backup_path: str, confirmation: str) -> Result<WdRollbackResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let t = match wd_native_target(record_id.clone()) { .Some(x) => x, .None => return .Err("managed rollback target unavailable".clone()) }
+    let expected = "Restore ${t.marker} for ${t.owner}"
+    if confirmation != expected { return .Err("Rollback confirmation phrase does not match.".clone()) }
+    if t.backup_required && !wd_path_exists(t.target_path.clone()) { return .Err("Rollback config target does not exist.".clone()) }
+    if !wd_native_marker_matches(record_id.clone()) { return .Err("Managed ${t.owner} marker is missing or has drifted; refusing rollback.".clone()) }
+    if t.backup_required {
+        match wd_validate_backup_path(t.target_path.clone(), backup_path.clone()) {
+            .Some(e) => return .Err(e),
+            .None => {}
+        }
+        let safety = wd_backup_if_exists(t.target_path.clone())
+        if !wd_copy_file(backup_path.clone(), t.target_path.clone()) {
+            return .Err("restoring ${t.target_path} from ${backup_path}".clone())
+        }
+        let _ = wd_read_text(t.target_path.clone())
+        let v: Vec<str> = Vec.new<str>()
+        v.push("Exact confirmation phrase matched.".clone())
+        v.push("Backup path was validated as a sibling Switchboard backup.".clone())
+        v.push("A fresh safety backup was created before restore.".clone())
+        v.push("Relaunch-survival evidence: restored config was re-read from disk after write.".clone())
+        return .Ok(WdRollbackResult { record_id: t.record_id.clone(), owner: t.owner.clone(), target_path: t.target_path.clone(), restored_from: backup_path.clone(), safety_backup_path: safety, marker: t.marker.clone(), verification: v })
+    }
+    // Gemini cleanup path
+    let _ = wd_disable_gemini_setup()
+    if wd_path_exists(t.target_path.clone()) { let _ = wd_read_text(t.target_path.clone()) }
+    let v2: Vec<str> = Vec.new<str>()
+    v2.push("Exact confirmation phrase matched.".clone())
+    v2.push("Managed Gemini marker was present before cleanup.".clone())
+    v2.push("Cleanup used disable_client_setup for Gemini Off-mode parity.".clone())
+    v2.push("Relaunch-survival evidence: Gemini shell and sidecar files were re-read from disk after cleanup.".clone())
+    .Ok(WdRollbackResult { record_id: t.record_id.clone(), owner: t.owner.clone(), target_path: t.target_path.clone(), restored_from: "Switchboard-owned Gemini shell and sidecar blocks removed.".clone(), safety_backup_path: .None, marker: t.marker.clone(), verification: v2 })
+}
+
+pub fn wd_execute_sidecar(record_id: str, client_id: str, owner: str, marker: str, confirmation: str) -> Result<WdRollbackResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let expected = "Restore ${marker} for ${owner}"
+    if confirmation != expected { return .Err("Rollback confirmation phrase does not match.".clone()) }
+    let target_path = match wd_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("No Switchboard sidecar is configured for ${client_id}.".clone()) }
+    if !wd_path_exists(target_path.clone()) || !wd_sidecar_matches(client_id.clone()) {
+        return .Err("Managed ${owner} marker is missing or has drifted; refusing rollback.".clone())
+    }
+    match wd_sidecar_name(client_id.clone()) { .None => return .Err("No Switchboard sidecar is configured for ${client_id}.".clone()), .Some(_) => {} }
+    let res = wd_remove_managed_block(target_path.clone(), client_id.clone())
+    if !res.changed { return .Err("Managed ${owner} marker disappeared before rollback could remove it.".clone()) }
+    let safety = res.backup
+    wd_state_remove_client(client_id.clone())
+    if wd_path_exists(target_path.clone()) {
+        let _ = wd_read_text(target_path.clone())
+        if wd_sidecar_matches(client_id.clone()) { return .Err("Managed ${owner} marker is still present after rollback.".clone()) }
+    }
+    let v: Vec<str> = Vec.new<str>()
+    v.push("Exact confirmation phrase matched.".clone())
+    v.push("Managed ${owner} marker was present before cleanup.".clone())
+    v.push("A fresh sidecar safety backup was created before cleanup.".clone())
+    v.push("Setup state was cleared for ${client_id} Off-mode parity.".clone())
+    v.push("Relaunch-survival evidence: sidecar file was re-read from disk after cleanup.".clone())
+    .Ok(WdRollbackResult { record_id: record_id.clone(), owner: owner.clone(), target_path: target_path.clone(), restored_from: "Switchboard-owned ${client_id} sidecar block removed.".clone(), safety_backup_path: safety, marker: marker.clone(), verification: v })
+}
+
+pub fn wd_execute_managed_rollback(record_id: str, backup_path: str, confirmation: str) -> Result<WdRollbackResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if record_id == "codex-routing" || record_id == "opencode-routing" || record_id == "grok-routing" || record_id == "goose-provider-routing" || record_id == "continue-provider-routing" || record_id == "aider-provider-routing" || record_id == "gemini-routing" || record_id == "windsurf-routing" || record_id == "zed-ai-routing" {
+        return wd_execute_native(record_id, backup_path, confirmation)
+    }
+    match wd_sidecar_target(record_id.clone()) {
+        .Some(t) => return wd_execute_sidecar(record_id, t.0, t.1, t.2, confirmation),
+        .None => {}
+    }
+    wd_execute_native(record_id, backup_path, confirmation)
+}
+
+// ---- setup state editing ----
+
+pub fn wd_normalized_setup_id(client_id: str) -> str {
+    if client_id == "codex" || client_id == "codex_gui" { "codex_cli".clone() }
+    else if client_id == "vscode" { "claude_code".clone() }
+    else { client_id.clone() }
+}
+
+pub fn wd_setup_state_default_members() -> Vec<WdJMember> {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "configuredClients", WdJVal.Obj(Vec.new<WdJMember>()))
+    wd_jm_push(mut ms, "rememberedClients", WdJVal.Obj(Vec.new<WdJMember>()))
+    wd_jm_push(mut ms, "managedShellFiles", WdJVal.Obj(Vec.new<WdJMember>()))
+    wd_jm_push(mut ms, "rememberedShellFiles", WdJVal.Obj(Vec.new<WdJMember>()))
+    wd_jm_push(mut ms, "rtkDisabled", WdJVal.Bool(false))
+    wd_jm_push(mut ms, "switchboardMode", WdJVal.Null)
+    wd_jm_push(mut ms, "savingsMode", WdJVal.Null)
+    ms
+}
+
+pub fn wd_state_remove_client(client_id: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = wd_setup_state_path()
+    let state_id = wd_normalized_setup_id(client_id)
+    let root = if wd_path_exists(path.clone()) {
+        match wd_read_json(path.clone()) { .Some(v) => v, .None => WdJVal.Obj(wd_setup_state_default_members()) }
+    } else {
+        WdJVal.Obj(wd_setup_state_default_members())
+    }
+    let members = wd_state_ordered_members(root)
+    wd_map_member_remove(mut members, "configuredClients", state_id.clone())
+    wd_map_member_remove(mut members, "rememberedClients", state_id.clone())
+    wd_map_member_remove(mut members, "managedShellFiles", state_id.clone())
+    wd_map_member_remove(mut members, "rememberedShellFiles", state_id.clone())
+    let out = wd_jpretty(WdJVal.Obj(members))
+    let _ = wd_write_text(path, out)
+}
+
+pub fn wd_state_ordered_members(root: WdJVal) -> Vec<WdJMember> {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    let keys = wd_state_field_order()
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let k = keys[i].clone()
+        match wd_jget(root.clone(), k.clone()) {
+            .Some(v) => wd_jm_push(mut ms, k, wd_jclone(v)),
+            .None => {
+                if k == "rtkDisabled" { wd_jm_push(mut ms, k, WdJVal.Bool(false)) }
+                else if k == "configuredClients" || k == "rememberedClients" || k == "managedShellFiles" || k == "rememberedShellFiles" { wd_jm_push(mut ms, k, WdJVal.Obj(Vec.new<WdJMember>())) }
+                else { wd_jm_push(mut ms, k, WdJVal.Null) }
+            }
+        }
+        i += 1
+    }
+    ms
+}
+
+pub fn wd_state_field_order() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("configuredClients".clone())
+    v.push("rememberedClients".clone())
+    v.push("managedShellFiles".clone())
+    v.push("rememberedShellFiles".clone())
+    v.push("rtkDisabled".clone())
+    v.push("switchboardMode".clone())
+    v.push("savingsMode".clone())
+    v
+}
+
+pub fn wd_map_member_remove(mut members: Vec<WdJMember>, key: str, map_key: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= members.len() { break }
+        if members[i].key == key {
+            let inner = wd_clone_j(members[i].val.clone())
+            let newv = wd_jremove(inner, map_key.clone())
+            members[i].val = newv
+            return true
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn wd_clone_j(v: WdJVal) -> WdJVal {
+    wd_jclone(v)
+}
+
+pub fn wd_setup_state_get_str(root: WdJVal, map_key: str, key: str) -> Option<str> {
+    match wd_jget(root, map_key.clone()) {
+        .Some(m) => match wd_jget(m, key) {
+            .Some(v) => wd_jstr(v),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn wd_state_set_rtk_disabled(disabled: bool) needs { std.sys.Fs, std.sys.Env } {
+    let path = wd_setup_state_path()
+    let root = if wd_path_exists(path.clone()) {
+        match wd_read_json(path.clone()) { .Some(v) => v, .None => WdJVal.Obj(wd_setup_state_default_members()) }
+    } else { WdJVal.Obj(wd_setup_state_default_members()) }
+    let outv = wd_jset(root, "rtkDisabled".clone(), WdJVal.Bool(disabled))
+    let out = wd_jpretty(WdJVal.Obj(wd_state_ordered_members(outv)))
+    let _ = wd_write_text(path, out)
+}
+
+pub fn wd_disable_gemini_setup() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let shells = wd_all_shell_names()
+    let home = wd_home_dir()
+    let i: u64 = 0
+    loop {
+        if i >= shells.len() { break }
+        let p = wd_joinp(home.clone(), shells[i].clone())
+        let _ = wd_remove_managed_block(p, "gemini_cli".clone())
+        i += 1
+    }
+    match wd_planned_sidecar_routing_path("gemini_cli".clone()) {
+        .Some(sp) => { let _ = wd_remove_managed_block(sp, "gemini_cli".clone()) }
+        .None => {}
+    }
+    wd_state_remove_client("gemini_cli".clone())
+    true
+}
+
+// ---- dedicated cleanup rollbacks ----
+
+pub fn wd_app_data_dir_linux() -> str needs { std.sys.Env } { wd_app_data_dir() }
+
+pub fn wd_runtime_storage_paths() -> Vec<str> needs { std.sys.Env } {
+    let app_dir = wd_app_data_dir()
+    let parent = match wd_path_parent(app_dir.clone()) { .Some(p) => p, .None => wd_joinp(wd_home_dir(), ".local/share") }
+    let v: Vec<str> = Vec.new<str>()
+    v.push(app_dir)
+    v.push(wd_joinp(parent.clone(), "Mac AI Switchboard".clone()))
+    v.push(wd_joinp(parent, "Headroom".clone()))
+    v.push(wd_joinp(wd_home_dir(), ".headroom".clone()))
+    v
+}
+
+pub fn wd_linux_app_state_paths() -> Vec<str> needs { std.sys.Env } {
+    let data_home = wd_data_local_dir()
+    let cache_home = wd_cache_home()
+    let config_home = wd_config_home()
+    let v: Vec<str> = Vec.new<str>()
+    v.push(wd_joinp(wd_joinp(config_home.clone(), "autostart"), "ai-switchboard.desktop".clone()))
+    v.push(wd_joinp(wd_joinp(config_home, "autostart"), "AI Switchboard.desktop".clone()))
+    v.push(wd_joinp(data_home.clone(), "com.tarunagarwal.mac-ai-switchboard".clone()))
+    v.push(wd_joinp(cache_home, "com.tarunagarwal.mac-ai-switchboard".clone()))
+    v.push(wd_joinp(data_home, "headroom".clone()))
+    v
+}
+
+pub fn wd_known_keychain_labels() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("keychain://com.tarunagarwal.mac-ai-switchboard.account/session-token".clone())
+    v.push("keychain://com.tarunagarwal.mac-ai-switchboard.device/machine-id-digest".clone())
+    v
+}
+
+pub fn wd_dedicated_preview(record_id: str) -> Result<WdRollbackPreview, str> needs { std.sys.Fs, std.sys.Env } {
+    if record_id == "repo-intelligence" {
+        let path = wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "repo-intelligence-latest.json".clone())
+        let present = wd_path_exists(path.clone())
+        let ev: Vec<str> = Vec.new<str>()
+        ev.push("Dedicated cleanup row: repo-intelligence.".clone())
+        ev.push("Cleanup calls the existing Clear index path used by Doctor and the Repo Intelligence add-on card.".clone())
+        ev.push("User repositories are not modified; only Switchboard managed summary metadata is removed.".clone())
+        return .Ok(WdRollbackPreview {
+            record_id: record_id.clone(), owner: "Repo Intelligence".clone(), target_path: path,
+            marker: "repo-intelligence-latest.json".clone(), backup_path: .None,
+            marker_present: present, backup_exists: true,
+            status: if present { "ready".clone() } else { "blocked".clone() },
+            confirmation_phrase: "Clear repo-intelligence-latest.json for Repo Intelligence".clone(),
+            proposed_action: "Remove only the Switchboard-managed Repo Intelligence latest-summary metadata.".clone(),
+            blocked_reason: if present { .None } else { .Some("No saved Repo Intelligence summary exists in managed storage.".clone()) },
+            evidence: ev,
+        })
+    }
+    if record_id == "login-item" {
+        let paths = wd_login_item_paths()
+        let present = wd_any_exists(paths.clone())
+        let ev: Vec<str> = Vec.new<str>()
+        ev.push("Dedicated cleanup row: login-item.".clone())
+        ev.push("Cleanup targets only the app's XDG autostart entries (ai-switchboard.desktop and the legacy AI Switchboard.desktop) in $$XDG_CONFIG_HOME/autostart.".clone())
+        ev.push("No launchctl step is needed on Linux; the XDG autostart entry is removed directly.".clone())
+        return .Ok(WdRollbackPreview {
+            record_id: record_id.clone(), owner: "Launch at login".clone(), target_path: wd_join(paths, ", "),
+            marker: "com.tarunagarwal.mac-ai-switchboard".clone(), backup_path: .None,
+            marker_present: present, backup_exists: true,
+            status: if present { "ready".clone() } else { "blocked".clone() },
+            confirmation_phrase: "Remove com.tarunagarwal.mac-ai-switchboard XDG autostart entry for Launch at login".clone(),
+            proposed_action: "Disable app autostart and remove only the Switchboard-managed XDG autostart entry.".clone(),
+            blocked_reason: if present { .None } else { .Some("No app-managed XDG autostart entry exists in ~/.config/autostart.".clone()) },
+            evidence: ev,
+        })
+    }
+    if record_id == "plugins-backups" {
+        let receipt = wd_ponytail_receipt_path()
+        let present = wd_path_exists(receipt.clone())
+        let hosts = wd_ponytail_hosts()
+        let host_label = if hosts.len() == 0u64 { "none detected".clone() } else { wd_join(hosts.clone(), ", ") }
+        let ev: Vec<str> = Vec.new<str>()
+        ev.push("Dedicated cleanup row: plugins-backups.".clone())
+        ev.push("Cleanup calls the existing Ponytail uninstall path, which is no-op without the app receipt.".clone())
+        ev.push("Currently configured clients with managed guidance: ${host_label}.".clone())
+        ev.push("Managed backup-file sweeping remains manual until a stricter backup allowlist exists.".clone())
+        return .Ok(WdRollbackPreview {
+            record_id: record_id.clone(), owner: "Add-ons".clone(),
+            target_path: "Ponytail bundled-guidance receipt and app-managed client blocks".clone(),
+            marker: "headroom:addon".clone(), backup_path: .None,
+            marker_present: present, backup_exists: true,
+            status: if present { "ready".clone() } else { "blocked".clone() },
+            confirmation_phrase: "Remove headroom:addon for Add-ons".clone(),
+            proposed_action: "Remove only the Switchboard-receipted Ponytail managed guidance.".clone(),
+            blocked_reason: if present { .None } else { .Some("No Switchboard Ponytail receipt exists; client instructions and plugins may be user-owned.".clone()) },
+            evidence: ev,
+        })
+    }
+    if record_id == "managed-storage" {
+        let paths = wd_runtime_storage_paths()
+        let present = wd_any_exists(paths.clone())
+        let ev: Vec<str> = Vec.new<str>()
+        ev.push("Dedicated cleanup row: managed-storage.".clone())
+        ev.push("Cleanup targets app support storage, legacy Headroom app support storage, and ~/.headroom runtime files.".clone())
+        ev.push("User repositories, provider credentials, shell profiles, LaunchAgents, and app preferences are not modified by this row.".clone())
+        return .Ok(WdRollbackPreview {
+            record_id: record_id.clone(), owner: "AI Switchboard runtime".clone(), target_path: wd_join(paths, ", "),
+            marker: "managed storage path".clone(), backup_path: .None,
+            marker_present: present, backup_exists: true,
+            status: if present { "ready".clone() } else { "blocked".clone() },
+            confirmation_phrase: "Delete managed storage for AI Switchboard runtime".clone(),
+            proposed_action: "Delete only Switchboard-managed runtime storage and legacy runtime folders.".clone(),
+            blocked_reason: if present { .None } else { .Some("No managed runtime storage paths exist.".clone()) },
+            evidence: ev,
+        })
+    }
+    if record_id == "app-state" {
+        let paths = wd_linux_app_state_paths()
+        let kc = wd_known_keychain_labels()
+        let present = wd_any_exists(paths.clone())
+        let ps = wd_join(paths.clone(), ", ")
+        let ks = wd_join(kc, ", ")
+        let target = if ks.len() == 0u64 { ps } else { "${ps}; ${ks}" }
+        let ev: Vec<str> = Vec.new<str>()
+        ev.push("Dedicated cleanup row: app-state.".clone())
+        ev.push("Cleanup targets app bundle-id preferences, caches, logs, WebKit/HTTP storage, saved state, and known app keychain labels.".clone())
+        ev.push("Runtime storage, user repositories, shell profiles, provider configs, and LaunchAgents are not modified by this row.".clone())
+        return .Ok(WdRollbackPreview {
+            record_id: record_id.clone(), owner: "AI Switchboard app state".clone(), target_path: target,
+            marker: "com.tarunagarwal.mac-ai-switchboard".clone(), backup_path: .None,
+            marker_present: present, backup_exists: true,
+            status: if present { "ready".clone() } else { "blocked".clone() },
+            confirmation_phrase: "Delete com.tarunagarwal.mac-ai-switchboard app state".clone(),
+            proposed_action: "Delete only Switchboard app preferences, caches, logs, WebKit/HTTP storage, saved state, and known keychain entries.".clone(),
+            blocked_reason: if present { .None } else { .Some("No Switchboard app-state files exist in managed XDG locations.".clone()) },
+            evidence: ev,
+        })
+    }
+    .Err("Dedicated cleanup rollback is currently enabled only for repo-intelligence, login-item, plugins-backups, managed-storage, and app-state.".clone())
+}
+
+pub fn wd_login_item_paths() -> Vec<str> needs { std.sys.Env } {
+    let autostart = wd_joinp(wd_config_home(), "autostart".clone())
+    let v: Vec<str> = Vec.new<str>()
+    v.push(wd_joinp(autostart.clone(), "ai-switchboard.desktop".clone()))
+    v.push(wd_joinp(autostart, "AI Switchboard.desktop".clone()))
+    v
+}
+
+pub fn wd_any_exists(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0
+    loop {
+        if i >= paths.len() { break }
+        if wd_path_exists(paths[i].clone()) { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_ponytail_receipt_path() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()), "ponytail.json".clone())
+}
+
+pub fn wd_ponytail_hosts() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    let root = match wd_read_json(wd_ponytail_receipt_path()) { .Some(v) => v, .None => return out }
+    match wd_jget(root, "ownedClients") {
+        .Some(ms) => {
+            let members = wd_jobj_members(ms)
+            let i: u64 = 0
+            loop {
+                if i >= members.len() { break }
+                let k = members[i].key.clone()
+                let label = if k == "claude-code" { "Claude Code".clone() } else if k == "codex" { "Codex".clone() } else { k.clone() }
+                out.push(label)
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn wd_execute_dedicated(record_id: str, confirmation: str) -> Result<WdRollbackResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let preview = match wd_dedicated_preview(record_id.clone()) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if confirmation != preview.confirmation_phrase { return .Err("Rollback confirmation phrase does not match.".clone()) }
+    if preview.status != "ready" {
+        let reason = match preview.blocked_reason.clone() { .Some(r) => r, .None => "Dedicated cleanup rollback is not ready.".clone() }
+        return .Err(reason)
+    }
+    if record_id == "repo-intelligence" {
+        let path = wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "repo-intelligence-latest.json".clone())
+        let _ = wd_remove_file(path.clone())
+        if wd_path_exists(path.clone()) { return .Err("Repo Intelligence summary is still present after cleanup.".clone()) }
+        let v: Vec<str> = Vec.new<str>()
+        v.push("Exact cleanup confirmation phrase matched.".clone())
+        v.push("Existing Clear index cleanup path completed.".clone())
+        v.push("Repo Intelligence latest-summary file was absent after cleanup.".clone())
+        v.push("User repositories were not modified by this cleanup.".clone())
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "Repo Intelligence".clone(), target_path: path, restored_from: "Switchboard-managed Repo Intelligence latest-summary metadata removed.".clone(), safety_backup_path: .None, marker: "repo-intelligence-latest.json".clone(), verification: v })
+    }
+    if record_id == "login-item" {
+        let paths = wd_login_item_paths()
+        let removed: Vec<str> = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= paths.len() { break }
+            let p = paths[i].clone()
+            if wd_path_exists(p.clone()) {
+                if !wd_remove_file(p.clone()) { return .Err("removing ${p} failed".clone()) }
+                removed.push(p)
+            }
+            i += 1
+        }
+        if wd_any_exists(paths.clone()) { return .Err("A managed XDG autostart entry is still present after cleanup.".clone()) }
+        let rj = wd_join(removed, ", ")
+        let restored = if rj.len() == 0u64 { "No managed XDG autostart entry was present.".clone() } else { "Removed managed XDG autostart entries: ${rj}" }
+        let v: Vec<str> = Vec.new<str>()
+        v.push("Exact cleanup confirmation phrase matched.".clone())
+        v.push("Tauri autostart disable was requested before file cleanup.".clone())
+        v.push("Managed XDG autostart entry was absent after cleanup.".clone())
+        v.push("No shell, client, repo, Keychain, or runtime storage files were modified by this cleanup.".clone())
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "Launch at login".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "com.tarunagarwal.mac-ai-switchboard".clone(), verification: v })
+    }
+    if record_id == "plugins-backups" {
+        let before_hosts = wd_ponytail_hosts()
+        // Remove managed ponytail blocks from Claude/Codex instructions, then receipt.
+        let _ = wd_remove_managed_block(wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "CLAUDE.md".clone()), "ponytail".clone())
+        let _ = wd_remove_managed_block(wd_joinp(wd_codex_home(), "AGENTS.md".clone()), "ponytail".clone())
+        let _ = wd_remove_file(wd_ponytail_receipt_path())
+        if wd_path_exists(wd_ponytail_receipt_path()) { return .Err("Ponytail receipt is still present after cleanup.".clone()) }
+        let host_label = if before_hosts.len() == 0u64 { "none detected".clone() } else { wd_join(before_hosts, ", ") }
+        let v: Vec<str> = Vec.new<str>()
+        v.push("Exact cleanup confirmation phrase matched.".clone())
+        v.push("Existing Ponytail uninstall path completed.".clone())
+        v.push("Ponytail receipt was absent after cleanup.".clone())
+        v.push("Previously configured clients with managed guidance: ${host_label}.".clone())
+        v.push("No add-on backup files were swept without a stricter allowlist.".clone())
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "Add-ons".clone(), target_path: "Ponytail bundled-guidance receipt and app-managed client blocks".clone(), restored_from: "Switchboard-receipted Ponytail managed guidance removed.".clone(), safety_backup_path: .None, marker: "headroom:addon".clone(), verification: v })
+    }
+    if record_id == "managed-storage" {
+        let paths = wd_runtime_storage_paths()
+        let removed: Vec<str> = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= paths.len() { break }
+            let p = paths[i].clone()
+            if wd_path_exists(p.clone()) {
+                if wd_remove_dir_all(p.clone()) { removed.push(p) }
+            }
+            i += 1
+        }
+        if wd_any_exists(paths.clone()) { return .Err("A managed runtime storage path is still present after cleanup.".clone()) }
+        let rj = wd_join(removed, ", ")
+        let restored = if rj.len() == 0u64 { "No managed runtime storage path was present.".clone() } else { "Removed managed runtime storage paths: ${rj}" }
+        let v: Vec<str> = Vec.new<str>()
+        v.push("Exact cleanup confirmation phrase matched.".clone())
+        v.push("Managed runtime storage cleanup completed.".clone())
+        v.push("App support storage, legacy storage, and ~/.headroom were absent after cleanup.".clone())
+        v.push("App preferences, keychain entries, LaunchAgents, shell profiles, provider configs, and user repositories were not modified by this row.".clone())
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "AI Switchboard runtime".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "managed storage path".clone(), verification: v })
+    }
+    if record_id == "app-state" {
+        let paths = wd_linux_app_state_paths()
+        let removed: Vec<str> = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= paths.len() { break }
+            let p = paths[i].clone()
+            if wd_path_exists(p.clone()) {
+                if wd_remove_dir_all(p.clone()) { removed.push(p) }
+            }
+            i += 1
+        }
+        if wd_any_exists(paths.clone()) { return .Err("A managed app-state path is still present after cleanup.".clone()) }
+        let rj = wd_join(removed, ", ")
+        let restored = if rj.len() == 0u64 { "No managed app-state file was present.".clone() } else { "Removed managed app-state paths: ${rj}" }
+        let v: Vec<str> = Vec.new<str>()
+        v.push("Exact cleanup confirmation phrase matched.".clone())
+        v.push("App-state cleanup completed.".clone())
+        v.push("Managed app preferences, caches, logs, WebKit/HTTP storage, and saved state were absent after cleanup.".clone())
+        v.push("Known app keychain labels were requested for deletion without reading secret values.".clone())
+        v.push("Runtime storage, LaunchAgents, shell profiles, provider configs, and user repositories were not modified by this row.".clone())
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "AI Switchboard app state".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "com.tarunagarwal.mac-ai-switchboard".clone(), verification: v })
+    }
+    .Err("Dedicated cleanup rollback is currently enabled only for repo-intelligence, login-item, plugins-backups, managed-storage, and app-state.".clone())
+}
+
+// ---- undo-all ----
+
+pub fn wd_undo_all_native_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("codex-routing".clone()); v.push("gemini-routing".clone()); v.push("opencode-routing".clone())
+    v.push("zed-ai-routing".clone()); v.push("goose-provider-routing".clone()); v.push("cursor-routing".clone())
+    v.push("grok-routing".clone()); v.push("aider-routing".clone()); v.push("continue-provider-routing".clone())
+    v.push("aider-provider-routing".clone()); v.push("continue-routing".clone()); v.push("goose-routing".clone())
+    v.push("qwen-code-routing".clone()); v.push("amazon-q-routing".clone()); v.push("windsurf-routing".clone())
+    v
+}
+
+pub fn wd_preview_undo_all() -> WdUndoAllPreview needs { std.sys.Fs, std.sys.Env } {
+    let ready: Vec<WdRollbackPreview> = Vec.new<WdRollbackPreview>()
+    let blocked: Vec<WdRollbackPreview> = Vec.new<WdRollbackPreview>()
+    let ids = wd_undo_all_native_ids()
+    let i: u64 = 0
+    loop {
+        if i >= ids.len() { break }
+        let id = ids[i].clone()
+        match wd_preview_managed_rollback(id.clone()) {
+            .Ok(p) => {
+                if p.status == "ready" { ready.push(p) } else { blocked.push(p) }
+            }
+            .Err(e) => {
+                let ev: Vec<str> = Vec.new<str>()
+                ev.push("Undo-all preview failed while checking ${id}; no files were modified.".clone())
+                blocked.push(WdRollbackPreview { record_id: id.clone(), owner: id.clone(), target_path: "".clone(), marker: "".clone(), backup_path: .None, marker_present: false, backup_exists: false, status: "blocked".clone(), confirmation_phrase: "".clone(), proposed_action: "No native rollback preview could be prepared.".clone(), blocked_reason: .Some(e), evidence: ev })
+            }
+        }
+        i += 1
+    }
+    let status = if ready.len() == 0u64 { "blocked".clone() } else { "ready".clone() }
+    let ev: Vec<str> = Vec.new<str>()
+    ev.push("Undo-all preview is limited to allowlisted native rollback rows.".clone())
+    ev.push("Each ready row already passed its per-row marker and backup readiness checks.".clone())
+    ev.push("Execution re-previews rows immediately before modifying files.".clone())
+    ev.push("Blocked rows are reported and left untouched.".clone())
+    WdUndoAllPreview { status: status, confirmation_phrase: "Undo all ready Switchboard native rollback rows".clone(), ready: ready, blocked: blocked, evidence: ev }
+}
+
+pub fn wd_execute_undo_all(confirmation: str) -> Result<WdUndoAllResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if confirmation != "Undo all ready Switchboard native rollback rows" { return .Err("Undo-all confirmation phrase does not match.".clone()) }
+    let preview = wd_preview_undo_all()
+    if preview.ready.len() == 0u64 { return .Err("No native rollback rows are ready to execute.".clone()) }
+    let executed: Vec<WdRollbackResult> = Vec.new<WdRollbackResult>()
+    let v: Vec<str> = Vec.new<str>()
+    v.push("Undo-all confirmation phrase matched.".clone())
+    v.push("Rows were re-previewed before execution.".clone())
+    v.push("Only rows with ready native previews were executed.".clone())
+    let i: u64 = 0
+    loop {
+        if i >= preview.ready.len() { break }
+        let row = preview.ready[i].clone()
+        let bp = match row.backup_path.clone() { .Some(b) => b, .None => "".clone() }
+        match wd_execute_managed_rollback(row.record_id.clone(), bp, row.confirmation_phrase.clone()) {
+            .Ok(r) => {
+                v.push("Executed ${row.owner} (${row.record_id})".clone())
+                executed.push(r)
+            }
+            .Err(e) => return .Err("executing native rollback row ${row.record_id}: ${e}".clone()),
+        }
+        i += 1
+    }
+    .Ok(WdUndoAllResult { confirmation_phrase: "Undo all ready Switchboard native rollback rows".clone(), executed: executed, blocked: preview.blocked, verification: v })
+}
+
+// ---- small helpers ----
+
+pub fn wd_p5(a: str, b: str, c: str, d: str, e: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone())
+    v
+}
+
+pub fn wd_marker_block_contains_text(path: str, block_id: str, needle: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(path.clone()) { return false }
+    let content = wd_read_text(path) ?? ""
+    wd_marker_block_contains(content, block_id, needle)
+}

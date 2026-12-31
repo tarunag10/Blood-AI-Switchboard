@@ -1,0 +1,30 @@
+namespace switchboard
+
+// Hook script and nudge text builders (Rust client_shell_setup / client_integrations).
+
+pub fn wa_build_rtk_codex_nudge(rtk_path: str) -> str {
+    let bin = rtk_path
+    "## Token-saving shell commands (Headroom RTK)\nRun shell commands through RTK to get compact, token-optimized output:\nprefix the command with `${bin}` (for example `${bin} git status`,\n`${bin} ls -la`, `${bin} cargo build`). RTK passes through anything it\ndoes not optimize, so it is safe to use as a prefix for any command."
+}
+
+pub fn wa_build_markitdown_office_nudge(shim_path: str) -> str {
+    let bin = shim_path
+    "## Reading Office documents (Headroom MarkItDown)\nThe Read tool cannot open .docx, .doc, .pptx, .ppt, .xlsx, or .xls files.\nTo read one, run `${bin}` <path> via Bash and use the Markdown it prints.\n(PDFs are handled automatically and need no special step.)"
+}
+
+pub fn wa_build_markitdown_codex_nudge(shim_path: str) -> str {
+    let bin = shim_path
+    "## Reading documents (Headroom MarkItDown)\nTo read a .pdf, .docx, .doc, .pptx, .ppt, .xlsx, or .xls file, run\n`${bin}` <path> in the shell and use the Markdown it prints, rather than\nopening the raw file. This keeps large documents cheap to read."
+}
+
+pub fn wa_build_headroom_rtk_hook(rtk_path: str, python_path: str) -> str {
+    let rtk = wa_shell_quote(rtk_path)
+    let python = wa_shell_quote(python_path)
+    "#!/usr/bin/env bash\nset -euo pipefail\n\nHEADROOM_RTK=\"${rtk}\"\nHEADROOM_PYTHON=\"${python}\"\n\nif [ ! -x \"$$HEADROOM_RTK\" ] || [ ! -x \"$$HEADROOM_PYTHON\" ]; then\n  exit 0\nfi\n\nINPUT=\"$$(cat)\"\nif [ -z \"$$INPUT\" ]; then\n  exit 0\nfi\n\nCMD=\"$$(\"$$HEADROOM_PYTHON\" -c 'import json, sys; data = json.load(sys.stdin); cmd = data.get(\"tool_input\", {}).get(\"command\", \"\"); print(cmd if isinstance(cmd, str) else \"\")' <<<\"$$INPUT\" 2>/dev/null || true)\"\nif [ -z \"$$CMD\" ]; then\n  exit 0\nfi\n\nREWRITTEN=\"$$(\"$$HEADROOM_RTK\" rewrite \"$$CMD\" 2>/dev/null || true)\"\nif [ -z \"$$REWRITTEN\" ] || [ \"$$CMD\" = \"$$REWRITTEN\" ]; then\n  exit 0\nfi\n\nif [ \"$${REWRITTEN%% *}\" = \"rtk\" ]; then\n  REWRITTEN=\"$$HEADROOM_RTK$${REWRITTEN#rtk}\"\nfi\n\nFIRST_TOKEN=\"$${REWRITTEN%% *}\"\ncase \"$$FIRST_TOKEN\" in\n  /*)\n    [ -x \"$$FIRST_TOKEN\" ] || exit 0\n    ;;\n  *)\n    command -v \"$$FIRST_TOKEN\" >/dev/null 2>&1 || exit 0\n    ;;\nesac\n\nHEADROOM_RTK_REWRITTEN=\"$$REWRITTEN\" \"$$HEADROOM_PYTHON\" -c 'import json, os, sys; data = json.load(sys.stdin); tool_input = data.get(\"tool_input\"); \nif not isinstance(tool_input, dict):\n    sys.exit(0)\nupdated = dict(tool_input)\nupdated[\"command\"] = os.environ[\"HEADROOM_RTK_REWRITTEN\"]\njson.dump({\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"permissionDecisionReason\": \"Headroom RTK auto-rewrite\", \"updatedInput\": updated}}, sys.stdout)' <<<\"$$INPUT\" 2>/dev/null || exit 0\n"
+}
+
+pub fn wa_build_headroom_markitdown_hook(markitdown_path: str, python_path: str) -> str {
+    let markitdown = wa_shell_quote(markitdown_path)
+    let python = wa_shell_quote(python_path)
+    "#!/usr/bin/env bash\nset -euo pipefail\n\nHEADROOM_MARKITDOWN=\"${markitdown}\"\nHEADROOM_PYTHON=\"${python}\"\n\nif [ ! -x \"$$HEADROOM_MARKITDOWN\" ] || [ ! -x \"$$HEADROOM_PYTHON\" ]; then\n  exit 0\nfi\n\nINPUT=\"$$(cat)\"\nif [ -z \"$$INPUT\" ]; then\n  exit 0\nfi\n\nHEADROOM_MD_CACHE=\"$${TMPDIR:-/tmp}/headroom-markitdown\"\nmkdir -p \"$$HEADROOM_MD_CACHE\" 2>/dev/null || exit 0\n\nHEADROOM_MARKITDOWN_BIN=\"$$HEADROOM_MARKITDOWN\" HEADROOM_MD_CACHE=\"$$HEADROOM_MD_CACHE\" \"$$HEADROOM_PYTHON\" -c 'import json, os, sys, subprocess, hashlib\nALLOWED = {\".pdf\"}\nMAX_BYTES = 25 * 1024 * 1024\ntry:\n    data = json.load(sys.stdin)\nexcept Exception:\n    sys.exit(0)\ntool_input = data.get(\"tool_input\")\nif not isinstance(tool_input, dict):\n    sys.exit(0)\nfp = tool_input.get(\"file_path\")\nif not isinstance(fp, str) or not fp:\n    sys.exit(0)\nif os.path.splitext(fp)[1].lower() not in ALLOWED:\n    sys.exit(0)\ntry:\n    st = os.stat(fp)\nexcept OSError:\n    sys.exit(0)\nif st.st_size > MAX_BYTES:\n    sys.exit(0)\nbinpath = os.environ[\"HEADROOM_MARKITDOWN_BIN\"]\ncache = os.environ[\"HEADROOM_MD_CACHE\"]\nkey = hashlib.sha256((os.path.abspath(fp) + \":\" + str(st.st_mtime_ns)).encode()).hexdigest()[:16]\nout = os.path.join(cache, key + \".md\")\nif not (os.path.exists(out) and os.path.getsize(out) > 0):\n    try:\n        subprocess.run([binpath, fp, \"-o\", out], check=True, capture_output=True, timeout=120)\n    except Exception:\n        sys.exit(0)\nif not (os.path.exists(out) and os.path.getsize(out) > 0):\n    sys.exit(0)\nupdated = dict(tool_input)\nupdated[\"file_path\"] = out\njson.dump({\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"permissionDecisionReason\": \"Headroom MarkItDown conversion\", \"updatedInput\": updated}}, sys.stdout)' <<<\"$$INPUT\" 2>/dev/null || exit 0\n"
+}

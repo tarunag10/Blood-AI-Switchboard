@@ -1,0 +1,1380 @@
+namespace switchboard
+
+// Repo Memory MCP management + read-only MCP registry ports.
+// Rust sources:
+//   - src-tauri/src/tool_manager/repo_memory.rs (claude json merge, path/command resolution)
+//   - src-tauri/src/tool_manager/impl_mcp.rs (install/configured/service status)
+//   - src-tauri/src/mcp_registry.rs (redacted registry snapshot across clients)
+//
+// Adds reversible install/uninstall across supported agents (Claude Code,
+// Codex, OpenCode): marker blocks, timestamped backups, restore, verify.
+
+pub const WC_REPO_MEMORY_MCP_NAME: str = "repo-memory"
+pub const WC_REPO_MEMORY_DISPLAY_VERSION: str = "1"
+pub const WC_REPO_MEMORY_READ_ONLY_ENV: str = "MAC_AI_SWITCHBOARD_REPO_MEMORY_READ_ONLY"
+pub const WC_CODEX_MARKER_START: str = "# ai-switchboard-managed:repo-memory:start"
+pub const WC_CODEX_MARKER_END: str = "# ai-switchboard-managed:repo-memory:end"
+
+pub struct WcMcpServerEntry {
+    pub client: str,
+    pub name: str,
+    pub transport: str,
+    pub command: Option<str>,
+    pub url_host: Option<str>,
+    pub source_path: str,
+    pub managed_by_switchboard: bool,
+}
+
+pub struct WcMcpSnapshot {
+    pub clients_scanned: Vec<str>,
+    pub servers: Vec<WcMcpServerEntry>,
+    pub notes: Vec<str>,
+}
+
+pub struct WcMcpInstallAgent {
+    pub agent: str,
+    pub path: str,
+    pub changed: bool,
+    pub backup: Option<str>,
+}
+
+pub struct WcMcpInstallResult {
+    pub home: str,
+    pub descriptor_path: str,
+    pub descriptor_changed: bool,
+    pub descriptor_backup: Option<str>,
+    pub agents: Vec<WcMcpInstallAgent>,
+}
+
+pub struct WcRepoMemoryStatus {
+    pub managed_by_app: bool,
+    pub read_only: bool,
+    pub transport: str,
+    pub command: str,
+    pub descriptor_path: str,
+    pub descriptor_present: bool,
+    pub script_path: str,
+    pub script_present: bool,
+    pub node_available: bool,
+    pub healthy: bool,
+    pub issues: Vec<str>,
+}
+
+// ---------------- path helpers ----------------
+
+pub fn wc_home_join(home: str, rel: str) -> str {
+    if home.ends_with("/") { "${home}${rel}" } else { "${home}/${rel}" }
+}
+
+pub fn wc_claude_json_path(home: str) -> str { wc_home_join(home, ".claude.json") }
+pub fn wc_claude_settings_path(home: str) -> str { wc_home_join(home, ".claude/settings.json") }
+pub fn wc_codex_config_path(home: str) -> str { wc_home_join(home, ".codex/config.toml") }
+pub fn wc_opencode_config_path(home: str) -> str { wc_home_join(home, ".config/opencode/opencode.json") }
+pub fn wc_app_data_dir(home: str) -> str { wc_home_join(home, ".local/share/ai-switchboard") }
+pub fn wc_tools_dir(data_dir: str) -> str { "${data_dir}/headroom/tools" }
+pub fn wc_descriptor_path(data_dir: str) -> str { "${wc_tools_dir(data_dir)}/repo-memory.json" }
+
+pub fn wc_path_basename(p: str) -> str {
+    let end = p.len()
+    loop {
+        if end > 1u64 && p.byte(end - 1u64) == 47u8 { end -= 1 } else { break }
+    }
+    let trimmed = p[0u64..end].clone()
+    let slash = match wc_find(trimmed.clone(), "/".clone()) {
+        .None => 0u64
+        .Some(_) => {
+            // find last slash
+            let last = 0u64
+            loop (i: u64 = 0) {
+                if i >= trimmed.len() { break }
+                if trimmed.byte(i) == 47u8 { last = i }
+                continue(i + 1)
+            }
+            last
+        }
+    }
+    if trimmed.len() == 0u64 { return "".clone() }
+    let base = if slash == 0u64 && trimmed.byte(0) != 47u8 {
+        trimmed.clone()
+    } else if slash + 1u64 >= trimmed.len() {
+        "/".clone()
+    } else {
+        trimmed[slash + 1u64..trimmed.len()].clone()
+    }
+    base
+}
+
+pub fn wc_path_parent(p: str) -> Option<str> {
+    let last = 0u64
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= p.len() { break }
+        if p.byte(i) == 47u8 { last = i; found = true }
+        continue(i + 1)
+    }
+    if !found { return .None }
+    if last == 0u64 { return .Some("/".clone()) }
+    .Some(p[0u64..last].clone())
+}
+
+// Mirrors repo_memory::script_candidates(script_name).
+pub fn wc_script_candidates(script_name: str, cwd: str, exe: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if cwd.len() > 0u64 {
+        out.push("${cwd}/scripts/${script_name}")
+        match wc_path_parent(cwd.clone()) {
+            .Some(parent) => out.push("${parent}/scripts/${script_name}")
+            .None => ()
+        }
+    }
+    if exe.len() > 0u64 {
+        match wc_path_parent(exe.clone()) {
+            .Some(mac_os_dir) => {
+                match wc_path_parent(mac_os_dir.clone()) {
+                    .Some(contents_dir) => {
+                        let res = "${contents_dir}/Resources"
+                        out.push("${res}/_up_/scripts/${script_name}")
+                        out.push("${res}/scripts/${script_name}")
+                        out.push("${res}/${script_name}")
+                    }
+                    .None => ()
+                }
+                out.push("${mac_os_dir}/scripts/${script_name}")
+            }
+            .None => ()
+        }
+    }
+    out
+}
+
+pub fn wc_is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { e => .None }
+    match st_opt {
+        .Some(st) => {
+            if st.kind != .File { return false }
+            if st.mode == 0u16 { return true }
+            (st.mode & 0o111u16) != 0u16
+        }
+        .None => false
+    }
+}
+
+// Mirrors resolve_command_path: explicit path if it contains '/', else PATH dirs
+// plus Rust's fallback dirs; first executable file wins.
+pub fn wc_resolve_command_path(command: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
+    if command.contains("/") {
+        if wc_is_executable_file(command.clone()) { return .Some(command.clone()) }
+        return .None
+    }
+    let candidates: Vec<str> = Vec.new<str>()
+    if path_env.len() > 0u64 {
+        let dirs = path_env.split(":")
+        loop (i: u64 = 0) {
+            if i >= dirs.len() { break }
+            let d = dirs[i].clone()
+            if d.len() > 0u64 && d != "." {
+                candidates.push(if d.ends_with("/") { "${d}${command}" } else { "${d}/${command}" })
+            }
+            continue(i + 1)
+        }
+    }
+    candidates.push("/opt/homebrew/bin/${command}")
+    candidates.push("/usr/local/bin/${command}")
+    candidates.push("/usr/bin/${command}")
+    candidates.push("/bin/${command}")
+    candidates.push("/opt/local/bin/${command}")
+    loop (i: u64 = 0) {
+        if i >= candidates.len() { break .None }
+        if wc_is_executable_file(candidates[i].clone()) { break .Some(candidates[i].clone()) }
+        continue(i + 1)
+    }
+}
+
+// ---------------- config generation ----------------
+
+pub fn wc_repo_memory_server_json(node_cmd: str, script: str) -> WcJ {
+    let args: Vec<WcJ> = Vec.new<WcJ>()
+    args.push(.Str("${script}"))
+    args.push(.Str("--mcp-serve".clone()))
+    let env_fields: Vec<WcJField> = Vec.new<WcJField>()
+    env_fields.push(WcJField { key: "${WC_REPO_MEMORY_READ_ONLY_ENV}", val: .Str("1".clone()) })
+    let fields: Vec<WcJField> = Vec.new<WcJField>()
+    fields.push(WcJField { key: "command".clone(), val: .Str("${node_cmd}") })
+    fields.push(WcJField { key: "args".clone(), val: .Arr(args) })
+    fields.push(WcJField { key: "env".clone(), val: .Obj(env_fields) })
+    .Obj(fields)
+}
+
+pub fn wc_repo_memory_command_line(node_cmd: str, script: str) -> str {
+    "${node_cmd} ${script} --mcp-serve"
+}
+
+pub fn wc_repo_memory_receipt_json(node_cmd: str, script: str, descriptor_path: str) -> str {
+    let fields: Vec<WcJField> = Vec.new<WcJField>()
+    let args: Vec<WcJ> = Vec.new<WcJ>()
+    args.push(.Str("${script}"))
+    args.push(.Str("--mcp-serve".clone()))
+    fields.push(WcJField {
+        key: "mcp".clone(),
+        val: .Obj({
+            let mf: Vec<WcJField> = Vec.new<WcJField>()
+            mf.push(WcJField { key: "configured".clone(), val: .Bool(true) })
+            mf.push(WcJField { key: "serverName".clone(), val: .Str(WC_REPO_MEMORY_MCP_NAME.clone()) })
+            mf.push(WcJField { key: "readOnly".clone(), val: .Bool(true) })
+            mf.push(WcJField { key: "transport".clone(), val: .Str("stdio".clone()) })
+            mf.push(WcJField { key: "command".clone(), val: .Str(wc_repo_memory_command_line(node_cmd, script)) })
+            mf.push(WcJField { key: "descriptorPath".clone(), val: .Str("${descriptor_path}") })
+            mf
+        }),
+    })
+    fields.push(WcJField { key: "version".clone(), val: .Str(WC_REPO_MEMORY_DISPLAY_VERSION.clone()) })
+    wc_pretty(wc_sort_keys(.Obj(fields)))
+}
+
+// Claude Code: merge mcpServers.<name> into ~/.claude.json preserving all keys.
+// Mirrors write_mcp_server_to_claude_json; output matches serde_json Value
+// pretty (sorted keys, 2-space indent).
+pub fn wc_claude_merge_text(existing_opt: Option<str>, name: str, server: WcJ) -> Result<str, str> {
+    let config: WcJ = match existing_opt {
+        .Some(raw) => match wc_parse(raw) {
+            .Ok(v) => v
+            .Err(at) => .Obj(Vec.new<WcJField>())
+        }
+        .None => .Obj(Vec.new<WcJField>())
+    }
+    let root_ok = match config.clone() {
+        .Obj(_) => true
+        _ => false
+    }
+    if !root_ok { return .Err("~/.claude.json root is not JSON object".clone()) }
+    let servers = wc_obj_get_or_empty(config.clone(), "mcpServers")
+    let servers_ok = match wc_field_of(config.clone(), "mcpServers") {
+        .Some(.Obj(_)) => true
+        .None => true
+        _ => false
+    }
+    if !servers_ok { return .Err("~/.claude.json mcpServers is not JSON object".clone()) }
+    let updated_servers = wc_obj_set(servers, name, server)
+    let updated_root = wc_obj_set(config, "mcpServers", updated_servers)
+    .Ok(wc_pretty(wc_sort_keys(updated_root)))
+}
+
+pub fn wc_claude_has_server_text(raw: str, name: str) -> bool {
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return false
+    }
+    match wc_field_of(root, "mcpServers") {
+        .Some(s) => match wc_field_of(s, name) {
+            .Some(_) => true
+            .None => false
+        }
+        .None => false
+    }
+}
+
+// Returns None when nothing was removed / file could not be parsed as object.
+pub fn wc_claude_remove_text(existing_opt: Option<str>, name: str) -> Option<str> {
+    let raw = match existing_opt {
+        .Some(r) => r
+        .None => return .None
+    }
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return .None
+    }
+    let root_is_obj = match root.clone() {
+        .Obj(_) => true
+        _ => false
+    }
+    if !root_is_obj { return .None }
+    let servers = match wc_field_of(root.clone(), "mcpServers") {
+        .Some(s) => s
+        .None => return .None
+    }
+    let servers_is_obj = match servers.clone() {
+        .Obj(_) => true
+        _ => false
+    }
+    if !servers_is_obj { return .None }
+    let has_named = match wc_field_of(servers.clone(), name) {
+        .Some(_) => true
+        .None => false
+    }
+    if !has_named { return .None }
+    let updated_servers = wc_obj_remove(servers, name)
+    let updated_root = wc_obj_set(root, "mcpServers", updated_servers)
+    .Some(wc_pretty(wc_sort_keys(updated_root)))
+}
+
+// ---------------- Codex TOML managed block ----------------
+
+pub fn wc_toml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92u8 { out.push_str("\\\\") }
+        else if b == 34u8 { out.push_str("\\\"") }
+        else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    wc_bt(out)
+}
+
+pub fn wc_codex_block(node_cmd: str, script: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${WC_CODEX_MARKER_START}\n")
+    out.push_str("[mcp_servers.${WC_REPO_MEMORY_MCP_NAME}]\n")
+    out.push_str("command = \"${wc_toml_escape(node_cmd)}\"\n")
+    out.push_str("args = [\"${wc_toml_escape(script)}\", \"--mcp-serve\"]\n")
+    out.push_str("env = { ${WC_REPO_MEMORY_READ_ONLY_ENV} = \"1\" }\n")
+    out.push_str("${WC_CODEX_MARKER_END}\n")
+    wc_bt(out)
+}
+
+fn wc_find_line_start(content: str, needle: str) -> u64 {
+    // Returns byte offset of needle at line start, else u64.MAX.
+    loop (i: u64 = 0) {
+        if i >= content.len() { break std.u64.MAX }
+        let at_line = i == 0u64 || content.byte(i - 1u64) == 10u8
+        if at_line {
+            let end = i + needle.len()
+            if end <= content.len() && content[i..end].clone() == needle {
+                break i
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn wc_codex_install_text(existing_opt: Option<str>, node_cmd: str, script: str) -> str {
+    let block = wc_codex_block(node_cmd, script)
+    let existing = match existing_opt {
+        .Some(s) => s
+        .None => "".clone()
+    }
+    let start = wc_find_line_start(existing.clone(), WC_CODEX_MARKER_START)
+    if start != std.u64.MAX {
+        let after_start = start + WC_CODEX_MARKER_START.len()
+        let end_rel = match wc_find(existing[after_start..existing.len()].clone(), WC_CODEX_MARKER_END.clone()) {
+            .Some(i) => i
+            .None => std.u64.MAX
+        }
+        if end_rel != std.u64.MAX {
+            let end_marker = after_start + end_rel
+            let mut_end = end_marker + WC_CODEX_MARKER_END.len()
+            if mut_end < existing.len() && existing.byte(mut_end) == 10u8 { mut_end += 1 }
+            let before = existing[0u64..start].clone()
+            let after = existing[mut_end..existing.len()].clone()
+            return "${before}${block}${after}"
+        }
+    }
+    if existing.len() == 0u64 { return block }
+    if existing.byte(existing.len() - 1u64) == 10u8 {
+        "${existing}${block}"
+    } else {
+        "${existing}\n${block}"
+    }
+}
+
+pub fn wc_codex_uninstall_text(existing_opt: Option<str>) -> Option<str> {
+    let existing = match existing_opt {
+        .Some(s) => s
+        .None => return .None
+    }
+    let start = wc_find_line_start(existing.clone(), WC_CODEX_MARKER_START)
+    if start == std.u64.MAX { return .None }
+    let after_start = start + WC_CODEX_MARKER_START.len()
+    let end_rel = match wc_find(existing[after_start..existing.len()].clone(), WC_CODEX_MARKER_END.clone()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let end_marker = after_start + end_rel
+    let mut_end = end_marker + WC_CODEX_MARKER_END.len()
+    if mut_end < existing.len() && existing.byte(mut_end) == 10u8 { mut_end += 1 }
+    // Drop one preceding newline left behind when block was appended.
+    let before = existing[0u64..start].clone()
+    let after = existing[mut_end..existing.len()].clone()
+    .Some("${before}${after}")
+}
+
+// ---------------- OpenCode JSON ----------------
+
+pub fn wc_opencode_entry_json(node_cmd: str, script: str) -> WcJ {
+    let cmd: Vec<WcJ> = Vec.new<WcJ>()
+    cmd.push(.Str("${node_cmd}"))
+    cmd.push(.Str("${script}"))
+    cmd.push(.Str("--mcp-serve".clone()))
+    let envf: Vec<WcJField> = Vec.new<WcJField>()
+    envf.push(WcJField { key: "${WC_REPO_MEMORY_READ_ONLY_ENV}", val: .Str("1".clone()) })
+    let fields: Vec<WcJField> = Vec.new<WcJField>()
+    fields.push(WcJField { key: "type".clone(), val: .Str("local".clone()) })
+    fields.push(WcJField { key: "command".clone(), val: .Arr(cmd) })
+    fields.push(WcJField { key: "environment".clone(), val: .Obj(envf) })
+    .Obj(fields)
+}
+
+pub fn wc_opencode_merge_text(existing_opt: Option<str>, node_cmd: str, script: str) -> Result<str, str> {
+    let config: WcJ = match existing_opt {
+        .Some(raw) => match wc_parse(raw) {
+            .Ok(v) => v
+            .Err(at) => .Obj(Vec.new<WcJField>())
+        }
+        .None => .Obj(Vec.new<WcJField>())
+    }
+    let config_is_obj = match config.clone() {
+        .Obj(_) => true
+        _ => false
+    }
+    if !config_is_obj { return .Err("opencode.json root is not JSON object".clone()) }
+    let ok_mcp = match wc_field_of(config.clone(), "mcp") {
+        .Some(.Obj(_)) => true
+        .None => true
+        _ => false
+    }
+    if !ok_mcp { return .Err("opencode.json mcp is not JSON object".clone()) }
+    let mcp = wc_obj_get_or_empty(config.clone(), "mcp")
+    let updated_mcp = wc_obj_set(mcp, WC_REPO_MEMORY_MCP_NAME, wc_opencode_entry_json(node_cmd, script))
+    let updated = wc_obj_set(config, "mcp", updated_mcp)
+    .Ok(wc_pretty(wc_sort_keys(updated)))
+}
+
+pub fn wc_opencode_remove_text(existing_opt: Option<str>) -> Option<str> {
+    let raw = match existing_opt {
+        .Some(r) => r
+        .None => return .None
+    }
+    let root = match wc_parse(raw) {
+        .Ok(v) => v
+        .Err(at) => return .None
+    }
+    let root_is_obj = match root.clone() {
+        .Obj(_) => true
+        _ => false
+    }
+    if !root_is_obj { return .None }
+    let mcp = match wc_field_of(root.clone(), "mcp") {
+        .Some(s) => s
+        .None => return .None
+    }
+    let has_named = match wc_field_of(mcp.clone(), WC_REPO_MEMORY_MCP_NAME) {
+        .Some(_) => true
+        .None => false
+    }
+    if !has_named { return .None }
+    let updated_mcp = wc_obj_remove(mcp, WC_REPO_MEMORY_MCP_NAME)
+    let updated = wc_obj_set(root, "mcp", updated_mcp)
+    .Some(wc_pretty(wc_sort_keys(updated)))
+}
+
+// ---------------- redacted registry snapshot (mcp_registry.rs) ----------------
+
+pub fn wc_command_basename(command: str) -> Option<str> {
+    let trimmed = command.trim().clone()
+    if trimmed.len() == 0u64 { return .None }
+    // split_whitespace first token
+    let first = {
+        let start = 0u64
+        loop (i: u64 = 0) {
+            if i >= trimmed.len() { break trimmed.clone() }
+            let b = trimmed.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break trimmed[0u64..i].clone() }
+            continue(i + 1)
+        }
+    }
+    let f = first.trim().clone()
+    if f.len() == 0u64 { return .None }
+    let base = {
+        let b = wc_path_basename(f.clone())
+        if b.len() == 0u64 { f.clone() } else { b }
+    }
+    .Some(wc_take_chars(base, 64u64))
+}
+
+pub fn wc_take_chars(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    // ASCII fast path; ensure utf8 boundary for multibyte.
+    let mut_i = n
+    loop {
+        if mut_i == 0u64 { break }
+        if s.is_char_boundary(mut_i) { break }
+        mut_i -= 1
+    }
+    s[0u64..mut_i].clone()
+}
+
+pub fn wc_url_host(url: str) -> Option<str> {
+    let t = url.trim().clone()
+    let scheme_end = match wc_find(t.clone(), "://".clone()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    if scheme_end == 0u64 { return .None }
+    let b0 = t.byte(0)
+    if !((b0 >= 97u8 && b0 <= 122u8) || (b0 >= 65u8 && b0 <= 90u8)) { return .None }
+    let rest = t[scheme_end + 3u64..t.len()].clone()
+    if rest.len() == 0u64 { return .None }
+    // authority ends at / ? #
+    let mut_ae = rest.len()
+    loop (i: u64 = 0) {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { mut_ae = i; break }
+        continue(i + 1)
+    }
+    let authority = rest[0u64..mut_ae].clone()
+    let hostport = match wc_find(authority.clone(), "@".clone()) {
+        .Some(at) => authority[at + 1u64..authority.len()].clone()
+        .None => authority
+    }
+    let host = if hostport.len() > 0u64 && hostport.byte(0) == 91u8 {
+        match wc_find(hostport.clone(), "]".clone()) {
+            .Some(close) => hostport[0u64..close + 1u64].clone()
+            .None => return .None
+        }
+    } else {
+        match wc_find(hostport.clone(), ":".clone()) {
+            .Some(c) => hostport[0u64..c].clone()
+            .None => hostport.clone()
+        }
+    }
+    if host.len() == 0u64 { return .None }
+    // reject spaces and obvious invalid chars
+    loop (i: u64 = 0) {
+        if i >= host.len() { break }
+        let b = host.byte(i)
+        if b <= 32u8 { return .None }
+        if b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8 { return .None }
+        continue(i + 1)
+    }
+    let lower = std.text.ascii_lower_str(host)
+    .Some(wc_take_chars(lower, 128u64))
+}
+
+pub fn wc_is_managed_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.contains("repo-memory") || lower.contains("ai-switchboard") || lower.contains("headroom")
+}
+
+fn wc_transport_from_declared(kind: str) -> str {
+    let k = std.text.ascii_lower_str(kind)
+    if k == "stdio" || k == "local" { return "stdio".clone() }
+    if k == "sse" { return "sse".clone() }
+    if k == "http" || k == "streamable-http" || k == "streamable_http" || k == "remote" { return "http".clone() }
+    "unknown".clone()
+}
+
+fn wc_entry_from_object(client: str, name: str, object: WcJ, source_path: str) -> Option<WcMcpServerEntry> {
+    let command: Option<str> = match wc_jstr_opt(object.clone(), "command") {
+        .Some(c) => wc_command_basename(c)
+        .None => .None
+    }
+    let host: Option<str> = match wc_jstr_opt(object.clone(), "url") {
+        .Some(u) => wc_url_host(u)
+        .None => .None
+    }
+    let transport = match wc_jstr_opt(object.clone(), "type") {
+        .Some(k) => wc_transport_from_declared(k)
+        .None => {
+            if command is .Some { "stdio".clone() }
+            else if host is .Some { "http".clone() }
+            else { "unknown".clone() }
+        }
+    }
+    let no_cmd = match command { .Some(_) => false, .None => true }
+    let no_host = match host { .Some(_) => false, .None => true }
+    if no_cmd && no_host && transport == "unknown" { return .None }
+    .Some(WcMcpServerEntry {
+        client: client.clone(),
+        name: wc_take_chars(name, 128u64),
+        transport: transport,
+        command: command,
+        url_host: host,
+        source_path: source_path.clone(),
+        managed_by_switchboard: wc_is_managed_name(name),
+    })
+}
+
+fn wc_parse_mcp_servers_object(root: WcJ, map_key: str, client: str, source: str, mut out: Vec<WcMcpServerEntry>) {
+    let map = match wc_field_of(root, map_key) {
+        .Some(m) => match m {
+            .Obj(_) => m
+            _ => return
+        }
+        .None => return
+    }
+    let members = match wc_as_members(map) {
+        .Some(m) => m
+        .None => return
+    }
+    // sorted names
+    let n = members.len()
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<WcJ> = Vec.new<WcJ>()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        keys.push(members[i].key.clone())
+        vals.push(members[i].val.clone())
+        continue(i + 1)
+    }
+    let k: u64 = 1
+    loop {
+        if k >= n { break }
+        let ck = keys[k].clone()
+        let cv = wc_clone_j(vals[k])
+        let pos = k
+        loop {
+            if pos == 0u64 { break }
+            if wc_str_le(keys[pos - 1u64].clone(), ck.clone()) { break }
+            keys[pos] = keys[pos - 1u64].clone()
+            vals[pos] = wc_clone_j(vals[pos - 1u64])
+            pos -= 1
+        }
+        keys[pos] = ck
+        vals[pos] = cv
+        k += 1
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        match wc_entry_from_object(client.clone(), keys[i].clone(), vals[i].clone(), source.clone()) {
+            .Some(e) => out.push(e)
+            .None => ()
+        }
+        continue(i + 1)
+    }
+}
+
+
+fn wc_parse_opencode(root: WcJ, source: str, mut out: Vec<WcMcpServerEntry>) {
+    let map = match wc_field_of(root, "mcp") {
+        .Some(m) => m
+        .None => return
+    }
+    let members = match wc_as_members(map) {
+        .Some(m) => m
+        .None => return
+    }
+    let n = members.len()
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<WcJ> = Vec.new<WcJ>()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        keys.push(members[i].key.clone())
+        vals.push(members[i].val.clone())
+        continue(i + 1)
+    }
+    let k: u64 = 1
+    loop {
+        if k >= n { break }
+        let ck = keys[k].clone()
+        let cv = wc_clone_j(vals[k])
+        let pos = k
+        loop {
+            if pos == 0u64 { break }
+            if wc_str_le(keys[pos - 1u64].clone(), ck.clone()) { break }
+            keys[pos] = keys[pos - 1u64].clone()
+            vals[pos] = wc_clone_j(vals[pos - 1u64])
+            pos -= 1
+        }
+        keys[pos] = ck
+        vals[pos] = cv
+        k += 1
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let object = vals[i].clone()
+        let command_raw: Option<str> = match wc_field_of(object.clone(), "command") {
+            .Some(.Str(s)) => .Some(s)
+            .Some(.Arr(items)) => {
+                if items.len() == 0u64 { Option<str>.None } else {
+                    match wc_as_str(items[0u64].clone()) {
+                        .Some(s) => Option<str>.Some(s)
+                        .None => Option<str>.None
+                    }
+                }
+            }
+            _ => .None
+        }
+        let command: Option<str> = match command_raw {
+            .Some(c) => wc_command_basename(c)
+            .None => .None
+        }
+        let host: Option<str> = match wc_jstr_opt(object.clone(), "url") {
+            .Some(u) => wc_url_host(u)
+            .None => .None
+        }
+        let declared = wc_jstr_field(object.clone(), "type")
+        let transport = if declared == "local" { "stdio".clone() }
+            else if declared == "remote" { "http".clone() }
+            else if command is .Some { "stdio".clone() }
+            else if host is .Some { "http".clone() }
+            else { "unknown".clone() }
+        let no_cmd = match command { .Some(_) => false, .None => true }
+        let no_host = match host { .Some(_) => false, .None => true }
+        if no_cmd && no_host && transport == "unknown" { continue(i + 1) }
+        out.push(WcMcpServerEntry {
+            client: "opencode".clone(),
+            name: wc_take_chars(keys[i].clone(), 128u64),
+            transport: transport,
+            command: command,
+            url_host: host,
+            source_path: source.clone(),
+            managed_by_switchboard: wc_is_managed_name(keys[i].clone()),
+        })
+        continue(i + 1)
+    }
+}
+
+fn wc_first_quoted_value(line: str) -> Option<str> {
+    let start = match wc_find(line.clone(), "\"".clone()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let rest = line[start + 1u64..line.len()].clone()
+    let end = match wc_find(rest.clone(), "\"".clone()) {
+        .Some(i) => i
+        .None => return .None
+    }
+    .Some(rest[0u64..end].clone())
+}
+
+pub struct WcCodexServer {
+    pub name: str,
+    pub command: Option<str>,
+    pub host: Option<str>,
+}
+
+pub fn wc_parse_codex_mcp_servers(content: str) -> Vec<WcCodexServer> {
+    let servers: Vec<WcCodexServer> = Vec.new<WcCodexServer>()
+    let current: i64 = -1i64
+    let lines = content.lines()
+    loop (li: u64 = 0) {
+        if li >= lines.len() { break }
+        let line = lines[li].trim().clone()
+        if line.len() == 0u64 || line.starts_with("#") { continue(li + 1) }
+        if line.starts_with("[") {
+            let mut_s = 0u64
+            loop {
+                if mut_s < line.len() && line.byte(mut_s) == 91u8 { mut_s += 1 } else { break }
+            }
+            let mut_e = line.len()
+            loop {
+                if mut_e > mut_s && line.byte(mut_e - 1u64) == 93u8 { mut_e -= 1 } else { break }
+            }
+            let section = line[mut_s..mut_e].clone().trim().clone()
+            if section.starts_with("mcp_servers.") {
+                let rest = section[12u64..section.len()].clone()
+                let name_part = match wc_find(rest.clone(), ".".clone()) {
+                    .Some(i) => rest[0u64..i].clone()
+                    .None => rest.clone()
+                }
+                let name = name_part.trim().trim_matches("\"'").clone()
+                if name.len() > 0u64 && rest == name_part {
+                    servers.push(WcCodexServer { name: name, command: .None, host: .None })
+                    current = (servers.len() - 1u64).to_i64()
+                } else if rest.starts_with(name_part) && rest.len() > name_part.len() {
+                    let matches_current = if current >= 0i64 {
+                        let idx = current.to_u64()
+                        if idx < servers.len() { servers[idx].name == name } else { false }
+                    } else { false }
+                    if !matches_current { current = -1i64 }
+                } else {
+                    current = -1i64
+                }
+            } else {
+                current = -1i64
+            }
+            continue(li + 1)
+        }
+        if current < 0i64 { continue(li + 1) }
+        let idx = current.to_u64()
+        if line.starts_with("command") && line.contains("=") {
+            match wc_first_quoted_value(line.clone()) {
+                .Some(value) => {
+                    match wc_command_basename(value) {
+                        .Some(b) => { servers[idx].command = .Some(b) }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        } else if line.starts_with("url") && line.contains("=") {
+            match wc_first_quoted_value(line.clone()) {
+                .Some(value) => {
+                    match wc_url_host(value) {
+                        .Some(h) => { servers[idx].host = .Some(h) }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        continue(li + 1)
+    }
+    servers
+}
+
+pub fn wc_build_registry(home: str) -> WcMcpSnapshot needs { std.sys.Fs } {
+    let servers: Vec<WcMcpServerEntry> = Vec.new<WcMcpServerEntry>()
+    let clients: Vec<str> = Vec.new<str>()
+    let notes: Vec<str> = Vec.new<str>()
+
+    let claude_json = wc_claude_json_path(home.clone())
+    if wc_path_exists(claude_json.clone()) {
+        let source = claude_json.clone()
+        match wc_read_text(claude_json.clone()) {
+            .Some(raw) => {
+                match wc_parse(raw) {
+                    .Ok(value) => {
+                        wc_parse_mcp_servers_object(value.clone(), "mcpServers", "claude_code".clone(), source.clone(), mut servers)
+                        match wc_field_of(value, "projects") {
+                            .Some(projects) => {
+                                match wc_as_members(projects) {
+                                    .Some(members) => {
+                                        // sorted project keys
+                                        let n = members.len()
+                                        let keys: Vec<str> = Vec.new<str>()
+                                        let vals: Vec<WcJ> = Vec.new<WcJ>()
+                                        loop (i: u64 = 0) {
+                                            if i >= n { break }
+                                            keys.push(members[i].key.clone())
+                                            vals.push(members[i].val.clone())
+                                            continue(i + 1)
+                                        }
+                                        let k: u64 = 1
+                                        loop {
+                                            if k >= n { break }
+                                            let ck = keys[k].clone()
+                                            let cv = wc_clone_j(vals[k])
+                                            let pos = k
+                                            loop {
+                                                if pos == 0u64 { break }
+                                                if wc_str_le(keys[pos - 1u64].clone(), ck.clone()) { break }
+                                                keys[pos] = keys[pos - 1u64].clone()
+                                                vals[pos] = wc_clone_j(vals[pos - 1u64])
+                                                pos -= 1
+                                            }
+                                            keys[pos] = ck
+                                            vals[pos] = cv
+                                            k += 1
+                                        }
+                                        loop (i: u64 = 0) {
+                                            if i >= n { break }
+                                            wc_parse_mcp_servers_object(vals[i].clone(), "mcpServers", "claude_code".clone(), source.clone(), mut servers)
+                                            continue(i + 1)
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    .Err(at) => notes.push("could not parse ${claude_json}: invalid json at ${at}")
+                }
+            }
+            .None => ()
+        }
+        clients.push("claude_code".clone())
+    }
+    let claude_settings = wc_claude_settings_path(home.clone())
+    if wc_path_exists(claude_settings.clone()) {
+        let source = claude_settings.clone()
+        match wc_read_text(claude_settings.clone()) {
+            .Some(raw) => {
+                match wc_parse(raw) {
+                    .Ok(value) => wc_parse_mcp_servers_object(value, "mcpServers", "claude_code".clone(), source, mut servers)
+                    .Err(at) => notes.push("could not parse ${claude_settings}: invalid json at ${at}")
+                }
+            }
+            .None => ()
+        }
+        let mut_seen = false
+        loop (i: u64 = 0) {
+            if i >= clients.len() { break }
+            if clients[i] == "claude_code" { mut_seen = true }
+            continue(i + 1)
+        }
+        if !mut_seen { clients.push("claude_code".clone()) }
+    }
+    let codex_config = wc_codex_config_path(home.clone())
+    if wc_path_exists(codex_config.clone()) {
+        let source = codex_config.clone()
+        match wc_read_text(codex_config.clone()) {
+            .Some(content) => {
+                let parsed = wc_parse_codex_mcp_servers(content)
+                loop (i: u64 = 0) {
+                    if i >= parsed.len() { break }
+                    let s = parsed[i].clone()
+                    let transport = if s.command is .Some { "stdio".clone() }
+                        else if s.host is .Some { "http".clone() }
+                        else { "unknown".clone() }
+                    servers.push(WcMcpServerEntry {
+                        client: "codex".clone(),
+                        name: wc_take_chars(s.name.clone(), 128u64),
+                        transport: transport,
+                        command: s.command,
+                        url_host: s.host,
+                        source_path: source.clone(),
+                        managed_by_switchboard: wc_is_managed_name(s.name.clone()),
+                    })
+                    continue(i + 1)
+                }
+            }
+            .None => notes.push("could not read ${codex_config}: io error")
+        }
+        clients.push("codex".clone())
+    }
+    let opencode_config = wc_opencode_config_path(home.clone())
+    if wc_path_exists(opencode_config.clone()) {
+        let source = opencode_config.clone()
+        match wc_read_text(opencode_config.clone()) {
+            .Some(raw) => {
+                match wc_parse(raw) {
+                    .Ok(value) => wc_parse_opencode(value, source, mut servers)
+                    .Err(at) => notes.push("could not parse ${opencode_config}: invalid json at ${at}")
+                }
+            }
+            .None => ()
+        }
+        clients.push("opencode".clone())
+    }
+
+    // Deduplicate by (client, name), keeping first, then sort by client,name.
+    let dedup: Vec<WcMcpServerEntry> = Vec.new<WcMcpServerEntry>()
+    loop (i: u64 = 0) {
+        if i >= servers.len() { break }
+        let cur = servers[i].clone()
+        let seen = false
+        loop (j: u64 = 0) {
+            if j >= dedup.len() { break }
+            if dedup[j].client == cur.client && dedup[j].name == cur.name { seen = true }
+            continue(j + 1)
+        }
+        if !seen { dedup.push(cur) }
+        continue(i + 1)
+    }
+    let sorted: Vec<WcMcpServerEntry> = Vec.new<WcMcpServerEntry>()
+    loop (i: u64 = 0) {
+        if i >= dedup.len() { break }
+        sorted.push(dedup[i].clone())
+        continue(i + 1)
+    }
+    let k: u64 = 1
+    loop {
+        if k >= sorted.len() { break }
+        let cur = sorted[k].clone()
+        let pos = k
+        loop {
+            if pos == 0u64 { break }
+            let prev = sorted[pos - 1u64].clone()
+            let le = if prev.client < cur.client { true }
+                else if prev.client == cur.client { wc_str_le(prev.name.clone(), cur.name.clone()) }
+                else { false }
+            if le { break }
+            sorted[pos] = prev
+            pos -= 1
+        }
+        sorted[pos] = cur
+        k += 1
+    }
+    WcMcpSnapshot { clients_scanned: clients, servers: sorted, notes: notes }
+}
+
+// ---------------- FS helpers ----------------
+
+pub fn wc_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { e => false }
+}
+
+pub fn wc_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { e => .None }
+}
+
+pub fn wc_write_text(path: str, content: str) -> bool needs { std.sys.Fs } {
+    match wc_path_parent(path.clone()) {
+        .Some(parent) => {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { e => return false }
+        }
+        .None => ()
+    }
+    try {
+        std.sys.write_text(path, content)?
+        true
+    } catch { e => false }
+}
+
+pub fn wc_backup_path(path: str, stamp: str) -> str {
+    "${path}.headroom-backup-${stamp}"
+}
+
+// Backup existing file before mutation; returns the backup path written.
+pub fn wc_backup_if_exists(path: str, stamp: str) -> Option<str> needs { std.sys.Fs } {
+    if !wc_path_exists(path.clone()) { return .None }
+    let base = wc_backup_path(path.clone(), stamp)
+    let mut_target = base.clone()
+    let n: u64 = 2u64
+    loop {
+        if !wc_path_exists(mut_target.clone()) { break }
+        mut_target = "${base}-${n}"
+        n += 1
+    }
+    match wc_read_text(path) {
+        .Some(content) => {
+            if wc_write_text(mut_target.clone(), content) {
+                .Some(mut_target.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn wc_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { e => false }
+}
+
+// ---------------- agent rules (pure config transforms) ----------------
+
+pub fn wc_agent_config_path(home: str, agent: str) -> str {
+    if agent == "claude" { return wc_claude_json_path(home) }
+    if agent == "codex" { return wc_codex_config_path(home) }
+    if agent == "opencode" { return wc_opencode_config_path(home) }
+    "".clone()
+}
+
+// Returns the desired merged config text for an agent, or Err.
+pub fn wc_agent_render(agent: str, existing_opt: Option<str>, node_cmd: str, script: str) -> Result<str, str> {
+    if agent == "claude" {
+        return wc_claude_merge_text(existing_opt, WC_REPO_MEMORY_MCP_NAME.clone(), wc_repo_memory_server_json(node_cmd, script))
+    }
+    if agent == "codex" {
+        return .Ok(wc_codex_install_text(existing_opt, node_cmd, script))
+    }
+    if agent == "opencode" {
+        return wc_opencode_merge_text(existing_opt, node_cmd, script)
+    }
+    .Err("unsupported agent: ${agent}")
+}
+
+// Returns the desired post-uninstall config, or None when nothing to remove.
+pub fn wc_agent_unrender(agent: str, existing_opt: Option<str>) -> Option<str> {
+    if agent == "claude" { return wc_claude_remove_text(existing_opt, WC_REPO_MEMORY_MCP_NAME.clone()) }
+    if agent == "codex" { return wc_codex_uninstall_text(existing_opt) }
+    if agent == "opencode" { return wc_opencode_remove_text(existing_opt) }
+    .None
+}
+
+// ---------------- install / uninstall / verify (FS) ----------------
+
+pub fn wc_install_agents(
+    home: str,
+    data_dir: str,
+    node_cmd: str,
+    script: str,
+    stamp: str,
+    agents: Vec<str>,
+) -> Result<WcMcpInstallResult, str> needs { std.sys.Fs } {
+    let out_agents: Vec<WcMcpInstallAgent> = Vec.new<WcMcpInstallAgent>()
+    let descriptor_path = wc_descriptor_path(data_dir.clone())
+    let descriptor_backup = wc_backup_if_exists(descriptor_path.clone(), stamp.clone())
+    let receipt = wc_repo_memory_receipt_json(node_cmd.clone(), script.clone(), descriptor_path.clone())
+    let descriptor_changed = if wc_write_text(descriptor_path.clone(), receipt) { true } else { false }
+    loop (i: u64 = 0) {
+        if i >= agents.len() { break }
+        let agent = agents[i].clone()
+        let path = wc_agent_config_path(home.clone(), agent.clone())
+        if path.len() == 0u64 { return .Err("unsupported agent: ${agent}") }
+        let existing: Option<str> = if wc_path_exists(path.clone()) { wc_read_text(path.clone()) } else { .None }
+        let rendered = match wc_agent_render(agent.clone(), existing.clone(), node_cmd.clone(), script.clone()) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        let existing_same = match existing {
+            .Some(e) => e == rendered
+            .None => false
+        }
+        let mut_changed = false
+        let mut_backup: Option<str> = .None
+        if !existing_same {
+            if wc_path_exists(path.clone()) {
+                mut_backup = wc_backup_if_exists(path.clone(), stamp.clone())
+            }
+            if !wc_write_text(path.clone(), rendered) {
+                return .Err("writing ${path}")
+            }
+            mut_changed = true
+        }
+        out_agents.push(WcMcpInstallAgent {
+            agent: agent,
+            path: path,
+            changed: mut_changed,
+            backup: mut_backup,
+        })
+        continue(i + 1)
+    }
+    .Ok(WcMcpInstallResult {
+        home: home.clone(),
+        descriptor_path: descriptor_path,
+        descriptor_changed: descriptor_changed,
+        descriptor_backup: descriptor_backup,
+        agents: out_agents,
+    })
+}
+
+pub struct WcMcpUninstallResult {
+    pub home: str,
+    pub descriptor_removed: bool,
+    pub descriptor_backup: Option<str>,
+    pub restored: Vec<str>,
+    pub agents: Vec<WcMcpInstallAgent>,
+}
+
+pub fn wc_uninstall_agents(
+    home: str,
+    data_dir: str,
+    stamp: str,
+    agents: Vec<str>,
+) -> Result<WcMcpUninstallResult, str> needs { std.sys.Fs } {
+    let out_agents: Vec<WcMcpInstallAgent> = Vec.new<WcMcpInstallAgent>()
+    loop (i: u64 = 0) {
+        if i >= agents.len() { break }
+        let agent = agents[i].clone()
+        let path = wc_agent_config_path(home.clone(), agent.clone())
+        if path.len() == 0u64 { return .Err("unsupported agent: ${agent}") }
+        let existing: Option<str> = if wc_path_exists(path.clone()) { wc_read_text(path.clone()) } else { .None }
+        let mut_changed = false
+        let mut_backup: Option<str> = .None
+        match wc_agent_unrender(agent.clone(), existing) {
+            .Some(rendered) => {
+                mut_backup = wc_backup_if_exists(path.clone(), stamp.clone())
+                if !wc_write_text(path.clone(), rendered) {
+                    return .Err("writing ${path}")
+                }
+                mut_changed = true
+            }
+            .None => ()
+        }
+        out_agents.push(WcMcpInstallAgent {
+            agent: agent,
+            path: path,
+            changed: mut_changed,
+            backup: mut_backup,
+        })
+        continue(i + 1)
+    }
+    let descriptor_path = wc_descriptor_path(data_dir)
+    let descriptor_backup = wc_backup_if_exists(descriptor_path.clone(), stamp)
+    let descriptor_removed = if wc_path_exists(descriptor_path.clone()) {
+        wc_remove_file(descriptor_path.clone())
+    } else { false }
+    .Ok(WcMcpUninstallResult {
+        home: home.clone(),
+        descriptor_removed: descriptor_removed,
+        descriptor_backup: descriptor_backup,
+        restored: Vec.new<str>(),
+        agents: out_agents,
+    })
+}
+
+// Restore an agent's config from its backup file (reversible).
+pub fn wc_restore_agent(home: str, agent: str, backup_path: str) -> bool needs { std.sys.Fs } {
+    let path = wc_agent_config_path(home, agent)
+    if path.len() == 0u64 { return false }
+    match wc_read_text(backup_path) {
+        .Some(content) => wc_write_text(path, content)
+        .None => false
+    }
+}
+
+pub fn wc_repo_memory_configured(home: str, data_dir: str) -> Option<bool> needs { std.sys.Fs } {
+    let descriptor = wc_descriptor_path(data_dir)
+    if !wc_path_exists(descriptor) { return .Some(false) }
+    let claude = wc_claude_json_path(home)
+    let raw = match wc_read_text(claude) {
+        .Some(r) => r
+        .None => return .Some(false)
+    }
+    .Some(wc_claude_has_server_text(raw, WC_REPO_MEMORY_MCP_NAME.clone()))
+}
+
+pub fn wc_repo_memory_error(configured: Option<bool>) -> Option<str> {
+    match configured {
+        .Some(true) => .None
+        .Some(false) => .Some("repo-memory missing from Claude MCP config".clone())
+        .None => .Some("Repo Memory MCP configuration could not be verified".clone())
+    }
+}
+
+pub fn wc_repo_memory_status(
+    data_dir: str,
+    node_cmd: str,
+    node_available: bool,
+    script: str,
+    script_present: bool,
+) -> WcRepoMemoryStatus needs { std.sys.Fs } {
+    let descriptor_path = wc_descriptor_path(data_dir)
+    let descriptor_present = wc_path_exists(descriptor_path.clone())
+    let healthy = descriptor_present && script_present && node_available
+    let issues: Vec<str> = Vec.new<str>()
+    if !descriptor_present { issues.push("descriptor_missing".clone()) }
+    if !script_present { issues.push("script_missing".clone()) }
+    if !node_available { issues.push("node_missing".clone()) }
+    WcRepoMemoryStatus {
+        managed_by_app: true,
+        read_only: true,
+        transport: "stdio".clone(),
+        command: wc_repo_memory_command_line(node_cmd, script.clone()),
+        descriptor_path: descriptor_path,
+        descriptor_present: descriptor_present,
+        script_path: script.clone(),
+        script_present: script_present,
+        node_available: node_available,
+        healthy: healthy,
+        issues: issues,
+    }
+}
+
+// ---------------- JSON output ----------------
+
+fn wc_opt_str_json(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => out.push_str(wc_encode_string(s))
+        .None => out.push_str("null")
+    }
+}
+
+pub fn wc_registry_json(snap: WcMcpSnapshot, scanned_at: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"scannedAt\":")
+    out.push_str(wc_encode_string(scanned_at))
+    out.push_str(",\"clientsScanned\":[")
+    loop (i: u64 = 0) {
+        if i >= snap.clients_scanned.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_encode_string(snap.clients_scanned[i].clone()))
+        continue(i + 1)
+    }
+    out.push_str("],\"servers\":[")
+    loop (i: u64 = 0) {
+        if i >= snap.servers.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let s = snap.servers[i].clone()
+        out.push_str("{\"client\":")
+        out.push_str(wc_encode_string(s.client))
+        out.push_str(",\"name\":")
+        out.push_str(wc_encode_string(s.name))
+        out.push_str(",\"transport\":")
+        out.push_str(wc_encode_string(s.transport))
+        out.push_str(",\"command\":")
+        wc_opt_str_json(mut out, s.command)
+        out.push_str(",\"urlHost\":")
+        wc_opt_str_json(mut out, s.url_host)
+        out.push_str(",\"sourcePath\":")
+        out.push_str(wc_encode_string(s.source_path))
+        out.push_str(",\"managedBySwitchboard\":${s.managed_by_switchboard}}")
+        continue(i + 1)
+    }
+    out.push_str("],\"notes\":[")
+    loop (i: u64 = 0) {
+        if i >= snap.notes.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_encode_string(snap.notes[i].clone()))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wc_bt(out)
+}
+
+pub fn wc_status_json(st: WcRepoMemoryStatus) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"managedByApp\":${st.managed_by_app}")
+    out.push_str(",\"readOnly\":${st.read_only}")
+    out.push_str(",\"transport\":")
+    out.push_str(wc_encode_string(st.transport))
+    out.push_str(",\"command\":")
+    out.push_str(wc_encode_string(st.command))
+    out.push_str(",\"descriptorPath\":")
+    out.push_str(wc_encode_string(st.descriptor_path))
+    out.push_str(",\"descriptorPresent\":${st.descriptor_present}")
+    out.push_str(",\"scriptPath\":")
+    out.push_str(wc_encode_string(st.script_path))
+    out.push_str(",\"scriptPresent\":${st.script_present}")
+    out.push_str(",\"nodeAvailable\":${st.node_available}")
+    out.push_str(",\"healthy\":${st.healthy}")
+    out.push_str(",\"issues\":[")
+    loop (i: u64 = 0) {
+        if i >= st.issues.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_encode_string(st.issues[i].clone()))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wc_bt(out)
+}
+
+pub fn wc_install_result_json(r: WcMcpInstallResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"home\":")
+    out.push_str(wc_encode_string(r.home))
+    out.push_str(",\"descriptorPath\":")
+    out.push_str(wc_encode_string(r.descriptor_path))
+    out.push_str(",\"descriptorChanged\":${r.descriptor_changed}")
+    out.push_str(",\"descriptorBackup\":")
+    wc_opt_str_json(mut out, r.descriptor_backup)
+    out.push_str(",\"agents\":[")
+    loop (i: u64 = 0) {
+        if i >= r.agents.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let a = r.agents[i].clone()
+        out.push_str("{\"agent\":")
+        out.push_str(wc_encode_string(a.agent))
+        out.push_str(",\"path\":")
+        out.push_str(wc_encode_string(a.path))
+        out.push_str(",\"changed\":${a.changed}")
+        out.push_str(",\"backup\":")
+        wc_opt_str_json(mut out, a.backup)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wc_bt(out)
+}
+
+pub fn wc_uninstall_result_json(r: WcMcpUninstallResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"home\":")
+    out.push_str(wc_encode_string(r.home))
+    out.push_str(",\"descriptorRemoved\":${r.descriptor_removed}")
+    out.push_str(",\"descriptorBackup\":")
+    wc_opt_str_json(mut out, r.descriptor_backup)
+    out.push_str(",\"restored\":[")
+    loop (j: u64 = 0) {
+        if j >= r.restored.len() { break }
+        if j > 0u64 { out.push_byte(44u8) }
+        out.push_str(wc_encode_string(r.restored[j].clone()))
+        continue(j + 1)
+    }
+    out.push_str("],\"agents\":[")
+    loop (i: u64 = 0) {
+        if i >= r.agents.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let a = r.agents[i].clone()
+        out.push_str("{\"agent\":")
+        out.push_str(wc_encode_string(a.agent))
+        out.push_str(",\"path\":")
+        out.push_str(wc_encode_string(a.path))
+        out.push_str(",\"changed\":${a.changed}")
+        out.push_str(",\"backup\":")
+        wc_opt_str_json(mut out, a.backup)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wc_bt(out)
+}
