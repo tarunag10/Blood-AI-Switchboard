@@ -981,7 +981,9 @@ mod tests {
         assert_eq!(c.entry_count().unwrap(), 0);
         let rows: u64 = c
             .connection
-            .query_row("SELECT COUNT(*) FROM semantic_cache", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM semantic_cache", [], |row| {
+                row.get::<_, i64>(0).map(|n| n.max(0) as u64)
+            })
             .unwrap();
         assert_eq!(rows, 0);
     }
