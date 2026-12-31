@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Dependency security refresh: `src-tauri` upgraded to tauri 2.13.1, tauri-build
+  2.8.1, tauri-plugin-updater 2.14.1 (zip 9), rusqlite 0.44 (libsqlite3-sys
+  0.39+), zbus 5.19.2 and zvariant 5.15.2; `cargo audit` reports 0
+  vulnerabilities (was 9).
+- Blood port: added `.github/workflows/blood-port.yml` (Blood 0.0.28 pinned,
+  checksum-verified) running check, lint, VM + native tests, build and a CLI
+  smoke for `blood/`; added `blood/blood-lint.json` so lint exits 0.
+
 - Added explicit seven-stage gateway lifecycle contracts for detect, preview,
   backup, apply, verify, rollback, and Off cleanup. Static and frontend
   governance now reject incomplete or contradictory profile evidence, while

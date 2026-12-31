@@ -170,3 +170,12 @@ include:
   stack-trace text for certain malformed inputs.
 - Network, process start, and provider traffic (all surfaces remain read-only /
   observe-only or local-file based).
+
+## CI and lint configuration
+
+`.github/workflows/blood-port.yml` runs `blood pkg lock`, `blood check`,
+`blood lint`, `blood test`, `blood test --engine native`, `blood build` and a
+`compress` CLI smoke on a checksum-verified Blood 0.0.28 toolchain.
+`blood-lint.json` allows the accepted lint classes (`needless_clone`,
+`clone_in_loop`, `empty_catch_swallow`, `silent_catch`, `unwired_export`) so
+`blood lint` exits 0.

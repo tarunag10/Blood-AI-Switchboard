@@ -351,6 +351,9 @@ python3 parity/difftest.py && python3 parity/diff_test.py \
   && python3 parity/repo_intel_difftest.py && python3 parity/exports_diff_test.py
 ```
 
+CI: `.github/workflows/blood-port.yml` verifies `blood/` on Blood 0.0.28
+(check, lint, VM + native tests, build and a CLI smoke).
+
 See `blood/README.md` for parity evidence, dependencies (`regex`) and the
 candid list of what is not ported yet (Tauri desktop UI/shell, `--mcp-serve`,
 and the remaining `src-tauri` app logic).
