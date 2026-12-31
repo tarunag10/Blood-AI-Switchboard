@@ -5,6 +5,7 @@ yanked = "deny"
 # Unmaintained-crate notices only; keep each exception explicit so new
 # vulnerability advisories still fail the release gate.
 ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; pulled transitively by tauri-utils build tooling." },
   { id = "RUSTSEC-2024-0413", reason = "Transitive GTK3 binding required by the pinned Tauri webview graph; no compatible safe upgrade is available." },
   { id = "RUSTSEC-2024-0416", reason = "Transitive GTK3 binding required by the pinned Tauri webview graph; no compatible safe upgrade is available." },
   { id = "RUSTSEC-2025-0057", reason = "Transitive fxhash dependency in the pinned desktop graph; no compatible safe upgrade is available." },
