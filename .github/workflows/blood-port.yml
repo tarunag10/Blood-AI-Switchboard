@@ -31,10 +31,7 @@ jobs:
           blood pkg lock
           blood pkg fetch
           blood check
-          # Lint is advisory: the ported code carries style warnings (silent_catch,
-          # needless_clone, ...). Surface the count without failing the build.
-          blood lint > blood-lint.txt 2>&1 || true
-          tail -n 3 blood-lint.txt
+          blood lint
           blood test
           blood test --engine native
           blood build -o switchboard
