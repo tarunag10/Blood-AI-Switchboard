@@ -232,7 +232,7 @@ impl ExactResponseCache {
         self.connection.query_row(
             "SELECT COUNT(*) FROM semantic_cache WHERE invalidated=0 AND expires_at>?1",
             params![unix_seconds()],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
         )
     }
 
