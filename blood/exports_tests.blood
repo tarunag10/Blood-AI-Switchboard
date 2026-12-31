@@ -1,0 +1,691 @@
+namespace switchboard
+
+// Unit tests for the pure export logic ported from the Rust Switchboard app.
+
+// ---------------- helpers ----------------
+
+fn t_obs(
+    event_id: str,
+    started: u64,
+    completed: Option<u64>,
+    route: str,
+    class: str,
+    streaming: bool,
+    status: Option<u16>,
+    outcome: Option<str>,
+) -> TransportObservation {
+    TransportObservation {
+        event_id: "${event_id}",
+        started_at_ms: started,
+        completed_at_ms: completed,
+        route: "${route}",
+        request_class: "${class}",
+        streaming: streaming,
+        status_code: status,
+        terminal_outcome: if outcome is .Some(o) { .Some("${o}") } else { .None },
+    }
+}
+
+fn t_ns(s: str) -> i64 {
+    let got = parse_rfc3339_ns(s)
+    if got is .Some(x) { x } else { 0i64 }
+}
+
+fn t_long(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        b.push_byte(120u8)
+        continue(i + 1)
+    }
+    ex_bt(b)
+}
+
+fn t_event(id: str, when_ns: i64, input: u64, output: u64, requests: u64) -> AnalyticsEvent {
+    AnalyticsEvent {
+        schema_version: 1u8,
+        id: "${id}",
+        occurred_at_ns: when_ns,
+        kind: "usage".clone(),
+        label: "usage".clone(),
+        confidence: "estimated".clone(),
+        input_tokens: input,
+        output_tokens: output,
+        saved_tokens: 0u64,
+        avoided_tokens: 0u64,
+        request_count: requests,
+        latency_ms: .None,
+        outcome: .None,
+        source: "test".clone(),
+    }
+}
+
+// ---------------- json ----------------
+
+test "json float formatting matches ryu" {
+    assert ex_format_f64(0.0) == "0.0"
+    assert ex_format_f64(1.0) == "1.0"
+    assert ex_format_f64(std.num.parse_f64("1e-7") ?? 0.0) == "1e-7"
+    assert ex_format_f64(std.num.parse_f64("0.0001") ?? 0.0) == "0.0001"
+    assert ex_format_f64(std.num.parse_f64("0.00001") ?? 0.0) == "0.00001"
+    assert ex_format_f64(std.num.parse_f64("1e15") ?? 0.0) == "1000000000000000.0"
+    assert ex_format_f64(std.num.parse_f64("1e16") ?? 0.0) == "1e+16"
+    assert ex_format_f64(std.num.parse_f64("1.234e-5") ?? 0.0) == "0.00001234"
+    assert ex_format_f64(10.0 / 3.0) == "3.3333333333333335"
+    assert ex_format_f64(200.0 / 3.0) == "66.66666666666667"
+    assert ex_format_f64((2.0 / 3.0) * 100.0) == "66.66666666666666"
+}
+
+test "json string escaping matches serde_json" {
+    assert encode_string("plain") == "\"plain\""
+    assert encode_string("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert encode_string("line\nfeed\ttab\rret") == "\"line\\nfeed\\ttab\\rret\""
+    assert encode_string("\u{8}\u{c}") == "\"\\b\\f\""
+    assert encode_string("\u{1}") == "\"\\u0001\""
+    assert encode_string("é 中文 🚀") == "\"é 中文 🚀\""
+}
+
+test "json pretty and compact printing" {
+    let v = jobj(Vec.new<JField>())
+    assert pretty(v) == "{}"
+    assert compact(v) == "{}"
+    assert pretty(.Arr(Vec.new<J>())) == "[]"
+    let arr: Vec<J> = Vec.new<J>()
+    arr.push(jnum(1))
+    arr.push(jstr("two"))
+    arr.push(jnull())
+    arr.push(jbool(true))
+    assert pretty(jarr(arr)) == "[\n  1,\n  \"two\",\n  null,\n  true\n]"
+    assert compact(jarr(arr)) == "[1,\"two\",null,true]"
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("a", jnum(1)))
+    f.push(fld("emptyArr", .Arr(Vec.new<J>())))
+    f.push(fld("nested", .Obj(Vec.new<JField>())))
+    assert pretty(jobj(f)) == "{\n  \"a\": 1,\n  \"emptyArr\": [],\n  \"nested\": {}\n}"
+    assert compact(jobj(f)) == "{\"a\":1,\"emptyArr\":[],\"nested\":{}}"
+}
+
+test "json parser accepts values and rejects garbage" {
+    let parsed = parse("{\"a\": [1, true, null, \"x\\ny\"], \"b\": {\"c\": -2.5e3}}")
+    assert parsed is .Ok(_)
+    let v = match parsed {
+        .Ok(x) => x,
+        .Err(_) => J.Null,
+    }
+    let a = field_of(v, "a")
+    if a is .Some(av) {
+        let items = as_items(av)
+        if items is .Some(xs) {
+            assert xs.len() == 4
+            assert as_u64(xs[0]) is .Some(1)
+            assert as_bool(xs[1]) is .Some(true)
+            assert xs[2] is .Null
+            assert as_str(xs[3]) is .Some("x\ny")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let v2 = match parse("{\"a\":1,\"b\":2,\"a\":3}") {
+        .Ok(x) => x,
+        .Err(_) => J.Null,
+    }
+    assert as_u64(field_of(v2, "a") ?? .Null) is .Some(3)
+    assert parse("{ broken") is .Err(_)
+    assert parse("[1,]") is .Err(_)
+    assert parse("1 2") is .Err(_)
+    assert parse("\"\\ud83d\\ude00\"") is .Ok(.Str("😀"))
+}
+
+// ---------------- time ----------------
+
+test "rfc3339 formatting follows chrono AutoSi rules" {
+    let t0 = std.time.Timestamp { ns: 0 }
+    assert rfc3339_utc_z(t0) == "1970-01-01T00:00:00Z"
+    assert rfc3339_plus_offset(t0) == "1970-01-01T00:00:00+00:00"
+    let t3 = std.time.Timestamp { ns: 123000000 }
+    assert rfc3339_utc_z(t3) == "1970-01-01T00:00:00.123Z"
+    let t6 = std.time.Timestamp { ns: 123450000 }
+    assert rfc3339_utc_z(t6) == "1970-01-01T00:00:00.123450Z"
+    let t9 = std.time.Timestamp { ns: 123456789 }
+    assert rfc3339_utc_z(t9) == "1970-01-01T00:00:00.123456789Z"
+    assert rfc3339_plus_offset(t9) == "1970-01-01T00:00:00.123456789+00:00"
+}
+
+test "rfc3339 parsing and utc day keys" {
+    assert parse_rfc3339_ns("1970-01-01T00:00:00Z") is .Some(0)
+    assert t_ns("2026-12-28T10:00:00+01:00") == t_ns("2026-12-28T09:00:00Z")
+    let cross = t_ns("2026-12-28T23:30:00-02:00")
+    assert utc_day_key(cross) == "2026-12-29"
+    assert parse_rfc3339_ns("not a date") is .None
+}
+
+// ---------------- presets ----------------
+
+test "provider preset catalogue shape" {
+    let ps = builtin_provider_presets()
+    assert ps.len() == 8
+    assert ps[0].id == "anthropic"
+    assert ps[1].id == "openai"
+    assert ps[2].id == "openrouter"
+    assert ps[3].id == "deepseek"
+    assert ps[4].id == "moonshot"
+    assert ps[5].id == "ollama"
+    assert ps[6].id == "vllm"
+    assert ps[7].id == "llama_cpp"
+    loop (i: u64 = 0) {
+        if i >= ps.len() { break }
+        let p = ps[i]
+        assert p.protocols.len() > 0
+        assert p.name.len() > 0
+        assert p.default_model.len() > 0
+        assert p.api_key_env.len() > 0
+        assert p.docs_url.starts_with("https://")
+        let loopback = p.base_url.starts_with("http://127.0.0.1:") || p.base_url.starts_with("http://localhost:")
+        assert p.local_only == loopback
+        if !loopback { assert p.base_url.starts_with("https://") }
+        continue(i + 1)
+    }
+    let js = presets_json()
+    assert js.starts_with("[\n  {\n    \"id\": \"anthropic\",\n    \"name\": \"Anthropic\",\n    \"protocols\": [\n      \"anthropic_messages\"\n    ],")
+    assert js.contains("\"defaultModel\": \"claude-sonnet-4-5\"")
+    assert js.contains("\"localOnly\": true")
+    assert js.ends_with("\"notes\": \"Loopback llama-server; model name is whatever the server was started with.\"\n  }\n]")
+}
+
+// ---------------- failover ----------------
+
+test "failover default policy serialization" {
+    let expected = "{\n  \"schemaVersion\": 1,\n  \"enabled\": true,\n  \"chain\": [],\n  \"retryOnStatuses\": [\n    429,\n    500,\n    502,\n    503,\n    504\n  ],\n  \"maxAttempts\": 3\n}"
+    assert default_policy_json() == expected
+    let p = default_policy()
+    assert validate_policy(p) is .Ok(_)
+    let loaded = policy_json_from_text(.None)
+    if loaded is .Ok(txt) {
+        assert txt == expected
+    } else {
+        assert false
+    }
+}
+
+test "failover validation reports every error in order" {
+    let chain: Vec<FailoverTarget> = Vec.new<FailoverTarget>()
+    chain.push(FailoverTarget { provider: "openrouter".clone(), model: "m1".clone(), credential_account: .None })
+    chain.push(FailoverTarget { provider: "OpenRouter".clone(), model: " M1 ".clone(), credential_account: .Some("".clone()) })
+    chain.push(FailoverTarget { provider: "  ".clone(), model: "bad\u{7}m".clone(), credential_account: .None })
+    let statuses: Vec<u16> = Vec.new<u16>()
+    statuses.push(42u16)
+    statuses.push(429u16)
+    statuses.push(600u16)
+    let p = FailoverPolicy {
+        schema_version: 2u8,
+        enabled: true,
+        chain: chain,
+        retry_on_statuses: statuses,
+        max_attempts: 0u8,
+    }
+    let res = validate_policy(p)
+    if res is .Err(e) {
+        assert e == "schemaVersion must be 1; maxAttempts must be between 1 and 8; retry status 42 is outside 100-599; retry status 600 is outside 100-599; credentialAccount must not be empty; chain target 1 duplicates provider/model OpenRouter; provider must not be empty; model must not contain control characters"
+    } else {
+        assert false
+    }
+}
+
+test "failover parsing defaults and round trips" {
+    let p = match parse_policy("{}") {
+        .Ok(x) => x,
+        .Err(_) => default_policy(),
+    }
+    assert p.schema_version == 1u8
+    assert p.enabled == true
+    assert p.chain.len() == 0
+    assert p.retry_on_statuses.len() == 5
+    assert p.max_attempts == 3u8
+
+    let text = "{\"schemaVersion\":1,\"enabled\":false,\"chain\":[{\"provider\":\"openrouter\",\"model\":\"anthropic/claude-sonnet-4.5\",\"credentialAccount\":\"key-1\"},{\"provider\":\"deepseek\",\"model\":\"deepseek-chat\",\"credentialAccount\":null,\"extra\":1}],\"retryOnStatuses\":[429,503],\"maxAttempts\":2,\"unknown\":true}"
+    let p2 = match parse_policy(text) {
+        .Ok(x) => x,
+        .Err(_) => default_policy(),
+    }
+    assert p2.enabled == false
+    assert p2.chain.len() == 2
+    assert p2.chain[0].credential_account is .Some("key-1")
+    assert p2.chain[1].credential_account is .None
+    assert p2.max_attempts == 2u8
+    let js = pretty(policy_to_j(p2))
+    assert js.contains("\"enabled\": false")
+    assert js.contains("\"credentialAccount\": \"key-1\"")
+    assert js.contains("\"credentialAccount\": null") == false
+    assert js.contains("\"retryOnStatuses\": [\n    429,\n    503\n  ]")
+    assert parse_policy("{\"chain\":[{\"provider\":\"x\"}]}") is .Err(_)
+    assert parse_policy("{\"schemaVersion\": \"1\"}") is .Err(_)
+    assert parse_policy("{ broken") is .Err(_)
+}
+
+test "failover chain and name limits" {
+    let chain: Vec<FailoverTarget> = Vec.new<FailoverTarget>()
+    loop (i: u64 = 0) {
+        if i >= 9 { break }
+        chain.push(FailoverTarget { provider: "p${i}".clone(), model: "m${i}".clone(), credential_account: .None })
+        continue(i + 1)
+    }
+    let p = FailoverPolicy {
+        schema_version: 1u8,
+        enabled: true,
+        chain: chain,
+        retry_on_statuses: default_retry_statuses(),
+        max_attempts: 8u8,
+    }
+    let res = validate_policy(p)
+    if res is .Err(e) {
+        assert e == "chain must contain at most 8 targets"
+    } else {
+        assert false
+    }
+    let long_name = t_long(129u64)
+    assert ex_char_count(long_name) == 129
+    let c2: Vec<FailoverTarget> = Vec.new<FailoverTarget>()
+    c2.push(FailoverTarget { provider: long_name.clone(), model: "m".clone(), credential_account: .None })
+    let p2 = FailoverPolicy {
+        schema_version: 1u8,
+        enabled: true,
+        chain: c2,
+        retry_on_statuses: default_retry_statuses(),
+        max_attempts: 1u8,
+    }
+    if validate_policy(p2) is .Err(e2) {
+        assert e2 == "provider exceeds 128 characters"
+    } else {
+        assert false
+    }
+}
+
+// ---------------- request log ----------------
+
+test "request log empty summary matches oracle" {
+    let expected = "{\n  \"total\": 0,\n  \"completed\": 0,\n  \"inProgress\": 0,\n  \"success\": 0,\n  \"failures\": 0,\n  \"successRatePercent\": null,\n  \"latencyP50Ms\": null,\n  \"latencyP95Ms\": null,\n  \"byRoute\": {},\n  \"byOutcome\": {}\n}"
+    assert empty_summary_json() == expected
+}
+
+test "request log mixed summary counts percentiles and buckets" {
+    let obs: Vec<TransportObservation> = Vec.new<TransportObservation>()
+    obs.push(t_obs("evt-0", 0, .Some(100), "headroom", "/v1/messages", true, .Some(200), .Some("success")))
+    obs.push(t_obs("evt-100", 100, .Some(300), "headroom", "/v1/messages", true, .Some(200), .Some("success")))
+    obs.push(t_obs("evt-200", 200, .Some(1200), "direct_openai", "/v1/responses", true, .Some(503), .Some("upstream_http_error")))
+    obs.push(t_obs("evt-300", 300, .None, "ingress", "/v1/unknown", false, .None, .None))
+    let s = summarize(obs)
+    assert s.total == 4
+    assert s.completed == 3
+    assert s.in_progress == 1
+    assert s.success == 2
+    assert s.failures == 1
+    assert s.has_rate
+    assert ex_format_f64(s.success_rate_percent) == "66.66666666666666"
+    assert s.has_p50 && s.latency_p50_ms == 200
+    assert s.has_p95 && s.latency_p95_ms == 1000
+    assert s.by_route.len() == 3
+    assert s.by_route[0].0 == "direct_openai" && s.by_route[0].1 == 1
+    assert s.by_route[1].0 == "headroom" && s.by_route[1].1 == 2
+    assert s.by_route[2].0 == "ingress" && s.by_route[2].1 == 1
+    assert s.by_outcome.len() == 2
+    assert s.by_outcome[0].0 == "success" && s.by_outcome[0].1 == 2
+    assert s.by_outcome[1].0 == "upstream_http_error" && s.by_outcome[1].1 == 1
+}
+
+test "request log completed without outcome counts as unknown failure" {
+    let obs: Vec<TransportObservation> = Vec.new<TransportObservation>()
+    obs.push(t_obs("evt-0", 0, .Some(5), "cache", "cache", false, .None, .None))
+    let s = summarize(obs)
+    assert s.success == 0
+    assert s.failures == 1
+    assert s.by_outcome.len() == 1
+    assert s.by_outcome[0].0 == "unknown" && s.by_outcome[0].1 == 1
+    let js = pretty(summary_to_j(s))
+    assert js.contains("\"successRatePercent\": 0.0")
+}
+
+test "request log csv escaping and exports" {
+    assert csv_escape("plain") == "plain"
+    assert csv_escape("a,b") == "\"a,b\""
+    assert csv_escape("a\"b") == "\"a\"\"b\""
+    assert csv_escape("a\nb") == "\"a\nb\""
+    assert csv_escape("a\rb") == "\"a\rb\""
+    let obs: Vec<TransportObservation> = Vec.new<TransportObservation>()
+    obs.push(t_obs("evt-1000", 1000, .Some(1500), "direct_anthropic", "/v1/messages,\"quoted\"", false, .Some(200), .Some("success")))
+    obs.push(t_obs("evt-2000", 2000, .None, "ingress", "pending", true, .None, .None))
+    let csv = export_csv(obs)
+    assert csv == "eventId,startedAtMs,completedAtMs,durationMs,route,requestClass,streaming,statusCode,outcome\nevt-1000,1000,1500,500,direct_anthropic,\"/v1/messages,\"\"quoted\"\"\",false,200,success\nevt-2000,2000,,,ingress,pending,true,,\n"
+    let jsonl = export_jsonl(obs)
+    assert jsonl == "{\"eventId\":\"evt-1000\",\"startedAtMs\":1000,\"completedAtMs\":1500,\"route\":\"direct_anthropic\",\"requestClass\":\"/v1/messages,\\\"quoted\\\"\",\"streaming\":false,\"statusCode\":200,\"terminalOutcome\":\"success\"}\n{\"eventId\":\"evt-2000\",\"startedAtMs\":2000,\"completedAtMs\":null,\"route\":\"ingress\",\"requestClass\":\"pending\",\"streaming\":true,\"statusCode\":null,\"terminalOutcome\":null}\n"
+}
+
+// ---------------- analytics / savings ledger / usage blocks ----------------
+
+test "analytics id and day key validation" {
+    assert safe_day_key("2026-12-28")
+    assert safe_day_key("0000-00-00")
+    assert !safe_day_key("2026-12-2")
+    assert !safe_day_key("2026-12-28x")
+    assert !safe_day_key("2026/12/28")
+    assert !safe_day_key("202a-12-28")
+    assert safe_event_id("evt-123")
+    assert safe_event_id("a")
+    assert !safe_event_id("")
+    assert !safe_event_id("Evt-1")
+    assert !safe_event_id("evt_1")
+    assert !safe_event_id("evt-1 ")
+}
+
+test "analytics event parsing" {
+    let text = "{\"schemaVersion\":1,\"id\":\"evt-1\",\"occurredAt\":\"2026-12-28T10:00:00+00:00\",\"kind\":\"savings\",\"label\":\"saved tokens\",\"confidence\":\"measured\",\"inputTokens\":1200,\"outputTokens\":300,\"savedTokens\":450,\"avoidedTokens\":0,\"requestCount\":2,\"latencyMs\":250,\"outcome\":\"ok\",\"source\":\"headroom\",\"extra\":\"ignored\"}"
+    let ev = match parse_event(text) {
+        .Ok(x) => x,
+        .Err(_) => t_event("bad", 0i64, 0u64, 0u64, 0u64),
+    }
+    assert ev.schema_version == 1u8
+    assert ev.id == "evt-1"
+    assert ev.kind == "savings"
+    assert ev.confidence == "measured"
+    assert ev.input_tokens == 1200
+    assert ev.latency_ms is .Some(250)
+    assert ev.outcome is .Some("ok")
+    assert ev.occurred_at_ns == t_ns("2026-12-28T10:00:00Z")
+    assert parse_event("{\"schemaVersion\":1}") is .Err(_)
+    assert parse_event("{\"schemaVersion\":1,\"id\":\"a\",\"occurredAt\":\"2026-12-28T10:00:00Z\",\"kind\":\"mystery\",\"label\":\"l\",\"confidence\":\"measured\",\"inputTokens\":0,\"outputTokens\":0,\"savedTokens\":0,\"avoidedTokens\":0,\"requestCount\":0,\"latencyMs\":null,\"outcome\":null,\"source\":\"s\"}") is .Err(_)
+    assert parse_event("{ broken") is .Err(_)
+}
+
+test "analytics csv and json exports" {
+    let base_ns: i64 = t_ns("2026-12-28T10:00:00Z")
+    let ev = AnalyticsEvent {
+        schema_version: 1u8,
+        id: "evt-1".clone(),
+        occurred_at_ns: base_ns,
+        kind: "savings".clone(),
+        label: "saved tokens".clone(),
+        confidence: "measured".clone(),
+        input_tokens: 1200u64,
+        output_tokens: 300u64,
+        saved_tokens: 450u64,
+        avoided_tokens: 0u64,
+        request_count: 2u64,
+        latency_ms: .Some(250u64),
+        outcome: .Some("ok".clone()),
+        source: "headroom".clone(),
+    }
+    let second = AnalyticsEvent {
+        schema_version: 1u8,
+        id: "evt-2".clone(),
+        occurred_at_ns: base_ns,
+        kind: "savings".clone(),
+        label: "saved, \"quoted\"\nline".clone(),
+        confidence: "measured".clone(),
+        input_tokens: 1200u64,
+        output_tokens: 300u64,
+        saved_tokens: 450u64,
+        avoided_tokens: 0u64,
+        request_count: 2u64,
+        latency_ms: .None,
+        outcome: .None,
+        source: "headroom".clone(),
+    }
+    let one: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    one.push(clone_event(ev))
+    let csv = events_csv(one)
+    assert csv.starts_with("id,occurredAt,kind,label,confidence,inputTokens,outputTokens,savedTokens,avoidedTokens,requestCount,latencyMs,outcome,source\n")
+    assert csv.contains("evt-1,2026-12-28T10:00:00+00:00,savings,saved tokens,measured,1200,300,450,0,2,250,ok,headroom\n")
+    assert events_csv(Vec.new<AnalyticsEvent>()) == "id,occurredAt,kind,label,confidence,inputTokens,outputTokens,savedTokens,avoidedTokens,requestCount,latencyMs,outcome,source\n"
+    assert events_json(Vec.new<AnalyticsEvent>()) == "[]"
+    let js = events_json(one)
+    assert js.starts_with("[\n  {\n    \"schemaVersion\": 1,\n    \"id\": \"evt-1\",\n    \"occurredAt\": \"2026-12-28T10:00:00Z\",\n    \"kind\": \"savings\",")
+    assert js.contains("\"latencyMs\": 250,\n    \"outcome\": \"ok\",\n    \"source\": \"headroom\"\n  }\n]")
+    let two: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    two.push(clone_event(ev))
+    two.push(clone_event(second))
+    let csv2 = events_csv(two)
+    assert csv2.contains("evt-2,2026-12-28T10:00:00+00:00,savings,\"saved, \"\"quoted\"\"\nline\",measured,1200,300,450,0,2,,,headroom\n")
+    let js2 = events_json(two)
+    assert js2.contains("\"label\": \"saved, \\\"quoted\\\"\\nline\"")
+    assert js2.contains("\"latencyMs\": null,\n    \"outcome\": null,")
+}
+
+test "usage alert settings parsing and validation" {
+    let def = match parse_settings("{}") {
+        .Ok(s) => s,
+        .Err(_) => default_settings(),
+    }
+    assert def.plan_limit_tokens is .None
+    assert def.threshold_percent == 80u8
+    let s = match parse_settings("{\"planLimitTokens\":50000,\"thresholdPercent\":75,\"x\":1}") {
+        .Ok(x) => x,
+        .Err(_) => default_settings(),
+    }
+    assert s.plan_limit_tokens is .Some(50000)
+    assert s.threshold_percent == 75u8
+    assert validate_settings(s) is .Ok(_)
+    let bad = UsageAlertSettings { plan_limit_tokens: .Some(0), threshold_percent: 0u8 }
+    if validate_settings(bad) is .Err(e) {
+        assert e == "thresholdPercent must be between 1 and 100; planLimitTokens must be greater than zero when set"
+    } else {
+        assert false
+    }
+    assert parse_settings("{\"thresholdPercent\":300}") is .Err(_)
+    assert parse_settings("{\"planLimitTokens\":null}") is .Ok(_)
+}
+
+test "usage blocks group events and mark active block" {
+    let base_ns: i64 = t_ns("2026-12-28T00:00:00Z")
+    let hour: i64 = 3600000000000
+    let evs: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    evs.push(t_event("e1", base_ns + hour, 100u64, 50u64, 1u64))
+    evs.push(t_event("e2", base_ns + 2i64 * hour, 200u64, 100u64, 2u64))
+    evs.push(t_event("e3", base_ns + 7i64 * hour, 400u64, 100u64, 1u64))
+    evs.push(t_event("e4", base_ns + 8i64 * hour, 300u64, 50u64, 0u64))
+    let now = base_ns + 9i64 * hour
+    let snap = build_snapshot(evs, now, default_settings())
+    assert snap.has_active
+    assert snap.recent_blocks.len() == 2
+    assert snap.recent_blocks[0].total_tokens == 450
+    assert snap.recent_blocks[0].request_count == 3
+    assert snap.recent_blocks[0].event_count == 2
+    assert !snap.recent_blocks[0].active
+    assert snap.recent_blocks[1].total_tokens == 850
+    assert snap.recent_blocks[1].request_count == 2
+    assert snap.recent_blocks[1].active
+    assert snap.active.start_ns == base_ns + 7i64 * hour
+    assert snap.active.end_ns == base_ns + 12i64 * hour
+    assert snap.plan_limit_tokens is .None
+    assert !snap.has_percent
+    assert snap.alert is .None
+    let js = snapshot_json(snap)
+    assert js.contains("\"generatedAt\": \"2026-12-28T09:00:00Z\"")
+    assert js.contains("\"planLimitTokens\": null")
+    assert js.contains("\"thresholdPercent\": 80")
+    assert js.contains("\"percentOfLimit\": null")
+    assert js.contains("\"alert\": null")
+    assert js.contains("\"start\": \"2026-12-28T07:00:00Z\"")
+    assert js.contains("\"end\": \"2026-12-28T12:00:00Z\"")
+    assert js.contains("\"active\": true")
+}
+
+test "usage blocks percent alert and recent cap" {
+    let base_ns: i64 = t_ns("2026-12-28T00:00:00Z")
+    let hour: i64 = 3600000000000
+    let evs: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    evs.push(t_event("e1", base_ns + 10i64 * hour, 800u64, 100u64, 1u64))
+    let now = base_ns + 11i64 * hour
+    let under = build_snapshot(evs, now, UsageAlertSettings { plan_limit_tokens: .Some(10000u64), threshold_percent: 80u8 })
+    assert under.has_percent
+    assert ex_format_f64(under.percent_of_limit) == "9.0"
+    assert under.alert is .None
+    let evs2: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    evs2.push(t_event("e1", base_ns + 10i64 * hour, 800u64, 100u64, 1u64))
+    let over = build_snapshot(evs2, now, UsageAlertSettings { plan_limit_tokens: .Some(1000u64), threshold_percent: 80u8 })
+    assert ex_format_f64(over.percent_of_limit) == "90.0"
+    assert over.alert is .Some("usage_threshold_reached")
+    let js = snapshot_json(over)
+    assert js.contains("\"percentOfLimit\": 90.0")
+    assert js.contains("\"alert\": \"usage_threshold_reached\"")
+
+    let many: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    loop (i: u64 = 0) {
+        if i >= 9 { break }
+        many.push(t_event("e${i}", base_ns + i.to_i64() * 6i64 * hour, 10u64, 10u64, 1u64))
+        continue(i + 1)
+    }
+    let capped = build_snapshot(many, base_ns + 50i64 * hour, default_settings())
+    assert capped.recent_blocks.len() == 6
+    assert capped.has_active
+    assert capped.active.start_ns == base_ns + 48i64 * hour
+
+    let empty: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    let z = build_snapshot(empty, base_ns + 3i64 * hour, UsageAlertSettings { plan_limit_tokens: .Some(10000u64), threshold_percent: 80u8 })
+    assert !z.has_active
+    assert z.recent_blocks.len() == 0
+    assert !z.has_percent
+    assert z.alert is .None
+    assert z.plan_limit_tokens is .Some(10000)
+}
+
+// ---------------- mcp registry ----------------
+
+test "mcp command basename and url host sanitize inputs" {
+    assert command_basename("/usr/bin/env node server.js") is .Some("env")
+    assert command_basename("  npx   -y some-mcp") is .Some("npx")
+    assert command_basename("node") is .Some("node")
+    assert command_basename("") is .None
+    assert command_basename("   ") is .None
+    assert command_basename("/") is .Some("/")
+    assert command_basename("/usr/bin/") is .Some("bin")
+    assert command_basename("..") is .Some("..")
+    assert command_basename("a/../b") is .Some("b")
+    assert command_basename("/usr/bin/node\u{a0}server.js") is .Some("node")
+    assert url_host("https://user:pw@host.example:8443/path?q=1") is .Some("host.example")
+    assert url_host("https://docs.example.com/sse?key=secret") is .Some("docs.example.com")
+    assert url_host("not a url") is .None
+    assert url_host("http://127.0.0.1:11434/v1") is .Some("127.0.0.1")
+    assert url_host("http:///x") is .Some("x")
+    assert url_host("https://[::1]:8080/x") is .Some("[::1]")
+    assert url_host("HTTPS://EXAMPLE.COM:443/path") is .Some("example.com")
+    assert url_host("http://host:99999/") is .None
+    assert url_host("http://host:abc/") is .None
+    assert is_managed_name("ai-switchboard-repo-memory")
+    assert is_managed_name("HEADROOM-bridge")
+    assert !is_managed_name("remote-docs")
+}
+
+test "mcp entry redacts command arguments and url paths" {
+    let parsed = parse("{\"type\": \"sse\", \"url\": \"https://user:pass@docs.example.com/sse?key=secret\", \"args\": [\"--token\", \"secret\"]}")
+    let v = match parsed {
+        .Ok(x) => x,
+        .Err(_) => J.Null,
+    }
+    let entry = entry_from_object("claude_code", "remote-docs", v, "/home/u/.claude.json")
+    if entry is .Some(e) {
+        assert e.client == "claude_code"
+        assert e.name == "remote-docs"
+        assert e.transport == "sse"
+        assert e.command is .None
+        assert e.url_host is .Some("docs.example.com")
+        assert e.source_path == "/home/u/.claude.json"
+        assert !e.managed_by_switchboard
+    } else {
+        assert false
+    }
+    let parsed2 = parse("{\"command\": \"/usr/local/bin/node\", \"args\": [\"server.js\", \"--token\", \"secret\"]}")
+    let v2 = match parsed2 {
+        .Ok(x) => x,
+        .Err(_) => J.Null,
+    }
+    let e2 = entry_from_object("claude_code", "repo-memory", v2, "/src")
+    if e2 is .Some(item) {
+        assert item.transport == "stdio"
+        assert item.command is .Some("node")
+        assert item.url_host is .None
+        assert item.managed_by_switchboard
+    } else {
+        assert false
+    }
+    let e3 = entry_from_object("claude_code", "empty", .Obj(Vec.new<JField>()), "/src")
+    assert e3 is .None
+}
+
+test "codex toml mcp server parser" {
+    let content = "model = \"gpt-5-codex\"\n\n[mcp_servers.repo-memory]\ncommand = \"/opt/homebrew/bin/node\"\nargs = [\"server.js\"]\nurl = \"https://ignored.example.com\"\n\n[mcp_servers.repo-memory.env]\nTOKEN = \"super-secret\"\n\n[mcp_servers.docs_remote]\nurl = \"https://mcp.example.org/v1\"\n\n[profiles.fast]\nmodel = \"gpt-5-mini\"\n"
+    let servers = parse_codex_mcp_servers(content)
+    assert servers.len() == 2
+    assert servers[0].name == "repo-memory"
+    assert servers[0].command is .Some("node")
+    assert servers[0].host is .Some("ignored.example.com")
+    assert servers[1].name == "docs_remote"
+    assert servers[1].command is .None
+    assert servers[1].host is .Some("mcp.example.org")
+}
+
+// ---------------- skills ----------------
+
+test "skills inventory sources and name helpers" {
+    let sources = skill_sources()
+    assert sources.len() == 6
+    assert sources[0].client == "claude_code" && sources[0].kind == "skill"
+    assert sources[1].kind == "command"
+    assert sources[2].kind == "agent"
+    assert sources[3].client == "codex" && sources[3].kind == "prompt"
+    assert sources[4].client == "opencode" && sources[4].kind == "command"
+    assert sources[5].kind == "skill"
+    assert sources[4].parts.len() == 3
+    assert take_chars("ab😀cd", 3u64) == "ab😀"
+    assert take_chars("😀😀", 1u64) == "😀"
+    assert take_chars("short", 128u64) == "short"
+    assert skill_ext("review.md") is .Some("md")
+    assert skill_ext("a.b.MD") is .Some("MD")
+    assert skill_ext("noext") is .None
+    assert skill_ext(".hidden") is .None
+    assert skill_file_stem("review.md") is .Some("review")
+    assert skill_file_stem("a.b.md") is .Some("a.b")
+    assert skill_file_stem("noext") is .Some("noext")
+    assert skill_file_stem(".hidden") is .Some(".hidden")
+}
+
+// ---------------- footprint ----------------
+
+test "footprint static layout matches Linux target" {
+    let specs = sidecar_specs()
+    assert specs.len() == 11
+    assert specs[0].id == "gemini_cli" && specs[0].name == "Gemini CLI"
+    assert specs[2].id == "cursor"
+    assert specs[9].id == "windsurf"
+    assert specs[10].id == "zed_ai"
+    assert sidecar_dir("cursor") == "/.config/Cursor"
+    assert sidecar_dir("windsurf") == "/.config/Windsurf"
+    assert sidecar_dir("gemini_cli") == "/.gemini"
+    assert sidecar_dir("amazon_q") == "/.aws/amazonq"
+    assert SHELL_FILES_6[0] == ".zprofile"
+    assert SHELL_FILES_6[5] == ".bashrc"
+}
+
+test "cli arg helpers" {
+    let a: Vec<str> = Vec.new<str>()
+    a.push("--print-provider-presets".clone())
+    a.push("--export-request-log".clone())
+    a.push("json".clone())
+    assert has_arg(a, "--print-provider-presets")
+    assert !has_arg(a, "--print-mcp-registry")
+    assert arg_index(a, "--export-request-log") == 1
+    assert arg_index(a, "--nope") == std.u64.MAX
+}
+
+test "ascii lower and control char helpers" {
+    assert ex_ascii_lower("AbC-123") == "abc-123"
+    assert ex_ascii_lower("ÉA zZ") == "Éa zz"
+    assert has_control_char("bad\u{7}x")
+    assert has_control_char("\u{1f}")
+    assert has_control_char("\u{7f}")
+    assert !has_control_char("normal text é 中")
+    assert ex_char_count("a😀b") == 3
+    assert ex_char_count("压缩引擎") == 4
+    assert joinp("/a", "b") == "/a/b"
+    assert joinp("/a/", "b") == "/a/b"
+}

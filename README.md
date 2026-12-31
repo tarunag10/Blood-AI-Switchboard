@@ -327,6 +327,34 @@ Clean Rust build artifacts when needed:
 cargo clean --manifest-path src-tauri/Cargo.toml
 ```
 
+## Blood implementation (`blood/`)
+
+`blood/` is a Blood-language (Anomaly, `blood 0.0.28`) implementation of AI
+Switchboard's portable core and headless CLI surfaces, built with byte-for-byte
+parity against the Rust/Node reference implementations:
+
+- SB-Compress prompt-compression engine (`compress`)
+- harness status, router endpoint plan, workbench session serialize
+- repo-intelligence CLI (`repo-intelligence`, `harness session`, `router`, `optimize`)
+- desktop headless export flags (`--print-provider-presets`, `--print-provider-failover`,
+  `--print-request-log-summary`, `--export-request-log`, `--export-savings-ledger`,
+  `--print-usage-blocks`, `--print-mcp-registry`, `--print-skills-inventory`,
+  `--print-managed-footprint`, `--uninstall-dry-run`)
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC=$(command -v clang)   # Clang 16+ is required for native tests/builds
+cd blood
+blood test          # 98 tests
+blood build         # -> blood/switchboard
+python3 parity/difftest.py && python3 parity/diff_test.py \
+  && python3 parity/repo_intel_difftest.py && python3 parity/exports_diff_test.py
+```
+
+See `blood/README.md` for parity evidence, dependencies (`regex`) and the
+candid list of what is not ported yet (Tauri desktop UI/shell, `--mcp-serve`,
+and the remaining `src-tauri` app logic).
+
 ## Repository Map
 
 ```text

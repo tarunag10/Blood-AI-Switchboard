@@ -1,0 +1,661 @@
+namespace switchboard
+
+pub struct Binding {
+    pub local: str,
+    pub imported: Option<str>,
+    pub specifier: str,
+}
+
+pub fn rx_opt(pat: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+const R_IMPORT_JS: Option<regex.Matcher> = rx_opt("\\bimport\\s+(?:type\\s+)?(?:[^\"']+\\s+from\\s+)?[\"']([^\"']+)[\"']")
+const R_EXPORT_JS: Option<regex.Matcher> = rx_opt("\\bexport\\s+(?:type\\s+)?[^\"']+\\s+from\\s+[\"']([^\"']+)[\"']")
+const R_REQUIRE_JS: Option<regex.Matcher> = rx_opt("\\brequire\\(\\s*[\"']([^\"']+)[\"']\\s*\\)")
+const R_RS_MOD: Option<regex.Matcher> = rx_opt("^mod\\s+([A-Za-z0-9_]+)\\s*;")
+const R_RS_USE: Option<regex.Matcher> = rx_opt("^use\\s+crate::([A-Za-z0-9_:]+)")
+const R_WS_IMPORT: Option<regex.Matcher> = rx_opt("\\s+import\\s+")
+const R_SHELL_SCRIPT: Option<regex.Matcher> = rx_opt("(?:^|[\\s;&|()])(?:(?:bash|zsh|sh)\\s+)?((?:\\.{1,2}\\/|scripts\\/|bin\\/|tools\\/)[A-Za-z0-9_./-]+\\.sh)\\b")
+const R_CSS_IMPORT: Option<regex.Matcher> = rx_opt("@import\\s+(?:url\\(\\s*)?[\"']?([^\"')\\s;]+)[\"']?\\s*\\)?")
+const R_CSS_URL: Option<regex.Matcher> = rx_opt("\\burl\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
+const R_HTML_SCRIPT: Option<regex.Matcher> = rx_opt("(?i)<script\\b[^>]*\\bsrc=[\"']([^\"']+)[\"'][^>]*>")
+const R_HTML_LINK: Option<regex.Matcher> = rx_opt("(?i)<link\\b[^>]*\\bhref=[\"']([^\"']+)[\"'][^>]*>")
+const R_HTML_IMG: Option<regex.Matcher> = rx_opt("(?i)<img\\b[^>]*\\bsrc=[\"']([^\"']+)[\"'][^>]*>")
+const R_ASSET_URL: Option<regex.Matcher> = rx_opt("(?i)^(?:https?:|data:|mailto:|tel:|#)")
+const R_PKG_RUN: Option<regex.Matcher> = rx_opt("\\b(?:npm|pnpm|yarn|bun)\\s+(?:run\\s+)?([A-Za-z0-9:_-]+)")
+const R_IMPORT_BIND: Option<regex.Matcher> = rx_opt("\\bimport\\s+(.+?)\\s+from\\s+[\"']([^\"']+)[\"']")
+const R_NS_AS: Option<regex.Matcher> = rx_opt("^\\*\\s+as\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+const R_BRACES: Option<regex.Matcher> = rx_opt("\\{([^}]*)\\}")
+const R_PY_FROM: Option<regex.Matcher> = rx_opt("^from\\s+([^\\s]+)\\s+import\\s+(.+)$")
+const R_RS_USE_BIND: Option<regex.Matcher> = rx_opt("^use\\s+(?:crate::)([^;]+);")
+
+pub fn cap_text(c: regex.Captures, hay: str, idx: u64) -> Option<str> {
+    if c.get(idx) is .Some(sp) {
+        if sp.hi >= sp.lo && sp.hi <= hay.len() {
+            return .Some("${hay[sp.lo..sp.hi]}")
+        }
+    }
+    .None
+}
+
+pub fn all_caps(m_opt: Option<regex.Matcher>, hay: str) -> Vec<regex.Captures> {
+    if m_opt is .Some(m) {
+        return m.captures_all(hay)
+    }
+    Vec.new<regex.Captures>()
+}
+
+pub fn first_caps(m_opt: Option<regex.Matcher>, hay: str) -> Option<regex.Captures> {
+    if m_opt is .Some(m) {
+        return m.captures(hay)
+    }
+    .None
+}
+
+pub fn rx_test(m_opt: Option<regex.Matcher>, hay: str) -> bool {
+    if m_opt is .Some(m) {
+        return m.captures(hay) is .Some(_)
+    }
+    false
+}
+
+pub fn split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || s.byte(i) == sep {
+            out.push("${s[start..i]}")
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn join_strs(parts: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(parts[i])
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn split_lines_crlf(content: str) -> Vec<str> {
+    return split_lines(content)
+}
+
+pub fn split_first_hash(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 35u8 { return "${s[0..i]}" }
+        i = i + 1
+    }
+    s.clone()
+}
+
+pub fn split_ws_import(s: str) -> Option<str> {
+    if first_caps(R_WS_IMPORT, s) is .Some(c) {
+        if c.get(0) is .Some(sp) {
+            return .Some("${s[0..sp.lo]}")
+        }
+    }
+    .None
+}
+
+pub fn python_import_specifiers(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let trimmed = trim_ws(split_first_hash(line))
+    if trimmed.len() == 0 { return out }
+    if trimmed.starts_with("import ") {
+        let rest = "${trimmed[7..trimmed.len()]}"
+        let names = split_char(rest, 44u8)
+        let i: u64 = 0
+        while i < names.len() {
+            let part = trim_ws(names[i])
+            let toks = split_ws_tokens(part)
+            if toks.len() > 0 && toks[0].len() > 0 {
+                let replaced = toks[0].replace(".", "/")
+                out.push("py:${replaced}")
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if trimmed.starts_with("from ") {
+        let rest = "${trimmed[5..trimmed.len()]}"
+        if split_ws_import(rest) is .Some(module) {
+            if module.len() > 0 && module != rest {
+                let dots: u64 = 0
+                while dots < module.len() && module.byte(dots) == 46u8 { dots = dots + 1 }
+                let mp = "${module[dots..module.len()]}"
+                let module_path = mp.replace(".", "/")
+                out.push("py:${module[0..dots]}${module_path}")
+            }
+        }
+        return out
+    }
+    out
+}
+
+pub fn extract_shell_script_specifiers(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let lines = split_lines(content)
+    let i: u64 = 0
+    while i < lines.len() {
+        let command = split_first_hash(lines[i])
+        let caps = all_caps(R_SHELL_SCRIPT, command)
+        let j: u64 = 0
+        while j < caps.len() {
+            if cap_text(caps[j], command, 1) is .Some(raw) {
+                let script_path = trim_ws(raw)
+                if script_path.len() > 0 {
+                    let spec = if script_path.starts_with(".") { script_path } else { "repo:${script_path}" }
+                    if !out.contains(spec) { out.push(move spec) }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn normalize_asset_specifier(raw: str) -> Option<str> {
+    let spec = trim_ws(raw)
+    if spec.len() == 0 { return .None }
+    if rx_test(R_ASSET_URL, spec) { return .None }
+    if spec.starts_with("/") {
+        return .Some("repo:${spec[1..spec.len()]}")
+    }
+    .Some(spec)
+}
+
+pub fn extract_css_asset_specifiers(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let pats = [R_CSS_IMPORT, R_CSS_URL]
+    let pi: u64 = 0
+    while pi < pats.len() {
+        let caps = all_caps(pats[pi], content)
+        let j: u64 = 0
+        while j < caps.len() {
+            if cap_text(caps[j], content, 1) is .Some(raw) {
+                if normalize_asset_specifier(raw) is .Some(spec) {
+                    if !out.contains(spec) { out.push(move spec) }
+                }
+            }
+            j = j + 1
+        }
+        pi = pi + 1
+    }
+    out
+}
+
+pub fn extract_html_asset_specifiers(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let pats = [R_HTML_SCRIPT, R_HTML_LINK, R_HTML_IMG]
+    let pi: u64 = 0
+    while pi < pats.len() {
+        let caps = all_caps(pats[pi], content)
+        let j: u64 = 0
+        while j < caps.len() {
+            if cap_text(caps[j], content, 1) is .Some(raw) {
+                if normalize_asset_specifier(raw) is .Some(spec) {
+                    if !out.contains(spec) { out.push(move spec) }
+                }
+            }
+            j = j + 1
+        }
+        pi = pi + 1
+    }
+    out
+}
+
+pub fn extract_import_specifiers(content: str, language: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if language == "TypeScript" || language == "JavaScript" || language == "React" {
+        let pats = [R_IMPORT_JS, R_EXPORT_JS, R_REQUIRE_JS]
+        let pi: u64 = 0
+        while pi < pats.len() {
+            let caps = all_caps(pats[pi], content)
+            let j: u64 = 0
+            while j < caps.len() {
+                if cap_text(caps[j], content, 1) is .Some(s) {
+                    if s.len() > 0 { out.push(s) }
+                }
+                j = j + 1
+            }
+            pi = pi + 1
+        }
+    }
+    if language == "Rust" {
+        let lines = split_lines(content)
+        let i: u64 = 0
+        while i < lines.len() {
+            let trimmed = trim_ws(lines[i])
+            if first_caps(R_RS_MOD, trimmed) is .Some(c) {
+                if cap_text(c, trimmed, 1) is .Some(m) {
+                    if m.len() > 0 { out.push("./${m}") }
+                }
+            }
+            if first_caps(R_RS_USE, trimmed) is .Some(c) {
+                if cap_text(c, trimmed, 1) is .Some(m) {
+                    if m.len() > 0 { out.push("crate:${m}") }
+                }
+            }
+            i = i + 1
+        }
+    }
+    if language == "Python" {
+        let lines = split_lines(content)
+        let i: u64 = 0
+        while i < lines.len() {
+            let specs = python_import_specifiers(trim_ws(lines[i]))
+            for sp in move specs {
+                out.push(sp)
+            }
+            i = i + 1
+        }
+    }
+    if language == "Shell" {
+        let specs = extract_shell_script_specifiers(content)
+        for sp in move specs { out.push(sp) }
+    }
+    if language == "CSS" {
+        let specs = extract_css_asset_specifiers(content)
+        for sp in move specs { out.push(sp) }
+    }
+    if language == "HTML" {
+        let specs = extract_html_asset_specifiers(content)
+        for sp in move specs { out.push(sp) }
+    }
+    out
+}
+
+pub fn replace_crlf_space(content: str) -> str {
+    let n = content.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let b = content.byte(i)
+        if b == 13u8 || b == 10u8 { out.push_byte(32u8) } else { out.push_byte(b) }
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn split_ws_as(s: str) -> Vec<str> {
+    // split on /\s+as\s+/
+    let out: Vec<str> = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let j = find_ws_as(s, i)
+        if j is .Some(a) {
+            let (lo, hi) = a
+            out.push("${s[start..lo]}")
+            start = hi
+            i = hi
+        } else {
+            break
+        }
+    }
+    out.push("${s[start..n]}")
+    out
+}
+
+pub fn find_ws_as(s: str, from: u64) -> Option<(u64, u64)> {
+    // find first match of \s+as\s+ at or after from
+    let n = s.len()
+    let i: u64 = from
+    while i < n {
+        if is_js_space(s.byte(i)) {
+            let k: u64 = i
+            while k < n && is_js_space(s.byte(k)) { k = k + 1 }
+            if k + 2 <= n && s.byte(k) == 97u8 && s.byte(k + 1) == 115u8 && k + 2 < n && is_js_space(s.byte(k + 2)) {
+                let m: u64 = k + 2
+                while m < n && is_js_space(s.byte(m)) { m = m + 1 }
+                return .Some((i, m))
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_js_space(s.byte(i)) { i = i + 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_js_space(s.byte(i)) { i = i + 1 }
+        out.push("${s[start..i]}")
+    }
+    out
+}
+
+pub fn extract_static_import_bindings(content: str, language: str) -> Vec<Binding> {
+    let bindings: Vec<Binding> = Vec.new<Binding>()
+    if language == "TypeScript" || language == "JavaScript" || language == "React" {
+        let joined = replace_crlf_space(content)
+        let caps = all_caps(R_IMPORT_BIND, joined)
+        let mi: u64 = 0
+        while mi < caps.len() {
+            let c = caps[mi]
+            if cap_text(c, joined, 1) is .Some(clause_raw) {
+                let specifier = match cap_text(c, joined, 2) { .Some(x) => x, .None => "" }
+                let clause = trim_ws(clause_raw)
+                if first_caps(R_NS_AS, clause) is .Some(ns) {
+                    if cap_text(ns, clause, 1) is .Some(local) {
+                        bindings.push(Binding { local: local, imported: .None, specifier: specifier.clone() })
+                    }
+                }
+                let named = if first_caps(R_BRACES, clause) is .Some(bc) {
+                    match cap_text(bc, clause, 1) { .Some(x) => x, .None => "" }
+                } else { "" }
+                let items = split_char(named, 44u8)
+                let ii: u64 = 0
+                while ii < items.len() {
+                    let item = items[ii]
+                    let parts = split_ws_as(trim_ws(item))
+                    let p0 = if parts.len() > 0 { parts[0].clone() } else { "" }
+                    if p0.len() > 0 {
+                        let local = if parts.len() > 1 { parts[1].clone() } else { p0.clone() }
+                        bindings.push(Binding { local: local, imported: .Some(p0), specifier: specifier.clone() })
+                    }
+                    ii = ii + 1
+                }
+                let default_raw = split_char(clause, 44u8)
+                let default_part = if default_raw.len() > 0 { trim_ws(default_raw[0]) } else { "" }
+                if default_part.len() > 0 && !default_part.starts_with("{") && !default_part.starts_with("*") {
+                    bindings.push(Binding { local: default_part, imported: .Some("default".clone()), specifier: specifier.clone() })
+                }
+            }
+            mi = mi + 1
+        }
+    }
+    if language == "Python" {
+        let lines = split_lines(content)
+        let li: u64 = 0
+        while li < lines.len() {
+            let line = trim_ws(split_first_hash(lines[li]))
+            if first_caps(R_PY_FROM, line) is .Some(c) {
+                if cap_text(c, line, 1) is .Some(module) {
+                    if cap_text(c, line, 2) is .Some(imports) {
+                        let items = split_char(imports, 44u8)
+                        let ii: u64 = 0
+                        while ii < items.len() {
+                            let parts = split_ws_as(trim_ws(items[ii]))
+                            if parts.len() > 0 && parts[0].len() > 0 {
+                                let local = if parts.len() > 1 { parts[1].clone() } else { parts[0].clone() }
+                                let imported: Option<str> = if parts[0] == "*" { .None } else { .Some(parts[0].clone()) }
+                                bindings.push(Binding { local: local, imported: imported, specifier: "py:${module.clone()}" })
+                            }
+                            ii = ii + 1
+                        }
+                    }
+                }
+            }
+            li = li + 1
+        }
+    }
+    if language == "Rust" {
+        let lines = split_lines(content)
+        let li: u64 = 0
+        while li < lines.len() {
+            let t = trim_ws(lines[li])
+            if first_caps(R_RS_USE_BIND, t) is .Some(c) {
+                if cap_text(c, t, 1) is .Some(pv_raw) {
+                    let path_value = trim_ws(pv_raw)
+                    if path_value.contains("::{") {
+                        let parts0 = split_first_sub(path_value, "::{")
+                        if parts0 is .Some(pair) {
+                            let module = pair.0
+                            let member_list = pair.1
+                            let trimmed_list = trim_end_ws(replace_suffix_brace(member_list))
+                            let items = split_char(trimmed_list, 44u8)
+                            let ii: u64 = 0
+                            while ii < items.len() {
+                                let parts = split_ws_as(trim_ws(items[ii]))
+                                if parts.len() > 0 && parts[0].len() > 0 {
+                                    let local = if parts.len() > 1 { parts[1].clone() } else { parts[0].clone() }
+                                    let imported: Option<str> = if parts[0] == "*" { .None } else { .Some(parts[0].clone()) }
+                                    bindings.push(Binding { local: local, imported: imported, specifier: "crate:${module.clone()}" })
+                                }
+                                ii = ii + 1
+                            }
+                        }
+                    } else {
+                        let parts = split_str(path_value, "::")
+                        if parts.len() > 0 {
+                            let member = trim_ws(parts[parts.len() - 1])
+                            let names = split_ws_as(member)
+                            if parts.len() > 1 && names.len() > 0 && names[0].len() > 0 {
+                                let local = if names.len() > 1 { names[1].clone() } else { names[0].clone() }
+                                let prefix = parts.slice(0, parts.len() - 1)
+                                bindings.push(Binding { local: local, imported: .Some(names[0].clone()), specifier: "crate:${join_strs(prefix, "::")}" })
+                            }
+                        }
+                    }
+                }
+            }
+            li = li + 1
+        }
+    }
+    bindings
+}
+
+pub fn split_str(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = s.len()
+    let sl = sep.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + sl <= n {
+        if s.is_char_boundary(i) && s.is_char_boundary(i + sl) && s[i..i + sl] == sep {
+            out.push("${s[start..i]}")
+            start = i + sl
+            i = i + sl
+        } else {
+            i = i + 1
+        }
+    }
+    out.push("${s[start..n]}")
+    out
+}
+
+pub fn split_first_sub(s: str, sep: str) -> Option<(str, str)> {
+    let n = s.len()
+    let sl = sep.len()
+    let i: u64 = 0
+    while i + sl <= n {
+        if s.is_char_boundary(i) && s.is_char_boundary(i + sl) && s[i..i + sl] == sep {
+            return .Some(("${s[0..i]}", "${s[i + sl..n]}"))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn replace_suffix_brace(s: str) -> str {
+    // replace(/}\s*$/,"")
+    let end = trim_end_ws_len(s)
+    if end > 0 && s.byte(end - 1) == 125u8 {
+        return "${s[0..end - 1]}"
+    }
+    s.clone()
+}
+
+pub fn trim_end_ws_len(s: str) -> u64 {
+    let end = s.len()
+    while end > 0 {
+        if is_js_space(s.byte(end - 1)) { end = end - 1 } else { break }
+    }
+    end
+}
+
+pub fn extract_package_run_specifiers(command: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let caps = all_caps(R_PKG_RUN, command)
+    let i: u64 = 0
+    while i < caps.len() {
+        if cap_text(caps[i], command, 1) is .Some(name) {
+            let skip = name == "run" || name == "exec" || name == "x" || name == "dlx" || name == "install"
+            if !skip && !out.contains(name) { out.push(name) }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn package_name_from_specifier(specifier: str) -> Option<str> {
+    if specifier.len() == 0 || specifier.starts_with(".") || specifier.starts_with("/") { return .None }
+    if specifier.starts_with("@") {
+        let parts = split_char(specifier, 47u8)
+        if parts.len() >= 2 && parts[0].len() > 0 && parts[1].len() > 0 {
+            return .Some("${parts[0]}/${parts[1]}")
+        }
+        return .None
+    }
+    let parts = split_char(specifier, 47u8)
+    if parts.len() > 0 && parts[0].len() > 0 { return .Some(parts[0].clone()) }
+    .None
+}
+
+pub fn normalize_repo_path(file_path: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    let raw = split_char(file_path, 47u8)
+    let i: u64 = 0
+    while i < raw.len() {
+        let part = raw[i].clone()
+        if part.len() > 0 && part != "." {
+            if part == ".." {
+                if parts.len() > 0 {
+                    try { let _ = parts.pop()? } catch { std.NotFound { .. } => () }
+                }
+            } else {
+                parts.push(part)
+            }
+        }
+        i = i + 1
+    }
+    join_strs(parts.view_of(), "/")
+}
+
+pub fn crate_source_root(from_path: str) -> str {
+    let parts = split_char(from_path, 47u8)
+    let idx: i64 = -1i64
+    let found = idx
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == "src" { found = i.to_i64() }
+        i = i + 1
+    }
+    if found >= 0 {
+        return join_strs(parts.slice(0, (found + 1).to_u64()).view_of(), "/")
+    }
+    "src"
+}
+
+pub fn python_package_root(from_path: str) -> str {
+    let parts = split_char(from_path, 47u8)
+    let found: i64 = -1i64
+    let f = found
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i]
+        if p == "src" || p == "app" || p == "apps" || p == "lib" || p == "server" || p == "backend" {
+            f = i.to_i64()
+        }
+        i = i + 1
+    }
+    if f >= 0 {
+        return join_strs(parts.slice(0, (f + 1).to_u64()).view_of(), "/")
+    }
+    ""
+}
+
+pub fn normalize_python_import_path(from_path: str, python_path: str) -> str {
+    let from_dir = dirname_of(from_path)
+    if python_path.starts_with(".") {
+        let dots: u64 = 0
+        while dots < python_path.len() && python_path.byte(dots) == 46u8 { dots = dots + 1 }
+        let module_path = "${python_path[dots..python_path.len()]}"
+        let rel = std.bytes.Bytes.new()
+        rel.push_str(from_dir)
+        let extra = if dots > 1 { dots - 1 } else { 0 }
+        let k: u64 = 0
+        while k < extra {
+            rel.push_str("/..")
+            k = k + 1
+        }
+        rel.push_str("/")
+        rel.push_str(module_path)
+        return normalize_repo_path(std.bytes.to_str(rel.view_of()) ?? "")
+    }
+    let root = python_package_root(from_path)
+    if root.len() > 0 {
+        return normalize_repo_path("${root}/${python_path}")
+    }
+    normalize_repo_path(python_path)
+}
+
+pub fn resolve_import_specifier(from_path: str, specifier: str, by_path: Map<str, u64>) -> Option<str> {
+    let from_dir = dirname_of(from_path)
+    let normalized: str = if specifier.starts_with("crate:") {
+        let tail0 = "${specifier[6..specifier.len()]}"
+        let tail = tail0.replace("::", "/")
+        normalize_repo_path("${crate_source_root(from_path)}/${tail}")
+    } else if specifier.starts_with("py:") {
+        normalize_python_import_path(from_path, "${specifier[3..specifier.len()]}")
+    } else if specifier.starts_with("repo:") {
+        normalize_repo_path("${specifier[5..specifier.len()]}")
+    } else {
+        normalize_repo_path("${from_dir}/${specifier}")
+    }
+    let crate_parent: str = if specifier.starts_with("crate:") {
+        let parts = split_char(normalized, 47u8)
+        if parts.len() > 1 { join_strs(parts.slice(0, parts.len() - 1).view_of(), "/") } else { "" }
+    } else { "" }
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(normalized.clone())
+    if crate_parent.len() > 0 { candidates.push(crate_parent.clone()) }
+    let exts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".sh", ".py", ".rs", ".css", ".html"]
+    let i: u64 = 0
+    while i < exts.len() {
+        candidates.push("${normalized}${exts[i]}")
+        i = i + 1
+    }
+    if crate_parent.len() > 0 {
+        candidates.push("${crate_parent}.rs")
+        candidates.push("${crate_parent}/mod.rs")
+    }
+    candidates.push("${normalized}.swift")
+    candidates.push("${normalized}/index.ts")
+    candidates.push("${normalized}/index.tsx")
+    candidates.push("${normalized}/index.js")
+    candidates.push("${normalized}/__init__.py")
+    candidates.push("${normalized}/mod.rs")
+    let c: u64 = 0
+    while c < candidates.len() {
+        if by_path.lookup(candidates[c].clone()) is .Some(_) {
+            return .Some(candidates[c].clone())
+        }
+        c = c + 1
+    }
+    .None
+}

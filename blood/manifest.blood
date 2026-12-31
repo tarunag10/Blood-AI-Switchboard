@@ -1,0 +1,495 @@
+namespace switchboard
+
+pub struct AgentProfile {
+    pub id: str,
+    pub label: str,
+    pub tool_kind: str,
+    pub default_pack_id: str,
+    pub guidance: str,
+}
+
+pub struct RecipeTemplate {
+    pub id: str,
+    pub label: str,
+    pub tools: Vec<str>,
+    pub pack_ids: Vec<str>,
+    pub instruction: str,
+}
+
+pub struct ApiQueryTemplate {
+    pub id: str,
+    pub description: str,
+    pub command: str,
+}
+
+pub fn agent_profiles() -> Vec<AgentProfile> {
+    let out: Vec<AgentProfile> = Vec.new<AgentProfile>()
+    out.push(AgentProfile { id: "claude".clone(), label: "Claude Code".clone(), tool_kind: "cli".clone(), default_pack_id: "implementation".clone(), guidance: "Paste before task in Claude Code when you want bounded repo context without re-scanning the whole tree.".clone() })
+    out.push(AgentProfile { id: "codex".clone(), label: "Codex".clone(), tool_kind: "cli".clone(), default_pack_id: "verification".clone(), guidance: "Paste before Codex verification or implementation work to avoid repeated broad repo discovery.".clone() })
+    out.push(AgentProfile { id: "gemini".clone(), label: "Gemini CLI".clone(), tool_kind: "cli".clone(), default_pack_id: "implementation".clone(), guidance: "Paste this before the task. Gemini CLI can use managed Switchboard routing when its connector is enabled.".clone() })
+    out.push(AgentProfile { id: "opencode".clone(), label: "OpenCode".clone(), tool_kind: "cli".clone(), default_pack_id: "implementation".clone(), guidance: "Paste this into the session as bounded repo context before editing.".clone() })
+    out.push(AgentProfile { id: "aider".clone(), label: "Aider".clone(), tool_kind: "cli".clone(), default_pack_id: "implementation".clone(), guidance: "Use this to choose files intentionally before adding them to an Aider chat.".clone() })
+    out.push(AgentProfile { id: "goose".clone(), label: "Goose".clone(), tool_kind: "cli".clone(), default_pack_id: "verification".clone(), guidance: "Use this for test, build, and release-check tasks with minimal context.".clone() })
+    out.push(AgentProfile { id: "cursor".clone(), label: "Cursor".clone(), tool_kind: "editor".clone(), default_pack_id: "handoff".clone(), guidance: "Paste into the editor assistant as read-only project context.".clone() })
+    out.push(AgentProfile { id: "continue".clone(), label: "Continue".clone(), tool_kind: "editor".clone(), default_pack_id: "handoff".clone(), guidance: "Paste into Continue chat as read-only context; do not auto-write config.".clone() })
+    out.push(AgentProfile { id: "grok".clone(), label: "Grok / xAI CLI".clone(), tool_kind: "chat".clone(), default_pack_id: "implementation".clone(), guidance: "Use this as compact task context where local CLI integration remains manual.".clone() })
+    out.push(AgentProfile { id: "qwen".clone(), label: "Qwen Code".clone(), tool_kind: "cli".clone(), default_pack_id: "implementation".clone(), guidance: "Paste into Qwen Code as bounded repo context; keep provider and account routing manual.".clone() })
+    out.push(AgentProfile { id: "amazonq".clone(), label: "Amazon Q Developer CLI".clone(), tool_kind: "cli".clone(), default_pack_id: "verification".clone(), guidance: "Paste verification packs for build, test, and AWS-adjacent repo questions without exposing account state.".clone() })
+    out.push(AgentProfile { id: "windsurf".clone(), label: "Windsurf".clone(), tool_kind: "editor".clone(), default_pack_id: "handoff".clone(), guidance: "Paste into Windsurf chat as read-only project context; managed editor settings routing is handled by the Switchboard connector.".clone() })
+    out.push(AgentProfile { id: "zed".clone(), label: "Zed AI".clone(), tool_kind: "editor".clone(), default_pack_id: "handoff".clone(), guidance: "Paste into Zed assistant as read-only context; managed assistant settings routing is handled by the Switchboard connector.".clone() })
+    out
+}
+
+pub fn find_profile(agent_id: str) -> Option<AgentProfile> {
+    let ps = agent_profiles()
+    let i: u64 = 0
+    while i < ps.len() {
+        if ps[i].id == agent_id { return .Some(ps[i].clone()) }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn primary_agent_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("claude".clone())
+    v.push("codex".clone())
+    v.push("gemini".clone())
+    v.push("opencode".clone())
+    v.push("windsurf".clone())
+    v.push("zed".clone())
+    v
+}
+
+pub fn api_query_templates() -> Vec<ApiQueryTemplate> {
+    let out: Vec<ApiQueryTemplate> = Vec.new<ApiQueryTemplate>()
+    out.push(ApiQueryTemplate { id: "repo_manifest".clone(), description: "Read the latest saved Repo Intelligence manifest.".clone(), command: "get_repo_manifest".clone() })
+    out.push(ApiQueryTemplate { id: "context_pack".clone(), description: "Read one bounded context pack from the latest saved index.".clone(), command: "get_repo_pack".clone() })
+    out.push(ApiQueryTemplate { id: "agent_handoff".clone(), description: "Read a bounded agent-specific handoff from the latest saved index.".clone(), command: "get_agent_handoff".clone() })
+    out.push(ApiQueryTemplate { id: "index_freshness".clone(), description: "Read index freshness and parser metadata without rescanning.".clone(), command: "get_index_freshness".clone() })
+    out.push(ApiQueryTemplate { id: "clear_repo_index".clone(), description: "Clear the saved Repo Intelligence index metadata.".clone(), command: "clear_repo_index".clone() })
+    out.push(ApiQueryTemplate { id: "symbol_search".clone(), description: "Search symbols in the latest saved index without rescanning.".clone(), command: "search_repo_intelligence_symbols".clone() })
+    out.push(ApiQueryTemplate { id: "dependents".clone(), description: "Find import and symbol edges related to a target path or symbol.".clone(), command: "get_repo_intelligence_dependents".clone() })
+    out
+}
+
+pub fn recipe_templates() -> Vec<RecipeTemplate> {
+    let out: Vec<RecipeTemplate> = Vec.new<RecipeTemplate>()
+    let t1: Vec<str> = Vec.new<str>()
+    let tools1 = ["Claude Code", "Gemini CLI", "OpenCode", "Aider", "Goose", "Qwen Code"]
+    let a: u64 = 0
+    while a < tools1.len() { t1.push(tools1[a].clone()); a = a + 1 }
+    let p1: Vec<str> = Vec.new<str>()
+    p1.push("implementation".clone())
+    out.push(RecipeTemplate { id: "cli_implementation".clone(), label: "CLI implementation handoff".clone(), tools: t1, pack_ids: p1, instruction: "Copy the implementation pack into the CLI agent before asking for feature or bug-fix work.".clone() })
+    let t2: Vec<str> = Vec.new<str>()
+    let tools2 = ["Codex", "Gemini CLI", "OpenCode", "Aider", "Goose", "Amazon Q Developer CLI"]
+    let b: u64 = 0
+    while b < tools2.len() { t2.push(tools2[b].clone()); b = b + 1 }
+    let p2: Vec<str> = Vec.new<str>()
+    p2.push("verification".clone())
+    out.push(RecipeTemplate { id: "cli_verification".clone(), label: "CLI verification handoff".clone(), tools: t2, pack_ids: p2, instruction: "Copy the verification pack into the CLI agent before asking for test, build, or release checks.".clone() })
+    let t3: Vec<str> = Vec.new<str>()
+    let tools3 = ["Cursor", "Continue", "Windsurf", "Zed AI"]
+    let c: u64 = 0
+    while c < tools3.len() { t3.push(tools3[c].clone()); c = c + 1 }
+    let p3: Vec<str> = Vec.new<str>()
+    p3.push("implementation".clone())
+    p3.push("handoff".clone())
+    out.push(RecipeTemplate { id: "editor_context".clone(), label: "Editor assistant context".clone(), tools: t3, pack_ids: p3, instruction: "Use these packs as read-only context in editor assistants; follow each connector readiness state before changing provider routing.".clone() })
+    out
+}
+
+pub fn gate_step_labels() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("Detect config surface".clone())
+    out.push("Show dry-run diff".clone())
+    out.push("Create backup".clone())
+    out.push("Apply with consent".clone())
+    out.push("Verify in Doctor".clone())
+    out.push("Rollback safely".clone())
+    out.push("Clean up in Off mode".clone())
+    out
+}
+
+pub fn gate_step_ids() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("detect".clone())
+    out.push("dryRunDiff".clone())
+    out.push("backup".clone())
+    out.push("apply".clone())
+    out.push("verify".clone())
+    out.push("rollback".clone())
+    out.push("offCleanup".clone())
+    out
+}
+
+pub fn gate_step_evidence() -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let e1: Vec<str> = Vec.new<str>()
+    e1.push("Read-only binary or app detection result.".clone())
+    e1.push("Detected config, settings, profile, or environment surface documented without writes.".clone())
+    out.push(e1)
+    let e2: Vec<str> = Vec.new<str>()
+    e2.push("User-visible dry-run diff artifact showing target, before/after local proxy/provider change, managed marker boundary, rollback preview, and confirmation phrase.".clone())
+    e2.push("No files, profiles, credentials, or account state changed by the preview.".clone())
+    out.push(e2)
+    let e3: Vec<str> = Vec.new<str>()
+    e3.push("Timestamped backup path or environment-wrapper restore point.".clone())
+    e3.push("Fixture-home restore test proving unknown fields and unrelated provider entries are preserved.".clone())
+    out.push(e3)
+    let e4: Vec<str> = Vec.new<str>()
+    e4.push("Explicit user consent captured for the connector and config surface.".clone())
+    e4.push("Managed marker or wrapper boundary proving only Switchboard-owned routing was applied.".clone())
+    out.push(e4)
+    let e5: Vec<str> = Vec.new<str>()
+    e5.push("Doctor check confirming account/model guardrails without storing secrets.".clone())
+    e5.push("Compatibility or caveat message visible before routing is considered supported.".clone())
+    out.push(e5)
+    let e6: Vec<str> = Vec.new<str>()
+    e6.push("Fixture-home rollback test restoring the exact backup or removing only managed wrapper state.".clone())
+    e6.push("Post-rollback diff proving unrelated user settings are unchanged.".clone())
+    out.push(e6)
+    let e7: Vec<str> = Vec.new<str>()
+    e7.push("Fixture-home Off-mode cleanup showing managed routing removed.".clone())
+    e7.push("Doctor verification that the connector returns to manual or RTK-only mode.".clone())
+    out.push(e7)
+    out
+}
+
+pub struct Dossier {
+    pub connector_id: str,
+    pub name: str,
+    pub config_path_strategy: str,
+    pub account_caveat: str,
+    pub rollback_strategy: str,
+    pub automation: bool,
+    pub managed_mcp: bool,
+    pub support_status: str,
+    pub safety_note: str,
+}
+
+pub fn dossier_for(agent_id: str) -> Option<Dossier> {
+    let connector = if agent_id == "gemini" { "gemini_cli" }
+        else if agent_id == "opencode" { "opencode" }
+        else if agent_id == "aider" { "aider" }
+        else if agent_id == "goose" { "goose" }
+        else if agent_id == "cursor" { "cursor" }
+        else if agent_id == "continue" { "continue" }
+        else if agent_id == "grok" { "grok_cli" }
+        else if agent_id == "qwen" { "qwen_code" }
+        else if agent_id == "amazonq" { "amazon_q" }
+        else if agent_id == "windsurf" { "windsurf" }
+        else if agent_id == "zed" { "zed_ai" }
+        else { return .None }
+    let automation = connector == "gemini_cli" || connector == "opencode" || connector == "grok_cli" || connector == "windsurf" || connector == "zed_ai"
+    let managed_mcp = connector == "goose"
+    let support_status = if managed_mcp { "managed_mcp".clone() }
+        else if automation { "managed_routing".clone() }
+        else { "gated_native_write".clone() }
+    let safety_note = if automation { "Managed routing is enabled with backup, apply, verify, rollback, and Off cleanup evidence.".clone() }
+        else if managed_mcp { "Managed read-only MCP bridge is enabled; provider routing and native writes remain gated.".clone() }
+        else { "Connector-native config creation stays disabled until detection, dry-run diff, backup, apply, verify, rollback, and Off cleanup are implemented and tested.".clone() }
+    let (name, cfg, caveat, rollback) = if connector == "gemini_cli" {
+        ("Gemini CLI".clone(), "Detect PATH: gemini first, then use Switchboard-managed shell/base-url exports with sibling rollback backups.".clone(), "Model and account compatibility must be reported before routing; no account tokens are stored.".clone(), "Restore the previous provider settings or remove only Switchboard-managed shell routing.".clone())
+    } else if connector == "opencode" {
+        ("OpenCode".clone(), "Detect PATH: opencode, then identify the active provider config path before any write.".clone(), "Secrets stay in the user's existing provider store and must not be copied into Switchboard state.".clone(), "Restore the timestamped provider-config backup and clear managed environment overrides.".clone())
+    } else if connector == "cursor" {
+        ("Cursor".clone(), "Find the active Cursor app/profile settings surface before reading user settings.".clone(), "Account-specific model choices remain user-controlled until Doctor can explain compatibility.".clone(), "Restore the exact profile settings backup without touching extension-managed secrets.".clone())
+    } else if connector == "grok_cli" {
+        ("Grok / xAI CLI".clone(), "Use the documented ~/.grok/config.toml [endpoints] surface while retaining PATH: grok or PATH: xai detection.".clone(), "XAI_API_KEY/login, account state, and model selection remain user-owned; Switchboard manages only models_base_url.".clone(), "Restore the ~/.grok/config.toml sibling backup and remove only the managed endpoint marker.".clone())
+    } else if connector == "aider" {
+        ("Aider".clone(), "Detect PATH: aider and prefer a one-launch environment wrapper over saved config edits.".clone(), "Existing provider secrets remain in the user's shell or provider config and are never copied.".clone(), "Drop the wrapper environment and leave the user's Aider/provider files unchanged.".clone())
+    } else if connector == "continue" {
+        ("Continue".clone(), "Open or parse the Continue config folder only after preserving unknown provider fields.".clone(), "Provider credentials and account selections stay visible and user-owned during guided setup.".clone(), "Restore the exact config backup or remove only the marked Switchboard provider entry.".clone())
+    } else if connector == "goose" {
+        ("Goose".clone(), "Detect PATH: goose and use the app-managed Repo Memory MCP descriptor for read-only context handoff.".clone(), "Provider account state remains outside Switchboard until compatibility checks are explicit.".clone(), "Rollback removes only Switchboard-owned MCP bridge metadata while preserving Goose provider configuration.".clone())
+    } else if connector == "qwen_code" {
+        ("Qwen Code".clone(), "Detect PATH: qwen-code or PATH: qwen, then probe provider/model settings read-only.".clone(), "Qwen account and model compatibility must be verified without editing config.".clone(), "Remove managed shell routing and restore provider settings from the exact backup.".clone())
+    } else if connector == "amazon_q" {
+        ("Amazon Q Developer CLI".clone(), "Detect PATH: q and avoid reading AWS credentials, SSO caches, or profile secrets.".clone(), "AWS profile, SSO, and credential state must remain outside Switchboard storage.".clone(), "Remove managed routing without modifying AWS config, credentials, SSO cache, or profiles.".clone())
+    } else if connector == "windsurf" {
+        ("Windsurf".clone(), "Detect the Windsurf app and active settings location before applying managed editor settings routing.".clone(), "Switchboard preserves unrelated account and model settings while managing only its editor settings routing block.".clone(), "Restore the active settings backup and remove only Switchboard-managed editor settings routing entries.".clone())
+    } else {
+        ("Zed AI".clone(), "Detect the Zed app settings file at ~/.config/zed/settings.json before applying managed assistant settings routing.".clone(), "Switchboard preserves unrelated provider/account settings while managing only its local proxy routing entry.".clone(), "Restore assistant settings from backup and remove only Switchboard-managed local proxy routing entries.".clone())
+    }
+    .Some(Dossier {
+        connector_id: connector.clone(),
+        name: name, config_path_strategy: cfg, account_caveat: caveat,
+        rollback_strategy: rollback, automation: automation, managed_mcp: managed_mcp,
+        support_status: support_status, safety_note: safety_note,
+    })
+}
+
+pub fn dossier_not_found(connector_id: str) -> Dossier {
+    Dossier {
+        connector_id: connector_id.clone(),
+        name: connector_id.clone(),
+        config_path_strategy: "Detect the connector config, settings, profile, or environment surface read-only before any write.".clone(),
+        account_caveat: "Account, credential, profile, and model choices stay user-owned until Doctor guardrails are explicit.".clone(),
+        rollback_strategy: "Restore the exact backup or remove only Switchboard-managed routing.".clone(),
+        automation: false, managed_mcp: false,
+        support_status: "gated_native_write".clone(),
+        safety_note: "Connector-native config creation stays disabled until detection, dry-run diff, backup, apply, verify, rollback, and Off cleanup are implemented and tested.".clone(),
+    }
+}
+
+pub fn config_readiness_json(agent_id: str) -> Option<ri_J> {
+    if dossier_for(agent_id) is .None { return .None }
+    let d = match dossier_for(agent_id) { .Some(x) => x, .None => return .None }
+    let steps: Vec<ri_J> = Vec.new<ri_J>()
+    let ids = gate_step_ids()
+    let labels = gate_step_labels()
+    let evs = gate_step_evidence()
+    let i: u64 = 0
+    while i < ids.len() {
+        let ev: Vec<ri_J> = Vec.new<ri_J>()
+        let e: u64 = 0
+        while e < evs[i].len() { ev.push(ri_J.Str(evs[i][e].clone())); e = e + 1 }
+        steps.push(ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(ids[i].clone())),
+            ("label", ri_J.Str(labels[i].clone())),
+            ("requiredEvidence", ri_J.Arr(ev)),
+        ])))
+        i = i + 1
+    }
+    .Some(ri_J.Obj(vec_jm([
+        ("plannedConnectorId", ri_J.Str(d.connector_id.clone())),
+        ("plannedConnectorName", ri_J.Str(d.name.clone())),
+        ("automationEnabled", ri_J.Bool(d.automation)),
+        ("managedMcpBridge", ri_J.Bool(d.managed_mcp)),
+        ("supportStatus", ri_J.Str(d.support_status.clone())),
+        ("safetyNote", ri_J.Str(d.safety_note.clone())),
+        ("nextGate", ri_J.Obj(vec_jm([
+            ("id", ri_J.Str("detect".clone())),
+            ("label", ri_J.Str("Detect config surface".clone())),
+        ]))),
+        ("safetyDossier", ri_J.Obj(vec_jm([
+            ("configPathStrategy", ri_J.Str(d.config_path_strategy.clone())),
+            ("accountCaveat", ri_J.Str(d.account_caveat.clone())),
+            ("rollbackStrategy", ri_J.Str(d.rollback_strategy.clone())),
+        ]))),
+        ("gatedSteps", ri_J.Arr(steps)),
+    ])))
+}
+
+pub fn format_api_query_list(s: Summary) -> ri_J { ri_J.Null }
+
+pub fn api_query_list_text(summary: Summary) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# Repo Intelligence Read-Only API".clone())
+    lines.push("Safety: read-only yes; secret-like paths excluded yes; modifies repository no.".clone())
+    let qs = api_query_templates()
+    let i: u64 = 0
+    while i < qs.len() {
+        lines.push("- ${qs[i].command}: ${qs[i].description} Read-only: yes.")
+        i = i + 1
+    }
+    let _ = summary
+    join_strs(lines.view_of(), "\n")
+}
+
+pub fn ranks_slice(r: Vec<Rank>, start: u64, max_n: u64) -> Vec<Rank> {
+    let out: Vec<Rank> = Vec.new<Rank>()
+    let i = start
+    while i < r.len() && out.len() < max_n {
+        out.push(r[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+pub fn build_agent_manifest(s: Summary) -> ri_J needs { std.sys.Fs, std.sys.Clock } {
+    let full = s.estimated_full_scan_tokens
+    // totals
+    let rc: Vec<ri_JM> = Vec.new<ri_JM>()
+    let i: u64 = 0
+    while i < s.role_counts.len() {
+        rc.push(ri_JM { key: s.role_counts[i].0.clone(), val: ri_J.Num("${s.role_counts[i].1}") })
+        i = i + 1
+    }
+    let totals = ri_J.Obj(vec_jm([
+        ("totalFiles", ri_J.Num("${s.total_files}")),
+        ("indexedFiles", ri_J.Num("${s.indexed_files}")),
+        ("indexerVersion", ri_J.Str(INDEXER_VERSION.clone())),
+        ("estimatedFullScanTokens", ri_J.Num("${full}")),
+        ("roleCounts", ri_J.Obj(rc)),
+        ("indexMetadata", index_metadata_json(s)),
+    ]))
+    // graph summary
+    let dirs: Vec<ri_J> = Vec.new<ri_J>()
+    let g1: u64 = 0
+    while g1 < s.graph.top_directories.len() { dirs.push(node_json(s.graph.top_directories[g1])); g1 = g1 + 1 }
+    let langs: Vec<ri_J> = Vec.new<ri_J>()
+    let g2: u64 = 0
+    while g2 < s.graph.top_languages.len() { langs.push(node_json(s.graph.top_languages[g2])); g2 = g2 + 1 }
+    let iedges: Vec<ri_J> = Vec.new<ri_J>()
+    let g3: u64 = 0
+    while g3 < s.graph.import_edges.len() { iedges.push(edge_json(s.graph.import_edges[g3])); g3 = g3 + 1 }
+    let revs: Vec<ri_J> = Vec.new<ri_J>()
+    let g4: u64 = 0
+    while g4 < s.graph.reverse_hubs.len() { revs.push(rev_json(s.graph.reverse_hubs[g4])); g4 = g4 + 1 }
+    let graph = ri_J.Obj(vec_jm([
+        ("available", ri_J.Bool(true)),
+        ("topDirectories", ri_J.Arr(dirs)),
+        ("topLanguages", ri_J.Arr(langs)),
+        ("entrypointCount", ri_J.Num("${s.graph.entrypoints.len()}")),
+        ("likelyTestCount", ri_J.Num("${s.graph.likely_tests.len()}")),
+        ("configHubCount", ri_J.Num("${s.graph.config_hubs.len()}")),
+        ("dependencyHubCount", ri_J.Num("${s.graph.dependency_hubs.len()}")),
+        ("symbolCount", ri_J.Num("${s.graph.symbols.len()}")),
+        ("symbolEdgeCount", ri_J.Num("${s.graph.symbol_edges.len()}")),
+        ("importEdgeCount", ri_J.Num("${s.graph.import_edges.len()}")),
+        ("reverseDependencyHubCount", ri_J.Num("${s.graph.reverse_hubs.len()}")),
+        ("importEdges", ri_J.Arr(iedges)),
+        ("reverseDependencyHubs", ri_J.Arr(revs)),
+    ]))
+    // packs
+    let packs: Vec<ri_J> = Vec.new<ri_J>()
+    let p: u64 = 0
+    while p < s.packs.len() {
+        let pk = s.packs[p]
+        let cmd = "npm run repo:intelligence -- ${ri_json_quote(s.repo_root)} --pack ${pk.id} --format markdown"
+        packs.push(ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(pk.id.clone())),
+            ("title", ri_J.Str(pk.title.clone())),
+            ("purpose", ri_J.Str(pk.purpose.clone())),
+            ("fileCount", ri_J.Num("${pk.files.len()}")),
+            ("estimatedTokens", ri_J.Num("${pk.estimated_tokens}")),
+            ("estimatedTokensAvoided", ri_J.Num("${max0(full, pk.estimated_tokens)}")),
+            ("savingsVsFullScanPct", ri_J.Num(tenths_to_js(pk.savings_tenths))),
+            ("command", ri_J.Str(cmd)),
+        ])))
+        p = p + 1
+    }
+    // taskPacks
+    let tps: Vec<ri_J> = Vec.new<ri_J>()
+    let t: u64 = 0
+    while t < s.task_packs.len() {
+        let tp = s.task_packs[t]
+        let tf: Vec<ri_J> = Vec.new<ri_J>()
+        let tfi: u64 = 0
+        while tfi < tp.files.len() && tfi < 8 { tf.push(rank_json(tp.files[tfi])); tfi = tfi + 1 }
+        let tt: Vec<ri_J> = Vec.new<ri_J>()
+        let tti: u64 = 0
+        while tti < tp.tests.len() && tti < 8 { tt.push(rank_json(tp.tests[tti])); tti = tti + 1 }
+        let tc: Vec<ri_J> = Vec.new<ri_J>()
+        let tci: u64 = 0
+        while tci < tp.commands.len() { tc.push(ri_J.Str(tp.commands[tci].clone())); tci = tci + 1 }
+        tps.push(ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(tp.id.clone())),
+            ("task", ri_J.Str(tp.task.clone())),
+            ("budgetTokens", ri_J.Num("${tp.budget_tokens}")),
+            ("fileCount", ri_J.Num("${tp.files.len()}")),
+            ("testCount", ri_J.Num("${tp.tests.len()}")),
+            ("commandCount", ri_J.Num("${tp.commands.len()}")),
+            ("topFiles", ri_J.Arr(tf)),
+            ("tests", ri_J.Arr(tt)),
+            ("commands", ri_J.Arr(tc)),
+            ("omittedCount", ri_J.Num("${tp.omitted.len()}")),
+        ])))
+        t = t + 1
+    }
+    // agent recipes
+    let recipes: Vec<ri_J> = Vec.new<ri_J>()
+    let rts = recipe_templates()
+    let r: u64 = 0
+    while r < rts.len() {
+        let rt = rts[r]
+        let tools: Vec<ri_J> = Vec.new<ri_J>()
+        let ti: u64 = 0
+        while ti < rt.tools.len() { tools.push(ri_J.Str(rt.tools[ti].clone())); ti = ti + 1 }
+        let pids: Vec<ri_J> = Vec.new<ri_J>()
+        let pi: u64 = 0
+        while pi < rt.pack_ids.len() { pids.push(ri_J.Str(rt.pack_ids[pi].clone())); pi = pi + 1 }
+        let first_pack = if rt.pack_ids.len() > 0 { rt.pack_ids[0].clone() } else { "".clone() }
+        let cmd = "npm run repo:intelligence -- ${ri_json_quote(s.repo_root)} --pack ${first_pack} --format markdown"
+        recipes.push(ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(rt.id.clone())),
+            ("label", ri_J.Str(rt.label.clone())),
+            ("tools", ri_J.Arr(tools)),
+            ("packIds", ri_J.Arr(pids)),
+            ("instruction", ri_J.Str(rt.instruction.clone())),
+            ("command", ri_J.Str(cmd)),
+        ])))
+        r = r + 1
+    }
+    // agent session recipes
+    let srecs: Vec<ri_J> = Vec.new<ri_J>()
+    let profiles = agent_profiles()
+    let prim = primary_agent_ids()
+    let si: u64 = 0
+    while si < profiles.len() {
+        let pr = profiles[si]
+        let cmd = "npm run repo:intelligence -- ${ri_json_quote(s.repo_root)} --session --agent ${pr.id} --task ${pr.default_pack_id} --format markdown"
+        let readiness: ri_J = if dossier_for(pr.id) is .Some(d) {
+            ri_J.Obj(vec_jm([
+                ("plannedConnectorId", ri_J.Str(d.connector_id.clone())),
+                ("nextGate", ri_J.Str("Detect config surface".clone())),
+                ("automationEnabled", ri_J.Bool(d.automation)),
+                ("managedMcpBridge", ri_J.Bool(d.managed_mcp)),
+                ("supportStatus", ri_J.Str(d.support_status.clone())),
+            ]))
+        } else { ri_J.Null }
+        srecs.push(ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(pr.id.clone())),
+            ("label", ri_J.Str(pr.label.clone())),
+            ("toolKind", ri_J.Str(pr.tool_kind.clone())),
+            ("taskType", ri_J.Str(pr.default_pack_id.clone())),
+            ("command", ri_J.Str(cmd)),
+            ("readOnly", ri_J.Bool(true)),
+            ("manualProviderRouting", ri_J.Bool(!prim.contains(pr.id.clone()))),
+            ("configReadiness", readiness),
+        ])))
+        si = si + 1
+    }
+    // api queries
+    let apis: Vec<ri_J> = Vec.new<ri_J>()
+    let aqs = api_query_templates()
+    let ai: u64 = 0
+    while ai < aqs.len() {
+        apis.push(ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(aqs[ai].id.clone())),
+            ("description", ri_J.Str(aqs[ai].description.clone())),
+            ("command", ri_J.Str(aqs[ai].command.clone())),
+            ("readOnly", ri_J.Bool(true)),
+        ])))
+        ai = ai + 1
+    }
+    let rmc = repo_map_json(read_repo_map_context(s.repo_root))
+    ri_J.Obj(vec_jm([
+        ("schemaVersion", ri_J.Num("1".clone())),
+        ("kind", ri_J.Str("mac_ai_switchboard.repo_intelligence_manifest".clone())),
+        ("repoRoot", ri_J.Str(s.repo_root.clone())),
+        ("generatedAt", ri_J.Str(iso_now())),
+        ("totals", totals),
+        ("graph", graph),
+        ("packs", ri_J.Arr(packs)),
+        ("taskPacks", ri_J.Arr(tps)),
+        ("agentRecipes", ri_J.Arr(recipes)),
+        ("agentSessionRecipes", ri_J.Arr(srecs)),
+        ("repoMapContext", rmc),
+        ("apiQueries", ri_J.Arr(apis)),
+        ("safety", ri_J.Obj(vec_jm([
+            ("readOnly", ri_J.Bool(true)),
+            ("excludesSecretLikePaths", ri_J.Bool(true)),
+            ("modifiesRepository", ri_J.Bool(false)),
+        ]))),
+    ]))
+}
+
+pub fn max0(full: u64, est: u64) -> u64 {
+    if full > est { full - est } else { 0 }
+}
+
+pub fn rev_json(n: RevHub) -> ri_J {
+    let ex: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < n.examples.len() { ex.push(ri_J.Str(n.examples[i].clone())); i = i + 1 }
+    ri_J.Obj(vec_jm([
+        ("label", ri_J.Str(n.label.clone())),
+        ("count", ri_J.Num("${n.count}")),
+        ("estimatedTokens", ri_J.Num("${n.estimated_tokens}")),
+        ("examples", ri_J.Arr(ex)),
+    ]))
+}

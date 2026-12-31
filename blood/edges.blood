@@ -1,0 +1,940 @@
+namespace switchboard
+
+// Graph edges: structural, import references, package metadata, symbols, calls.
+
+pub fn build_by_path(files: [FileSig], included: [u64]) -> Map<str, u64> {
+    let m = Map.new<str, u64>()
+    let i: u64 = 0
+    while i < included.len() {
+        let idx = included[i]
+        m.insert(files[idx].path.clone(), idx)
+        i = i + 1
+    }
+    m
+}
+
+pub fn repo_text(repo_root: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    read_text_lossy("${repo_root}/${rel_path}")
+}
+
+pub fn push_unique_edge(mut edges: Vec<Edge>, move edge: Edge) {
+    if edge.from == edge.to { return }
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges[i].from == edge.from && edges[i].to == edge.to && edges[i].kind == edge.kind {
+            return
+        }
+        i = i + 1
+    }
+    edges.push(edge)
+}
+
+pub fn append_edges(mut dst: Vec<Edge>, move src: Vec<Edge>) {
+    for e in move src {
+        dst.push(move e)
+    }
+}
+
+pub fn is_dependency_hub(file: FileSig) -> bool {
+    if file.role == "lockfile" { return true }
+    let name = std.text.ascii_lower_str(basename(file.path))
+    name == "package.json" || name == "pyproject.toml" || name == "requirements.txt" ||
+        name == "cargo.toml" || name == "go.mod" || name == "gemfile" || name == "podfile"
+}
+
+pub fn is_likely_entrypoint(file: FileSig) -> bool {
+    if file.role != "source" { return false }
+    let name = std.text.ascii_lower_str(basename(file.path))
+    name == "main.ts" || name == "main.tsx" || name == "main.js" || name == "index.ts" ||
+        name == "index.tsx" || name == "index.js" || name == "app.tsx" || name == "app.ts" ||
+        name == "lib.rs" || name == "main.rs"
+}
+
+pub fn extension_for_path(file_path: str) -> str {
+    let name = basename(file_path)
+    if !has_sub(name, ".") { return "" }
+    let dot = std.text.rfind(name, ".") ?? 0
+    "${name[dot..name.len()]}"
+}
+
+pub fn find_test_target(test_path: str, by_path: Map<str, u64>) -> Option<str> {
+    let ext = extension_for_path(test_path)
+    let without_ext: str = if ext.len() > 0 { "${test_path[0..test_path.len() - ext.len()]}" } else { test_path.clone() }
+    let low_without = std.text.ascii_lower_str(without_ext)
+    let base: str = if low_without.ends_with(".test") { "${without_ext[0..without_ext.len() - 5]}" }
+        else if low_without.ends_with(".spec") { "${without_ext[0..without_ext.len() - 5]}" }
+        else { return .None }
+    let extensions: Vec<str> = Vec.new<str>()
+    if ext.len() > 0 { extensions.push(ext) }
+    let extras = [".tsx", ".ts", ".jsx", ".js", ".rs"]
+    let i: u64 = 0
+    while i < extras.len() {
+        if !extensions.contains(extras[i]) { extensions.push(extras[i].clone()) }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < extensions.len() {
+        let cand = "${base}${extensions[j]}"
+        if by_path.lookup(cand.clone()) is .Some(_) { return .Some(cand) }
+        j = j + 1
+    }
+    .None
+}
+
+pub fn shared_path_prefix_score(left: str, right: str) -> u64 {
+    let lp = split_char(left, 47u8)
+    let rp = split_char(right, 47u8)
+    let sscore: u64 = 0
+    while sscore < lp.len() && sscore < rp.len() && lp[sscore] == rp[sscore] {
+        sscore = sscore + 1
+    }
+    if !right.contains("/") && lp.len() > 1 { return 1 }
+    sscore
+}
+
+pub fn nearest_scoped_file(file_idx: u64, files: [FileSig], candidates: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    let best_parts: u64 = 0
+    let best_path: str = ""
+    let i: u64 = 0
+    while i < candidates.len() {
+        let ci = candidates[i]
+        if files[ci].path != files[file_idx].path {
+            let score = shared_path_prefix_score(files[file_idx].path, files[ci].path)
+            if score > 0 {
+                let parts = split_char(files[ci].path, 47u8).len()
+                let better: bool = if best is .None { true }
+                    else if score != best_score { score > best_score }
+                    else if parts != best_parts { parts < best_parts }
+                    else { collate_cmp(files[ci].path, best_path) < 0 }
+                if better {
+                    best = .Some(ci)
+                    best_score = score
+                    best_parts = parts
+                    best_path = files[ci].path.clone()
+                }
+            }
+        }
+        i = i + 1
+    }
+    best
+}
+
+pub fn find_nearest_config_hub(file_idx: u64, files: [FileSig], included: [u64], hubs: Vec<u64>) -> Option<u64> {
+    if nearest_scoped_file(file_idx, files, hubs.clone()) is .Some(h) { return .Some(h) }
+    let i: u64 = 0
+    while i < hubs.len() {
+        if !files[hubs[i]].path.contains("/") { return .Some(hubs[i]) }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn build_graph_edges(files: [FileSig], included: [u64], by_path: Map<str, u64>) -> Vec<Edge> {
+    let dependency_hubs: Vec<u64> = Vec.new<u64>()
+    let config_hubs: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0
+    while i < included.len() {
+        let idx = included[i]
+        if is_dependency_hub(files[idx]) { dependency_hubs.push(idx) }
+        if files[idx].role == "config" { config_hubs.push(idx) }
+        i = i + 1
+    }
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    let fd: u64 = 0
+    while fd < included.len() {
+        if edges.len() >= 24 { break }
+        let idx = included[fd]
+        let file = files[idx]
+        if file.role == "test" {
+            if find_test_target(file.path, by_path) is .Some(target) {
+                if edges.len() < 24 {
+                    push_unique_edge(mut edges, move Edge {
+                        from: file.path.clone(), to: target, kind: "test_to_source".clone(),
+                        reason: "test filename matches source module".clone(),
+                    })
+                }
+            }
+        }
+        if is_likely_entrypoint(file) && edges.len() < 24 {
+            if find_nearest_config_hub(idx, files, included, config_hubs.clone()) is .Some(ci) {
+                push_unique_edge(mut edges, move Edge {
+                    from: file.path.clone(), to: files[ci].path.clone(), kind: "entrypoint_to_config".clone(),
+                    reason: "entrypoint shares closest config surface".clone(),
+                })
+            }
+        }
+        if file.role == "source" && edges.len() < 24 {
+            if find_nearest_config_hub(idx, files, included, dependency_hubs.clone()) is .Some(ci) {
+                push_unique_edge(mut edges, move Edge {
+                    from: file.path.clone(), to: files[ci].path.clone(), kind: "source_to_dependency_hub".clone(),
+                    reason: "source file belongs to dependency hub scope".clone(),
+                })
+            }
+        }
+        fd = fd + 1
+    }
+    edges
+}
+
+pub fn build_import_reference_edges(repo_root: str, files: [FileSig], included: [u64], by_path: Map<str, u64>) -> Vec<Edge> needs { std.sys.Fs } {
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    let i: u64 = 0
+    while i < included.len() {
+        let idx = included[i]
+        let file = files[idx]
+        if (file.role == "source" || file.role == "test") && edges.len() < 80 {
+            if repo_text(repo_root, file.path) is .Some(content) {
+                let specs = extract_import_specifiers(content, file.language)
+                let j: u64 = 0
+                while j < specs.len() {
+                    let spec = specs[j].clone()
+                    if spec.starts_with(".") || spec.starts_with("crate:") || spec.starts_with("py:") || spec.starts_with("repo:") {
+                        if resolve_import_specifier(file.path, spec, by_path) is .Some(target) {
+                            let display = if spec.starts_with("repo:") { "${spec[5..spec.len()]}" } else { spec.clone() }
+                            let reason = if file.language == "Shell" { "script invokes ${display}" } else { "source imports ${display}" }
+                            push_unique_edge(mut edges, move Edge {
+                                from: file.path.clone(), to: target, kind: "import_reference".clone(), reason: reason,
+                            })
+                            if edges.len() >= 80 { return edges }
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    edges
+}
+
+pub fn package_dependency_names(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if ri_parse_json(content) is .Some(v) {
+        let keys = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+        let i: u64 = 0
+        while i < keys.len() {
+            if ri_j_field(v.clone(), keys[i]) is .Some(ri_J.Obj(ms)) {
+                let j: u64 = 0
+                while j < ms.len() {
+                    if !out.contains(ms[j].key) { out.push(ms[j].key.clone()) }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+pub fn package_scripts(content: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if ri_parse_json(content) is .Some(v) {
+        if ri_j_field(v, "scripts") is .Some(ri_J.Obj(ms)) {
+            let j: u64 = 0
+            while j < ms.len() {
+                if ms[j].val is .Str(s) {
+                    out.push((ms[j].key.clone(), s.clone()))
+                }
+                j = j + 1
+            }
+        }
+    }
+    out
+}
+
+pub fn build_package_dependency_edges(repo_root: str, files: [FileSig], included: [u64]) -> Vec<Edge> needs { std.sys.Fs } {
+    let pkg_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < included.len() {
+        if files[included[i]].path == "package.json" { pkg_idx = .Some(included[i]) }
+        i = i + 1
+    }
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    if pkg_idx is .None { return edges }
+    let pidx = match pkg_idx { .Some(x) => x, .None => return edges }
+    let pkg_path = files[pidx].path.clone()
+    let content_opt = repo_text(repo_root, pkg_path)
+    if content_opt is .None { return edges }
+    let pkg_content = match content_opt { .Some(c) => c, .None => return edges }
+    let packages = package_dependency_names(pkg_content)
+    if packages.len() == 0 { return edges }
+    let i2: u64 = 0
+    while i2 < included.len() {
+        let idx = included[i2]
+        let file = files[idx]
+        if (file.role == "source" || file.role == "test") && edges.len() < 80 {
+            if repo_text(repo_root, file.path) is .Some(content) {
+                let specs = extract_import_specifiers(content, file.language)
+                let j: u64 = 0
+                while j < specs.len() {
+                    let spec = specs[j].clone()
+                    if !(spec.starts_with(".") || spec.starts_with("crate:")) {
+                        if package_name_from_specifier(spec) is .Some(pkg) {
+                            if packages.contains(pkg.clone()) {
+                                push_unique_edge(mut edges, move Edge {
+                                    from: file.path.clone(), to: pkg_path.clone(), kind: "package_dependency".clone(),
+                                    reason: "source imports package ${pkg}",
+                                })
+                                if edges.len() >= 80 { return edges }
+                            }
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i2 = i2 + 1
+    }
+    edges
+}
+
+pub fn build_package_script_edges(repo_root: str, files: [FileSig], included: [u64], by_path: Map<str, u64>) -> Vec<Edge> needs { std.sys.Fs } {
+    let pkg_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < included.len() {
+        if files[included[i]].path == "package.json" { pkg_idx = .Some(included[i]) }
+        i = i + 1
+    }
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    if pkg_idx is .None { return edges }
+    let pidx = match pkg_idx { .Some(x) => x, .None => return edges }
+    let pkg_path = files[pidx].path.clone()
+    let content_opt = repo_text(repo_root, pkg_path)
+    if content_opt is .None { return edges }
+    let pkg_content = match content_opt { .Some(c) => c, .None => return edges }
+    let scripts = package_scripts(pkg_content)
+    if scripts.len() == 0 { return edges }
+    let si: u64 = 0
+    while si < scripts.len() {
+        let script_name = scripts[si].0.clone()
+        let command = scripts[si].1.clone()
+        let specs = extract_shell_script_specifiers(command)
+        let j: u64 = 0
+        while j < specs.len() {
+            let spec = specs[j].clone()
+            if resolve_import_specifier(pkg_path.clone(), spec.clone(), by_path) is .Some(target) {
+                let display = if spec.starts_with("repo:") { "${spec[5..spec.len()]}" } else { spec.clone() }
+                push_unique_edge(mut edges, move Edge {
+                    from: pkg_path.clone(), to: target, kind: "import_reference".clone(),
+                    reason: "package script ${script_name} invokes ${display}",
+                })
+                if edges.len() >= 80 { return edges }
+            }
+            j = j + 1
+        }
+        let invoked = extract_package_run_specifiers(command)
+        let k: u64 = 0
+        while k < invoked.len() {
+            let inv = invoked[k].clone()
+            let found = false
+            let s2: u64 = 0
+            while s2 < scripts.len() {
+                if scripts[s2].0 == inv { found = true }
+                s2 = s2 + 1
+            }
+            if found {
+                push_unique_edge(mut edges, move Edge {
+                    from: pkg_path.clone(), to: "${pkg_path}#script:${inv}", kind: "import_reference".clone(),
+                    reason: "package script ${script_name} runs script ${inv}",
+                })
+                if edges.len() >= 80 { return edges }
+            }
+            k = k + 1
+        }
+        si = si + 1
+    }
+    edges
+}
+
+// --- symbol reference helpers ------------------------------------------------
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+pub fn is_identifier_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let b0 = name.byte(0)
+    let ok0 = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8 || b0 == 36u8
+    if !ok0 { return false }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn word_boundary_at(hay: str, pos: u64) -> bool {
+    // JS \b at position pos
+    let prev_word = if pos > 0 { is_word_byte(hay.byte(pos - 1)) } else { false }
+    let next_word = if pos < hay.len() { is_word_byte(hay.byte(pos)) } else { false }
+    prev_word != next_word
+}
+
+pub fn content_references_symbol(content: str, symbol_name: str) -> bool {
+    if !is_identifier_name(symbol_name) { return false }
+    let limit = content.len()
+    if limit > 200000 { limit = 200000 }
+    while limit > 0 && !content.is_char_boundary(limit) { limit = limit - 1 }
+    let hay = "${content[0..limit]}"
+    let n = hay.len()
+    let nl = symbol_name.len()
+    let from: u64 = 0
+    let pos = from
+    while pos + nl <= n {
+        let found = std.text.find_from(hay, symbol_name, pos) ?? break
+        if found + nl <= n {
+            let after = found + nl
+            let before_word = if found > 0 { is_word_byte(hay.byte(found - 1)) } else { false }
+            let first_word = is_word_byte(hay.byte(found))
+            let last_word = is_word_byte(hay.byte(after - 1))
+            let next_word = if after < n { is_word_byte(hay.byte(after)) } else { false }
+            if before_word != first_word && last_word != next_word { return true }
+            pos = found + 1
+        } else {
+            break
+        }
+    }
+    false
+}
+
+pub fn has_unqualified_call_reference(content: str, name: str) -> bool {
+    let n = content.len()
+    let nl = name.len()
+    if nl == 0 { return false }
+    let pos: u64 = 0
+    while pos + nl <= n {
+        let found = std.text.find_from(content, name, pos) ?? break
+        if found + nl <= n {
+            let after = found + nl
+            let before_word = if found > 0 { is_word_byte(content.byte(found - 1)) } else { false }
+            let first_word = is_word_byte(content.byte(found))
+            let last_word = is_word_byte(content.byte(after - 1))
+            let next_word = if after < n { is_word_byte(content.byte(after)) } else { false }
+            if before_word != first_word && last_word != next_word {
+                let k = after
+                while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+                if k < n && content.byte(k) == 40u8 {
+                    let before = trim_end_ws("${content[0..found]}")
+                    if !before.ends_with(".") {
+                        return true
+                    }
+                }
+            }
+            pos = found + 1
+        } else {
+            break
+        }
+    }
+    false
+}
+
+pub fn build_symbol_edges(repo_root: str, files: [FileSig], included: [u64], symbols: [Symbol]) -> Vec<Edge> needs { std.sys.Fs } {
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    let fi: u64 = 0
+    while fi < included.len() {
+        let file = files[included[fi]]
+        let content = repo_text(repo_root, file.path) ?? ""
+        let si: u64 = 0
+        let slimit = if symbols.len() < 120 { symbols.len() } else { 120 }
+        while si < slimit {
+            if edges.len() >= 80 { return edges }
+            let symbol = symbols[si]
+            if file.path != symbol.file {
+                let to = "${symbol.file}#${symbol.name}"
+                let low_path = std.text.ascii_lower_str(file.path)
+                let low_name = std.text.ascii_lower_str(symbol.name)
+                if has_sub(low_path, low_name) {
+                    push_unique_edge(mut edges, move Edge {
+                        from: file.path.clone(), to: to, kind: "symbol_reference".clone(),
+                        reason: "file path references indexed symbol name".clone(),
+                    })
+                } else if content_references_symbol(content, symbol.name) {
+                    push_unique_edge(mut edges, move Edge {
+                        from: file.path.clone(), to: to, kind: "symbol_reference".clone(),
+                        reason: "source text references indexed symbol name".clone(),
+                    })
+                }
+            }
+            si = si + 1
+        }
+        fi = fi + 1
+    }
+    edges
+}
+
+pub fn build_call_reference_edges(repo_root: str, files: [FileSig], included: [u64], symbols: [Symbol]) -> Vec<Edge> needs { std.sys.Fs } {
+    let callable: Vec<u64> = Vec.new<u64>()
+    let all_callable: Vec<u64> = Vec.new<u64>()
+    let si: u64 = 0
+    while si < symbols.len() {
+        if symbols[si].kind == "function" || symbols[si].kind == "const" {
+            all_callable.push(si)
+            if callable.len() < 120 { callable.push(si) }
+        }
+        si = si + 1
+    }
+    // ambiguous names: symbols with the same name in more than one file
+    let names: Vec<str> = Vec.new<str>()
+    let files_for_name: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let i: u64 = 0
+    while i < all_callable.len() {
+        let sym = symbols[all_callable[i]]
+        let ni: i64 = -1i64
+        let k: u64 = 0
+        while k < names.len() {
+            if names[k] == sym.name { ni = k.to_i64() }
+            k = k + 1
+        }
+        if ni >= 0 {
+            let n = ni.to_u64()
+            if !files_for_name[n].contains(sym.file) { files_for_name[n].push(sym.file.clone()) }
+        } else {
+            let one: Vec<str> = Vec.new<str>()
+            one.push(sym.file.clone())
+            names.push(sym.name.clone())
+            files_for_name.push(one)
+        }
+        i = i + 1
+    }
+    let ambiguous: Vec<str> = Vec.new<str>()
+    let a: u64 = 0
+    while a < names.len() {
+        if files_for_name[a].len() > 1 { ambiguous.push(names[a].clone()) }
+        a = a + 1
+    }
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    let fi: u64 = 0
+    while fi < included.len() {
+        let file = files[included[fi]]
+        if (file.role == "source" || file.role == "test") && edges.len() < 80 {
+            if repo_text(repo_root, file.path) is .Some(content) {
+                let ci: u64 = 0
+                while ci < callable.len() {
+                    let symbol = symbols[callable[ci]]
+                    if file.path != symbol.file && !ambiguous.contains(symbol.name.clone()) {
+                        if has_unqualified_call_reference(content, symbol.name) {
+                            push_unique_edge(mut edges, move Edge {
+                                from: file.path.clone(), to: "${symbol.file}#${symbol.name}",
+                                kind: "call_reference".clone(),
+                                reason: "source text references callable symbol".clone(),
+                            })
+                            if edges.len() >= 80 { return edges }
+                        }
+                    }
+                    ci = ci + 1
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    edges
+}
+
+// --- semantic call references ------------------------------------------------
+
+pub struct ExportBlock {
+    pub items: str,
+    pub end: u64,
+}
+
+const R_EXPORT_LOCAL: Option<regex.Matcher> = rx_opt("\\bexport\\s*\\{([^}]*)\\}")
+const R_EXPORT_NAMED_FROM: Option<regex.Matcher> = rx_opt("\\bexport\\s*\\{([^}]*)\\}\\s*from\\s*[\"']([^\"']+)[\"']")
+const R_EXPORT_STAR: Option<regex.Matcher> = rx_opt("\\bexport\\s*\\*\\s*from\\s*[\"']([^\"']+)[\"']")
+const R_EXPORT_DEFAULT_DECL: Option<regex.Matcher> = rx_opt("\\bexport\\s+default\\s+(?:async\\s+)?(?:function|class)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\b")
+const R_EXPORT_DECL: Option<regex.Matcher> = rx_opt("\\bexport\\s+(?:default\\s+)?(?:async\\s+)?(?:function|class|const|let|var)\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+
+pub fn is_from_following(hay: str, end: u64) -> bool {
+    // JS (?!\s*from\b)
+    let n = hay.len()
+    let k = end
+    while k < n && is_js_space(hay.byte(k)) { k = k + 1 }
+    if k + 4 <= n && hay.byte(k) == 102u8 && hay.byte(k + 1) == 114u8 && hay.byte(k + 2) == 111u8 && hay.byte(k + 3) == 109u8 {
+        return !(k + 4 < n && is_word_byte(hay.byte(k + 4)))
+    }
+    false
+}
+
+pub fn local_export_blocks(content: str) -> Vec<ExportBlock> {
+    let out: Vec<ExportBlock> = Vec.new<ExportBlock>()
+    let caps = all_caps(R_EXPORT_LOCAL, content)
+    let i: u64 = 0
+    while i < caps.len() {
+        let c = caps[i]
+        if cap_text(c, content, 1) is .Some(items) {
+            if c.get(0) is .Some(sp) {
+                if !is_from_following(content, sp.hi) {
+                    out.push(ExportBlock { items: items, end: sp.hi })
+                }
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn export_item_parts(item: str) -> Vec<str> {
+    return split_ws_tokens(trim_ws(item))
+}
+
+pub fn is_explicitly_exported_symbol(repo_root: str, file_path: str, name: str) -> bool needs { std.sys.Fs } {
+    if name == "default" { return false }
+    if repo_text(repo_root, file_path) is .Some(content) {
+        let caps = all_caps(R_EXPORT_DECL, content)
+        let i: u64 = 0
+        while i < caps.len() {
+            if cap_text(caps[i], content, 1) is .Some(n) {
+                if n == name { return true }
+            }
+            i = i + 1
+        }
+        let blocks = local_export_blocks(content)
+        let b: u64 = 0
+        while b < blocks.len() {
+            let items = split_char(blocks[b].items, 44u8)
+            let j: u64 = 0
+            while j < items.len() {
+                let parts = export_item_parts(items[j])
+                if parts.len() > 0 {
+                    let exported = if parts.len() >= 2 && parts[1] == "as" {
+                        if parts.len() >= 3 { parts[2].clone() } else { "" }
+                    } else { parts[0].clone() }
+                    if exported == name { return true }
+                }
+                j = j + 1
+            }
+            b = b + 1
+        }
+    }
+    false
+}
+
+pub fn resolve_default_export_name(repo_root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if repo_text(repo_root, path) is .Some(content) {
+        if first_caps(R_EXPORT_DEFAULT_DECL, content) is .Some(c) {
+            if cap_text(c, content, 1) is .Some(n) {
+                if n.len() > 0 { return .Some(n) }
+            }
+        }
+        let blocks = local_export_blocks(content)
+        let b: u64 = 0
+        while b < blocks.len() {
+            let items = split_char(blocks[b].items, 44u8)
+            let j: u64 = 0
+            while j < items.len() {
+                let parts = export_item_parts(items[j])
+                if parts.len() > 0 {
+                    let original = parts[0].clone()
+                    let exported = if parts.len() >= 2 && parts[1] == "as" {
+                        if parts.len() >= 3 { parts[2].clone() } else { "" }
+                    } else { original.clone() }
+                    if exported == "default" && original.len() > 0 { return .Some(original) }
+                }
+                j = j + 1
+            }
+            b = b + 1
+        }
+    }
+    .None
+}
+
+pub fn resolve_local_reexport_binding(repo_root: str, barrel_path: str, imported: str, included: [u64], files: [FileSig], by_path: Map<str, u64>, depth: u64, visited: Vec<str>) -> Option<(str, str)> needs { std.sys.Fs } {
+    if repo_text(repo_root, barrel_path) is .Some(content) {
+        let blocks = local_export_blocks(content)
+        let b: u64 = 0
+        while b < blocks.len() {
+            let items = split_char(blocks[b].items, 44u8)
+            let j: u64 = 0
+            while j < items.len() {
+                let parts = export_item_parts(items[j])
+                if parts.len() > 0 {
+                    let original = parts[0].clone()
+                    let exported = if parts.len() >= 2 && parts[1] == "as" {
+                        if parts.len() >= 3 { parts[2].clone() } else { "" }
+                    } else { original.clone() }
+                    if exported == imported && original.len() > 0 {
+                        return .Some((barrel_path.clone(), original))
+                    }
+                }
+                j = j + 1
+            }
+            b = b + 1
+        }
+        let named = all_caps(R_EXPORT_NAMED_FROM, content)
+        let ni: u64 = 0
+        while ni < named.len() {
+            if cap_text(named[ni], content, 1) is .Some(items_str) {
+                if cap_text(named[ni], content, 2) is .Some(spec) {
+                    if resolve_import_specifier(barrel_path, spec, by_path) is .Some(target) {
+                        let items = split_char(items_str, 44u8)
+                        let j: u64 = 0
+                        while j < items.len() {
+                            let parts = export_item_parts(items[j])
+                            if parts.len() > 0 {
+                                let original = parts[0].clone()
+                                let exported = if parts.len() >= 2 && parts[1] == "as" {
+                                    if parts.len() >= 3 { parts[2].clone() } else { "" }
+                                } else { original.clone() }
+                                if exported == imported {
+                                    if original == "default" {
+                                        if resolve_default_export_name(repo_root, target) is .Some(dt) {
+                                            return .Some((target.clone(), dt))
+                                        }
+                                    } else if is_explicitly_exported_symbol(repo_root, target, original) {
+                                        return .Some((target.clone(), original))
+                                    } else if depth < 2 && !visited.contains(target) {
+                                        let nv = visited.clone()
+                                        nv.push(target.clone())
+                                        if resolve_local_reexport_binding(repo_root, target, original, included, files, by_path, depth + 1, nv) is .Some(nested) {
+                                            return .Some(nested)
+                                        }
+                                    }
+                                }
+                            }
+                            j = j + 1
+                        }
+                    }
+                }
+            }
+            ni = ni + 1
+        }
+        let candidates: Vec<(str, str)> = Vec.new<(str, str)>()
+        let stars = all_caps(R_EXPORT_STAR, content)
+        let wi: u64 = 0
+        while wi < stars.len() {
+            if cap_text(stars[wi], content, 1) is .Some(spec) {
+                if resolve_import_specifier(barrel_path, spec, by_path) is .Some(target) {
+                    if imported != "default" {
+                        if is_explicitly_exported_symbol(repo_root, target, imported) {
+                            candidates.push((target.clone(), imported.clone()))
+                        } else if depth < 2 && !visited.contains(target) {
+                            let nv = visited.clone()
+                            nv.push(target.clone())
+                            if resolve_local_reexport_binding(repo_root, target, imported, included, files, by_path, depth + 1, nv) is .Some(nested) {
+                                candidates.push(nested)
+                            }
+                        }
+                    }
+                }
+            }
+            wi = wi + 1
+        }
+        if candidates.len() == 1 {
+            let c = candidates[0]
+            return .Some((c.0.clone(), c.1.clone()))
+        }
+    }
+    .None
+}
+
+pub fn find_callable(symbols: [Symbol], file_path: str, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < symbols.len() {
+        if (symbols[i].kind == "function" || symbols[i].kind == "const") &&
+            symbols[i].file == file_path && symbols[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn resolve_default_export_symbol(repo_root: str, file_path: str, symbols: [Symbol]) -> Option<u64> needs { std.sys.Fs } {
+    if resolve_default_export_name(repo_root, file_path) is .Some(name) {
+        return find_callable(symbols, file_path, name)
+    }
+    .None
+}
+
+// find `<local>\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(` matches: returns captured names in order
+pub fn extract_namespace_calls(content: str, local: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = content.len()
+    let ll = local.len()
+    if ll == 0 { return out }
+    let pos: u64 = 0
+    while pos + ll <= n {
+        let found = std.text.find_from(content, local, pos) ?? break
+        let k = found + ll
+        while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+        if k < n && content.byte(k) == 46u8 {
+            k = k + 1
+            while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+            let start = k
+            if k < n {
+                let b0 = content.byte(k)
+                let ok0 = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8 || b0 == 36u8
+                if ok0 {
+                    k = k + 1
+                    while k < n {
+                        let b = content.byte(k)
+                        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8 {
+                            k = k + 1
+                        } else { break }
+                    }
+                    let name_end = k
+                    while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+                    if k < n && content.byte(k) == 40u8 {
+                        let name = "${content[start..name_end]}"
+                        if !out.contains(name.clone()) { out.push(name) }
+                    }
+                }
+            }
+        }
+        pos = found + 1
+    }
+    out
+}
+
+pub fn test_imported_call(content: str, local: str) -> bool {
+    let n = content.len()
+    let ll = local.len()
+    if ll == 0 { return false }
+    let pos: u64 = 0
+    while pos + ll <= n {
+        let found = std.text.find_from(content, local, pos) ?? break
+        if found + ll <= n {
+            let after = found + ll
+            let before_word = if found > 0 { is_word_byte(content.byte(found - 1)) } else { false }
+            let first_word = is_word_byte(content.byte(found))
+            let last_word = is_word_byte(content.byte(after - 1))
+            let next_word = if after < n { is_word_byte(content.byte(after)) } else { false }
+            if before_word != first_word && last_word != next_word {
+                let k = after
+                while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+                if k < n && content.byte(k) == 40u8 { return true }
+            }
+            pos = found + 1
+        } else { break }
+    }
+    false
+}
+
+pub fn test_namespace_call(content: str, local: str, name: str) -> bool {
+    let n = content.len()
+    let ll = local.len()
+    if ll == 0 { return false }
+    let pos: u64 = 0
+    while pos + ll <= n {
+        let found = std.text.find_from(content, local, pos) ?? break
+        let k = found + ll
+        while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+        if k < n && content.byte(k) == 46u8 {
+            k = k + 1
+            while k < n && is_js_space(content.byte(k)) { k = k + 1 }
+            if k + name.len() <= n && "${content[k..k + name.len()]}" == name {
+                let m = k + name.len()
+                while m < n && is_js_space(content.byte(m)) { m = m + 1 }
+                if m < n && content.byte(m) == 40u8 { return true }
+            }
+        }
+        pos = found + 1
+    }
+    false
+}
+
+pub fn build_semantic_call_reference_edges(repo_root: str, files: [FileSig], included: [u64], symbols: [Symbol], by_path: Map<str, u64>) -> Vec<Edge> needs { std.sys.Fs } {
+    let edges: Vec<Edge> = Vec.new<Edge>()
+    let fi: u64 = 0
+    while fi < included.len() {
+        let idx = included[fi]
+        let file = files[idx]
+        let lang_ok = file.language == "TypeScript" || file.language == "JavaScript" ||
+            file.language == "React" || file.language == "Python" || file.language == "Rust"
+        if (file.role == "source" || file.role == "test") && lang_ok && edges.len() < 160 {
+            if repo_text(repo_root, file.path) is .Some(content) {
+                let bindings = extract_static_import_bindings(content, file.language)
+                let bi: u64 = 0
+                while bi < bindings.len() {
+                    let binding = bindings[bi]
+                    if resolve_import_specifier(file.path, binding.specifier, by_path) is .Some(target_file) {
+                        let target_names: Vec<str> = Vec.new<str>()
+                        if binding.imported is .Some(imp) {
+                            target_names.push(imp.clone())
+                        } else {
+                            let calls = extract_namespace_calls(content, binding.local)
+                            for c in move calls { target_names.push(c) }
+                        }
+                        let ti: u64 = 0
+                        while ti < target_names.len() {
+                            let name = target_names[ti].clone()
+                            let explicit = is_explicitly_exported_symbol(repo_root, target_file, name)
+                            let imp_some = binding.imported is .Some(_)
+                            let ns_ok = false
+                            let ns_file = ""
+                            let ns_name = ""
+                            if !imp_some && !explicit {
+                                if resolve_local_reexport_binding(repo_root, target_file, name, included, files, by_path, 0, vec_with(target_file.clone())) is .Some(rr) {
+                                    ns_ok = true
+                                    ns_file = rr.0
+                                    ns_name = rr.1
+                                }
+                            }
+                            if imp_some || explicit || ns_ok {
+                                let t: Option<u64> = find_callable(symbols, target_file, name.clone())
+                                if t is .None && imp_some {
+                                    if binding.imported is .Some(imp) {
+                                        if imp == "default" {
+                                            t = resolve_default_export_symbol(repo_root, target_file, symbols)
+                                        }
+                                    }
+                                }
+                                if t is .None && (imp_some || ns_ok) {
+                                    let rr_ok = false
+                                    let rr_file = ""
+                                    let rr_name = ""
+                                    if ns_ok {
+                                        rr_ok = true
+                                        rr_file = ns_file.clone()
+                                        rr_name = ns_name.clone()
+                                    } else if binding.imported is .Some(imp) {
+                                        if resolve_local_reexport_binding(repo_root, target_file, imp, included, files, by_path, 0, vec_with(target_file.clone())) is .Some(rr) {
+                                            rr_ok = true
+                                            rr_file = rr.0
+                                            rr_name = rr.1
+                                        }
+                                    }
+                                    if rr_ok {
+                                        t = find_callable(symbols, rr_file, rr_name)
+                                    }
+                                }
+                                if t is .Some(tsym) {
+                                    let target = symbols[tsym]
+                                    let matched = if imp_some {
+                                        test_imported_call(content, binding.local)
+                                    } else {
+                                        test_namespace_call(content, binding.local, name)
+                                    }
+                                    if matched {
+                                        push_unique_edge(mut edges, move Edge {
+                                            from: file.path.clone(), to: "${target.file}#${target.name}",
+                                            kind: "call_reference".clone(),
+                                            reason: "source call resolves through local import binding".clone(),
+                                        })
+                                        if edges.len() >= 160 { return edges }
+                                    }
+                                }
+                            }
+                            ti = ti + 1
+                        }
+                    }
+                    bi = bi + 1
+                }
+            }
+        }
+        fi = fi + 1
+    }
+    edges
+}
+
+pub fn vec_with(x: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(x.clone())
+    v
+}

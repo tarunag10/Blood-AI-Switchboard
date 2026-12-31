@@ -1,0 +1,296 @@
+namespace switchboard
+
+// Read-only inventory of agent skills, commands, sub-agents and prompt files
+// (port of skills_inventory.rs).
+
+pub const MAX_INVENTORY_ITEMS: u64 = 500
+
+pub struct SkillItem {
+    pub client: str,
+    pub kind: str,
+    pub name: str,
+    pub path: str,
+    pub size_bytes: u64,
+    pub modified_at_ms: Option<u64>,
+}
+
+pub struct SkillSource {
+    pub client: str,
+    pub kind: str,
+    pub parts: Vec<str>,
+}
+
+pub struct SkillsSnapshot {
+    pub scanned_at_ns: i64,
+    pub items: Vec<SkillItem>,
+    pub counts_by_kind: Vec<(str, u64)>,
+    pub counts_by_client: Vec<(str, u64)>,
+    pub truncated: bool,
+}
+
+fn src_push(client: str, kind: str, a: str, b: str, c: str, has_c: bool) -> SkillSource {
+    let parts: Vec<str> = Vec.new<str>()
+    parts.push("${a}")
+    if b.len() > 0 { parts.push("${b}") }
+    if has_c { parts.push("${c}") }
+    SkillSource { client: client.clone(), kind: kind.clone(), parts: parts }
+}
+
+pub fn skill_sources() -> Vec<SkillSource> {
+    let out: Vec<SkillSource> = Vec.new<SkillSource>()
+    out.push(src_push("claude_code", "skill", ".claude", "skills", "", false))
+    out.push(src_push("claude_code", "command", ".claude", "commands", "", false))
+    out.push(src_push("claude_code", "agent", ".claude", "agents", "", false))
+    out.push(src_push("codex", "prompt", ".codex", "prompts", "", false))
+    out.push(src_push("opencode", "command", ".config", "opencode", "command", true))
+    out.push(src_push("opencode", "skill", ".config", "opencode", "skill", true))
+    out
+}
+
+pub fn skill_ext(name: str) -> Option<str> {
+    let n = name.len()
+    if n == 0 { return .None }
+    let last_dot: i64 = loop (i: u64 = n) {
+        if i == 0 { break -1i64 }
+        let k = i - 1
+        if name.byte(k) == 46u8 {
+            if k == 0 { break -1i64 }
+            break k.to_i64()
+        }
+        continue(k)
+    }
+    if last_dot < 0 { return .None }
+    let d = last_dot.to_u64()
+    if d + 1 >= n { return .None }
+    .Some(name[d + 1..n].clone())
+}
+
+pub fn skill_file_stem(name: str) -> Option<str> {
+    let n = name.len()
+    if n == 0 { return .None }
+    let last_dot: i64 = loop (i: u64 = n) {
+        if i == 0 { break -1i64 }
+        let k = i - 1
+        if name.byte(k) == 46u8 {
+            if k == 0 { break -1i64 }
+            break k.to_i64()
+        }
+        continue(k)
+    }
+    if last_dot < 0 { return .Some(name.clone()) }
+    let d = last_dot.to_u64()
+    .Some(name[0..d].clone())
+}
+
+priv fn modified_ms_of(st: std.sys.Stat) -> Option<u64> {
+    let ns = st.modified.ns
+    if ns < 0 { return .None }
+    .Some((ns / 1000000i64).to_u64())
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch { e => .None }
+}
+
+priv fn is_file_kind(k: std.sys.FileKind) -> bool {
+    match k {
+        .File => true,
+        _ => false,
+    }
+}
+
+priv fn scan_skill_source(
+    home: str,
+    src: SkillSource,
+    mut items: Vec<SkillItem>,
+) -> bool needs { std.sys.Fs } {
+    let dir = home.clone()
+    loop (i: u64 = 0) {
+        if i >= src.parts.len() { break }
+        dir = joinp(dir, src.parts[i])
+        continue(i + 1)
+    }
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { e => .None }
+    if listed is .None { return false }
+    let .Some(entries) = listed else { return false }
+    loop (i: u64 = 0) {
+        if i >= entries.len() { break }
+        if items.len() >= MAX_INVENTORY_ITEMS { return true }
+        let ename = "${entries[i].name}"
+        let path = joinp(dir, ename)
+        let is_dir = match entries[i].kind {
+            .Dir => true,
+            _ => false,
+        }
+        if is_dir {
+            let skill_file = joinp(path, "SKILL.md")
+            match stat_opt(skill_file) {
+                .Some(st) => {
+                    if is_file_kind(st.kind) && ename.len() > 0 {
+                        items.push(SkillItem {
+                            client: "${src.client}",
+                            kind: "${src.kind}",
+                            name: take_chars(ename, 128),
+                            path: path.clone(),
+                            size_bytes: st.len,
+                            modified_at_ms: modified_ms_of(st),
+                        })
+                    }
+                }
+                .None => ()
+            }
+            continue(i + 1)
+        }
+        let is_md: bool = match skill_ext(ename) {
+            .Some(e) => ex_ascii_lower(e) == "md",
+            .None => false,
+        }
+        if !is_md { continue(i + 1) }
+        let stem_opt = skill_file_stem(ename)
+        if stem_opt is .Some(stem) {
+            if stem.len() == 0 { continue(i + 1) }
+            let size: u64 = 0u64
+            let mod_ms: Option<u64> = .None
+            match stat_opt(path) {
+                .Some(st) => {
+                    size = st.len
+                    mod_ms = modified_ms_of(st)
+                }
+                .None => ()
+            }
+            items.push(SkillItem {
+                client: "${src.client}",
+                kind: "${src.kind}",
+                name: take_chars(stem, 128),
+                path: path.clone(),
+                size_bytes: size,
+                modified_at_ms: mod_ms,
+            })
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+priv fn skill_count_inc(mut entries: Vec<(str, u64)>, key: str) {
+    let n = entries.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            entries.push((key.clone(), 1u64))
+            break
+        }
+        if entries[i].0 == key {
+            let old = entries[i].1
+            entries[i].1 = old + 1
+            break
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn clone_skill_item(it: SkillItem) -> SkillItem {
+    SkillItem {
+        client: "${it.client}",
+        kind: "${it.kind}",
+        name: "${it.name}",
+        path: "${it.path}",
+        size_bytes: it.size_bytes,
+        modified_at_ms: it.modified_at_ms,
+    }
+}
+
+pub fn build_skills_snapshot(home: str, scanned_at_ns: i64) -> SkillsSnapshot needs { std.sys.Fs } {
+    let items: Vec<SkillItem> = Vec.new<SkillItem>()
+    let truncated: bool = false
+    let sources = skill_sources()
+    loop (si: u64 = 0) {
+        if si >= sources.len() { break }
+        let src = sources[si]
+        let cut = scan_skill_source(home, src, mut items)
+        if cut { truncated = true }
+        continue(si + 1)
+    }
+    items.sort_by(|a: SkillItem, b: SkillItem| -> Ordering {
+        let c1 = std.text.cmp(a.client, b.client)
+        let c2 = std.text.cmp(a.kind, b.kind)
+        let c3 = std.text.cmp(a.name, b.name)
+        match c1 {
+            .Equal => match c2 {
+                .Equal => c3,
+                _ => c2,
+            },
+            _ => c1,
+        }
+    })
+    let by_kind: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let by_client: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        skill_count_inc(mut by_kind, "${items[i].kind}")
+        skill_count_inc(mut by_client, "${items[i].client}")
+        continue(i + 1)
+    }
+    by_kind.sort_by(|a: (str, u64), b: (str, u64)| -> Ordering { std.text.cmp(a.0, b.0) })
+    by_client.sort_by(|a: (str, u64), b: (str, u64)| -> Ordering { std.text.cmp(a.0, b.0) })
+    let kept: Vec<SkillItem> = Vec.new<SkillItem>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        kept.push(clone_skill_item(items[i]))
+        continue(i + 1)
+    }
+    SkillsSnapshot {
+        scanned_at_ns: scanned_at_ns,
+        items: kept,
+        counts_by_kind: by_kind,
+        counts_by_client: by_client,
+        truncated: truncated,
+    }
+}
+
+priv fn is_equal_ord(o: Ordering) -> bool {
+    match o {
+        .Equal => true,
+        _ => false,
+    }
+}
+
+pub fn pairs_to_j(xs: Vec<(str, u64)>) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        f.push(fld(xs[i].0.clone(), jnum(xs[i].1)))
+        continue(i + 1)
+    }
+    .Obj(f)
+}
+
+pub fn skill_item_to_j(it: SkillItem) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("client", jstr(it.client)))
+    f.push(fld("kind", jstr(it.kind)))
+    f.push(fld("name", jstr(it.name)))
+    f.push(fld("path", jstr(it.path)))
+    f.push(fld("sizeBytes", jnum(it.size_bytes)))
+    if it.modified_at_ms is .Some(m) {
+        f.push(fld("modifiedAtMs", jnum(m)))
+    } else {
+        f.push(fld("modifiedAtMs", .Null))
+    }
+    .Obj(f)
+}
+
+pub fn skills_snapshot_json(s: SkillsSnapshot) -> str {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("scannedAt", jstr(rfc3339_utc_z(std.time.Timestamp { ns: s.scanned_at_ns }))))
+    let arr: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= s.items.len() { break }
+        arr.push(skill_item_to_j(s.items[i]))
+        continue(i + 1)
+    }
+    f.push(fld("items", .Arr(arr)))
+    f.push(fld("countsByKind", pairs_to_j(s.counts_by_kind)))
+    f.push(fld("countsByClient", pairs_to_j(s.counts_by_client)))
+    f.push(fld("truncated", jbool(s.truncated)))
+    pretty(.Obj(f))
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "switchboard"
+    version: "0.1.0"
+    src: "."
+    entry: "switchboard.main"
+    deps: [Dep { name: "regex", source: .Blood }]
+}

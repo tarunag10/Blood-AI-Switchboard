@@ -1,0 +1,58 @@
+namespace switchboard
+
+pub const CORE_CONTRACT_VERSION: u32 = 1
+
+@derive(Copy)
+pub enum ExecutionMode {
+    ObserveOnly,
+}
+
+@derive(Copy)
+pub enum PlanningStrategy {
+    DeterministicEndpoint,
+}
+
+@derive(Copy)
+pub enum HarnessSurface {
+    Cli,
+    Desktop,
+    Workbench,
+}
+
+pub struct HarnessStatus {
+    pub contract_version: u32,
+    pub surface: HarnessSurface,
+    pub execution_mode: ExecutionMode,
+    pub provider_traffic_enabled: bool,
+    pub process_start_enabled: bool,
+}
+
+pub fn harness_surface_name(surface: HarnessSurface) -> str {
+    if surface is .Cli { return "cli" }
+    if surface is .Desktop { return "desktop" }
+    "workbench"
+}
+
+pub fn harness_status_local_preview(surface: HarnessSurface) -> HarnessStatus {
+    HarnessStatus {
+        contract_version: CORE_CONTRACT_VERSION,
+        surface: surface,
+        execution_mode: ExecutionMode.ObserveOnly,
+        provider_traffic_enabled: false,
+        process_start_enabled: false,
+    }
+}
+
+pub fn serialize_harness_status(status: HarnessStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"contractVersion\":")
+    b.push_u64(status.contract_version.to_u64())
+    b.push_str(",\"surface\":\"")
+    b.push_str(harness_surface_name(status.surface))
+    b.push_str("\",\"executionMode\":\"observe_only\",\"providerTrafficEnabled\":")
+    push_json_bool(mut b, status.provider_traffic_enabled)
+    b.push_str(",\"processStartEnabled\":")
+    push_json_bool(mut b, status.process_start_enabled)
+    b.push_byte(125)
+    must_str(b)
+}

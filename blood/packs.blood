@@ -1,0 +1,884 @@
+namespace switchboard
+
+pub const INDEXER_VERSION: str = "path-graph-v13"
+
+pub fn js_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn js_includes(s: str, needle: str) -> bool {
+    has_sub(s, needle)
+}
+
+pub fn score_role(role: str) -> i64 {
+    if role == "source" { 18 }
+    else if role == "test" { 14 }
+    else if role == "config" { 10 }
+    else if role == "docs" { 6 }
+    else if role == "asset" { 0 }
+    else if role == "lockfile" { 2 }
+    else if role == "generated" { 0 }
+    else if role == "unknown" { 1 }
+    else { 0 }
+}
+
+pub fn normalize_task_query_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let low = js_lower(query)
+    let n = low.len()
+    let i: u64 = 0
+    while i <= n {
+        let start = i
+        while i < n && is_term_char(low.byte(i)) { i = i + 1 }
+        if i > start {
+            let term = "${low[start..i]}"
+            if term.len() >= 3 && !out.contains(term.clone()) && out.len() < 16 {
+                out.push(term)
+            }
+        } else if i < n {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn is_term_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 47u8 || b == 45u8
+}
+
+pub fn slugify_task_id(task: str) -> str {
+    let low = js_lower(task)
+    let out = std.bytes.Bytes.new()
+    let last_us = false
+    let i: u64 = 0
+    while i < low.len() {
+        let b = low.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+            last_us = false
+        } else {
+            if !last_us { out.push_byte(95u8) }
+            last_us = true
+        }
+        i = i + 1
+    }
+    let raw = std.bytes.to_str(out.view_of()) ?? ""
+    let s = raw.clone()
+    while s.len() > 0 && s.byte(0) == 95u8 { s = "${s[1..s.len()]}" }
+    while s.len() > 0 && s.byte(s.len() - 1) == 95u8 { s = "${s[0..s.len() - 1]}" }
+    if s.len() == 0 { "context" } else { s }
+}
+
+pub struct GraphHints {
+    pub entrypoints: Vec<str>,
+    pub tests: Vec<str>,
+    pub config_hubs: Vec<str>,
+    pub dependency_hubs: Vec<str>,
+    pub reverse_hubs: Vec<str>,
+}
+
+pub fn build_task_graph_hints(files: [FileSig], graph: Graph) -> GraphHints {
+    let ep: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < graph.entrypoints.len() { ep.push(files[graph.entrypoints[i]].path.clone()); i = i + 1 }
+    let ts: Vec<str> = Vec.new<str>()
+    let i2: u64 = 0
+    while i2 < graph.likely_tests.len() { ts.push(files[graph.likely_tests[i2]].path.clone()); i2 = i2 + 1 }
+    let ch: Vec<str> = Vec.new<str>()
+    let i3: u64 = 0
+    while i3 < graph.config_hubs.len() { ch.push(files[graph.config_hubs[i3]].path.clone()); i3 = i3 + 1 }
+    let dh: Vec<str> = Vec.new<str>()
+    let i4: u64 = 0
+    while i4 < graph.dependency_hubs.len() { dh.push(files[graph.dependency_hubs[i4]].path.clone()); i4 = i4 + 1 }
+    let rh: Vec<str> = Vec.new<str>()
+    let i5: u64 = 0
+    while i5 < graph.reverse_hubs.len() { rh.push(graph.reverse_hubs[i5].label.clone()); i5 = i5 + 1 }
+    GraphHints { entrypoints: ep, tests: ts, config_hubs: ch, dependency_hubs: dh, reverse_hubs: rh }
+}
+
+pub fn rank_file_for_task(file: FileSig, query_terms: [str], hints: GraphHints) -> Rank {
+    let score: i64 = score_role(file.role)
+    let reasons: Vec<str> = Vec.new<str>()
+    let risks: Vec<str> = Vec.new<str>()
+    if score > 0 { reasons.push("${file.role} file") }
+    if hints.entrypoints.contains(file.path.clone()) {
+        score = score + 18
+        reasons.push("likely entrypoint".clone())
+    }
+    if hints.tests.contains(file.path.clone()) {
+        score = score + 10
+        reasons.push("likely test".clone())
+    }
+    if hints.config_hubs.contains(file.path.clone()) {
+        score = score + 8
+        reasons.push("config hub".clone())
+    }
+    if hints.dependency_hubs.contains(file.path.clone()) {
+        score = score + 6
+        reasons.push("dependency hub".clone())
+    }
+    if hints.reverse_hubs.contains(file.path.clone()) {
+        score = score + 14
+        reasons.push("reverse dependency hub".clone())
+    }
+    let normalized_path = js_lower(file.path)
+    let i: u64 = 0
+    while i < query_terms.len() {
+        let term = query_terms[i]
+        if has_sub(normalized_path, term) {
+            score = score + 16
+            reasons.push("path matches \"${term}\"")
+        }
+        i = i + 1
+    }
+    if file.estimated_tokens > 4000 {
+        score = score - 8
+        risks.push("large file may crowd out narrower context".clone())
+    }
+    if !file.include_by_default {
+        score = 0
+        risks.push("not included by default".clone())
+    }
+    if score < 0 { score = 0 }
+    if reasons.len() == 0 { reasons.push("low-confidence contextual match".clone()) }
+    Rank {
+        path: file.path.clone(),
+        score: score,
+        estimated_tokens: file.estimated_tokens,
+        reasons: reasons,
+        risks: risks,
+    }
+}
+
+pub fn sort_ranks(mut ranks: Vec<Rank>) {
+    ranks.sort_by(|a: Rank, b: Rank| -> Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.estimated_tokens < b.estimated_tokens { .Less }
+        else if a.estimated_tokens > b.estimated_tokens { .Greater }
+        else {
+            let c = collate_cmp(a.path, b.path)
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
+    })
+}
+
+pub fn sort_ranks_test(mut ranks: Vec<Rank>) {
+    ranks.sort_by(|a: Rank, b: Rank| -> Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else {
+            let c = collate_cmp(a.path, b.path)
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
+    })
+}
+
+pub fn task_commands_for_query(task: str, query_terms: [str]) -> Vec<str> {
+    let joined = "${task} ${join_strs(query_terms, " ")}"
+    let out: Vec<str> = Vec.new<str>()
+    if has_sub(joined, "test") || has_sub(joined, "verify") || has_sub(joined, "smoke") ||
+        has_sub(joined, "release") || has_sub(joined, "build") {
+        out.push("npm test".clone())
+        out.push("npm run build".clone())
+    }
+    if has_sub(joined, "release") || has_sub(joined, "smoke") {
+        out.push("npm run smoke:preflight".clone())
+        out.push("npm run release:report:check".clone())
+    }
+    if has_sub(joined, "rust") || has_sub(joined, "tauri") || has_sub(joined, "desktop") {
+        out.push("npm run test:desktop".clone())
+    }
+    if out.len() == 0 { out.push("npm test".clone()) }
+    out
+}
+
+pub fn build_task_context_pack(files: [FileSig], included: [u64], graph: Graph, task: str, query: str, budget_tokens: u64) -> TaskPack {
+    build_task_context_pack_opt(files, included, graph, task, query, .Some(budget_tokens))
+}
+
+pub fn build_task_context_pack_opt(files: [FileSig], included: [u64], graph: Graph, task: str, query: str, budget_opt: Option<u64>) -> TaskPack {
+    let budget_tokens = match budget_opt { .Some(x) => x, .None => 0 }
+    let query_terms = normalize_task_query_terms(query)
+    let hints = build_task_graph_hints(files, graph)
+    let ranked: Vec<Rank> = Vec.new<Rank>()
+    let i: u64 = 0
+    while i < included.len() {
+        let file = files[included[i]]
+        if file.include_by_default && file.role != "test" {
+            let r = rank_file_for_task(file, query_terms.view_of(), hints.clone())
+            if r.score > 0 { ranked.push(move r) }
+        }
+        i = i + 1
+    }
+    sort_ranks(mut ranked)
+    let selected: Vec<Rank> = Vec.new<Rank>()
+    let token_total: u64 = 0
+    let ri: u64 = 0
+    while ri < ranked.len() {
+        if selected.len() >= 24 { break }
+        let est = ranked[ri].estimated_tokens
+        if !(selected.len() > 0 && token_total + est > budget_tokens) {
+            token_total = token_total + est
+            selected.push(move ranked[ri].clone())
+        }
+        ri = ri + 1
+    }
+    let tests_all: Vec<Rank> = Vec.new<Rank>()
+    let ii: u64 = 0
+    while ii < included.len() {
+        let file = files[included[ii]]
+        if file.include_by_default && file.role == "test" {
+            let r = rank_file_for_task(file, query_terms.view_of(), hints.clone())
+            if r.score > 0 {
+                let in_sel = false
+                let s: u64 = 0
+                while s < selected.len() {
+                    if selected[s].path == r.path { in_sel = true }
+                    s = s + 1
+                }
+                if !in_sel { tests_all.push(move r) }
+            }
+        }
+        ii = ii + 1
+    }
+    sort_ranks_test(mut tests_all)
+    let tests: Vec<Rank> = Vec.new<Rank>()
+    let ti: u64 = 0
+    while ti < tests_all.len() && ti < 8 {
+        tests.push(move tests_all[ti].clone())
+        ti = ti + 1
+    }
+    let omitted: Vec<Rank> = Vec.new<Rank>()
+    let oi: u64 = 0
+    while oi < ranked.len() {
+        if omitted.len() >= 12 { break }
+        let in_sel = false
+        let s: u64 = 0
+        while s < selected.len() {
+            if selected[s].path == ranked[oi].path { in_sel = true }
+            s = s + 1
+        }
+        if !in_sel { omitted.push(move ranked[oi].clone()) }
+        oi = oi + 1
+    }
+    TaskPack {
+        id: "task_${slugify_task_id(task)}",
+        task: task.clone(),
+        budget_tokens: budget_tokens,
+        budget_null: budget_opt is .None,
+        files: selected,
+        tests: tests,
+        commands: task_commands_for_query(task, query_terms.view_of()),
+        omitted: omitted,
+    }
+}
+
+pub fn build_pack(files: [FileSig], included: [u64], id: str, title: str, purpose: str, roles: [str], full_scan: u64) -> Pack {
+    let picked: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0
+    while i < included.len() {
+        let idx = included[i]
+        let role = files[idx].role
+        let ok = false
+        let r: u64 = 0
+        while r < roles.len() {
+            if role == roles[r] { ok = true }
+            r = r + 1
+        }
+        if ok { picked.push(idx) }
+        i = i + 1
+    }
+    picked.sort_by(|a: u64, b: u64| -> Ordering {
+        let fa = files[a]
+        let fb = files[b]
+        if fa.estimated_tokens < fb.estimated_tokens { .Less }
+        else if fa.estimated_tokens > fb.estimated_tokens { .Greater }
+        else {
+            let c = collate_cmp(fa.path, fb.path)
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
+    })
+    let out: Vec<u64> = Vec.new<u64>()
+    let total: u64 = 0
+    let j: u64 = 0
+    while j < picked.len() && j < 40 {
+        let idx = picked[j]
+        total = total + files[idx].estimated_tokens
+        out.push(idx)
+        j = j + 1
+    }
+    Pack {
+        id: id.clone(),
+        title: title.clone(),
+        purpose: purpose.clone(),
+        estimated_tokens: total,
+        savings_tenths: savings_tenths(total, full_scan),
+        files: out,
+        compressed: false,
+        compression: .None,
+    }
+}
+
+pub fn build_summary(repo_root: str) -> Summary needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let walked = walk_repo(repo_root)?
+    walked.sort_by(|a: WalkFile, b: WalkFile| -> Ordering {
+        let c = collate_cmp(a.path, b.path)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+    })
+    let limit = if walked.len() < MAX_SCAN_FILES { walked.len() } else { MAX_SCAN_FILES }
+    let files: Vec<FileSig> = Vec.new<FileSig>()
+    let included: Vec<u64> = Vec.new<u64>()
+    let role_counts: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let full_scan: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        let w = walked[i]
+        let sig = classify(w.path, w.bytes)
+        full_scan = full_scan + sig.estimated_tokens
+        let found: i64 = -1i64
+        let k: u64 = 0
+        while k < role_counts.len() {
+            if role_counts[k].0 == sig.role { found = k.to_i64() }
+            k = k + 1
+        }
+        if found >= 0 {
+            let n = found.to_u64()
+            let c = role_counts[n]
+            role_counts[n] = (c.0.clone(), c.1 + 1)
+        } else {
+            role_counts.push((sig.role.clone(), 1))
+        }
+        if sig.include_by_default { included.push(i) }
+        files.push(move sig)
+        i = i + 1
+    }
+    let total_files = files.len()
+    let indexed_files = included.len()
+    let graph = build_graph_summary(repo_root, files.view_of(), included.view_of())
+    let task_packs: Vec<TaskPack> = Vec.new<TaskPack>()
+    task_packs.push(build_task_context_pack(files.view_of(), included.view_of(), graph.clone(), "implementation", "implementation app feature UI state", 8000))
+    task_packs.push(build_task_context_pack(files.view_of(), included.view_of(), graph.clone(), "verification", "test build smoke release validation", 6000))
+    let packs: Vec<Pack> = Vec.new<Pack>()
+    let roles_impl = ["source", "config"]
+    let roles_ver = ["test", "config"]
+    let roles_hand = ["docs", "config"]
+    let roles_risk = ["source", "test", "config"]
+    let roles_rel = ["test", "docs", "config"]
+    packs.push(build_pack(files.view_of(), included.view_of(), "implementation", "Implementation Pack", "Source files likely needed feature work.", roles_impl, full_scan))
+    packs.push(build_pack(files.view_of(), included.view_of(), "verification", "Verification Pack", "Tests, scripts, config likely needed before committing.", roles_ver, full_scan))
+    packs.push(build_pack(files.view_of(), included.view_of(), "handoff", "Handoff Pack", "Docs project metadata useful for another agent or maintainer.", roles_hand, full_scan))
+    packs.push(build_pack(files.view_of(), included.view_of(), "risk_review", "Risk Review Pack", "Source, tests, and config likely needed for regression or security review.", roles_risk, full_scan))
+    packs.push(build_pack(files.view_of(), included.view_of(), "release_handoff", "Release Handoff Pack", "Verification, docs, and config useful for release readiness handoff.", roles_rel, full_scan))
+    let generated_at = iso_now()
+    Summary {
+        repo_root: repo_root.clone(),
+        indexed_at: generated_at,
+        total_files: total_files,
+        indexed_files: indexed_files,
+        skipped_files: total_files - indexed_files,
+        estimated_full_scan_tokens: full_scan,
+        role_counts: role_counts,
+        files: files,
+        included: included,
+        graph: graph,
+        task_packs: task_packs,
+        packs: packs,
+    }
+}
+
+// --- markdown formatting -----------------------------------------------------
+
+pub fn format_graph_markdown(s: Summary) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("## Repo Graph Summary".clone())
+    if s.graph.top_directories.len() > 0 {
+        lines.push("")
+        lines.push("Top directories".clone())
+        let i: u64 = 0
+        while i < s.graph.top_directories.len() {
+            let n = s.graph.top_directories[i]
+            lines.push("- ${n.label}: ${n.count} files, ~${fmt_commas(n.estimated_tokens)} tokens")
+            i = i + 1
+        }
+    }
+    if s.graph.top_languages.len() > 0 {
+        lines.push("")
+        lines.push("Top languages".clone())
+        let i: u64 = 0
+        while i < s.graph.top_languages.len() {
+            let n = s.graph.top_languages[i]
+            lines.push("- ${n.label}: ${n.count} files")
+            i = i + 1
+        }
+    }
+    if s.graph.entrypoints.len() > 0 {
+        lines.push("")
+        lines.push("Likely entrypoints".clone())
+        let i: u64 = 0
+        while i < s.graph.entrypoints.len() {
+            let f = s.files[s.graph.entrypoints[i]]
+            lines.push("- ${f.path} (${f.language})")
+            i = i + 1
+        }
+    }
+    if s.graph.likely_tests.len() > 0 {
+        lines.push("")
+        lines.push("Likely tests".clone())
+        let i: u64 = 0
+        while i < s.graph.likely_tests.len() {
+            let f = s.files[s.graph.likely_tests[i]]
+            lines.push("- ${f.path}")
+            i = i + 1
+        }
+    }
+    if s.graph.test_relationships.len() > 0 {
+        lines.push("")
+        lines.push("Test relationships".clone())
+        let i: u64 = 0
+        while i < s.graph.test_relationships.len() {
+            let e = s.graph.test_relationships[i]
+            lines.push("- ${e.test_path} -> ${e.source_path} (${e.reason})")
+            i = i + 1
+        }
+    }
+    if s.graph.config_hubs.len() > 0 {
+        lines.push("")
+        lines.push("Config hubs".clone())
+        let i: u64 = 0
+        while i < s.graph.config_hubs.len() {
+            lines.push("- ${s.files[s.graph.config_hubs[i]].path}")
+            i = i + 1
+        }
+    }
+    if s.graph.dependency_hubs.len() > 0 {
+        lines.push("")
+        lines.push("Dependency hubs".clone())
+        let i: u64 = 0
+        while i < s.graph.dependency_hubs.len() {
+            lines.push("- ${s.files[s.graph.dependency_hubs[i]].path}")
+            i = i + 1
+        }
+    }
+    if s.graph.symbols.len() > 0 {
+        lines.push("")
+        lines.push("Symbols".clone())
+        let i: u64 = 0
+        while i < s.graph.symbols.len() && i < 12 {
+            let sym = s.graph.symbols[i]
+            lines.push("- ${sym.name} (${sym.kind}) in ${sym.file}:${sym.line}")
+            i = i + 1
+        }
+    }
+    if s.graph.symbol_edges.len() > 0 {
+        lines.push("")
+        lines.push("Symbol edges".clone())
+        let i: u64 = 0
+        while i < s.graph.symbol_edges.len() && i < 8 {
+            let e = s.graph.symbol_edges[i]
+            lines.push("- ${e.from} -> ${e.to} (${e.kind}: ${e.reason})")
+            i = i + 1
+        }
+    }
+    if s.graph.import_edges.len() > 0 {
+        lines.push("")
+        lines.push("Import and dependency edges".clone())
+        let i: u64 = 0
+        while i < s.graph.import_edges.len() && i < 8 {
+            let e = s.graph.import_edges[i]
+            lines.push("- ${e.from} -> ${e.to} (${e.kind}: ${e.reason})")
+            i = i + 1
+        }
+    }
+    if s.graph.reverse_hubs.len() > 0 {
+        lines.push("")
+        lines.push("Reverse dependency hubs".clone())
+        let i: u64 = 0
+        while i < s.graph.reverse_hubs.len() && i < 8 {
+            let n = s.graph.reverse_hubs[i]
+            lines.push("- ${n.label}: ${n.count} inbound links")
+            i = i + 1
+        }
+    }
+    join_strs(lines.view_of(), "\n")
+}
+
+pub fn format_single_pack_markdown(s: Summary, pack: Pack) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# ${pack.title}: ${s.repo_root}")
+    lines.push("")
+    lines.push(pack.purpose.clone())
+    lines.push("Safety: read-only context pack; secret-like paths excluded; repository not modified.".clone())
+    lines.push("Estimated full scan tokens: ${fmt_commas(s.estimated_full_scan_tokens)}")
+    lines.push("Estimated pack tokens: ${fmt_commas(pack.estimated_tokens)}")
+    let avoided = if s.estimated_full_scan_tokens > pack.estimated_tokens { s.estimated_full_scan_tokens - pack.estimated_tokens } else { 0 }
+    lines.push("Estimated tokens avoided: ${fmt_commas(avoided)}")
+    lines.push("Estimated savings vs full scan: ${tenths_fixed1(pack.savings_tenths)}%")
+    lines.push("")
+    lines.push(format_graph_markdown(s))
+    lines.push("")
+    lines.push(format_repo_map_context_markdown(s.repo_root))
+    lines.push("")
+    lines.push("## Files".clone())
+    let i: u64 = 0
+    while i < pack.files.len() {
+        let f = s.files[pack.files[i]]
+        let tok = pack_file_tokens(pack, f)
+        lines.push("- ${f.path} (${f.role}, ${f.language}, ~${fmt_commas(tok)} tokens)")
+        i = i + 1
+    }
+    join_strs(lines.view_of(), "\n")
+}
+
+// --- JSON builders -----------------------------------------------------------
+
+pub fn is_generated_pack_path(path: str) -> bool {
+    let parts = split_char(std.text.ascii_lower_str(path), 47u8)
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let seg = parts[i]
+        if seg == "dist" || seg == "build" || seg == "coverage" || seg == "node_modules" || seg == "target" {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn pack_file_tokens(pack: Pack, f: FileSig) -> u64 {
+    if pack.compressed && !is_generated_pack_path(f.path) { 1 } else { f.estimated_tokens }
+}
+
+pub fn signal_json(f: FileSig) -> ri_J {
+    signal_json_tokens(f, f.estimated_tokens)
+}
+
+pub fn signal_json_tokens(f: FileSig, tokens: u64) -> ri_J {
+    let reasons: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < f.reasons.len() { reasons.push(ri_J.Str(f.reasons[i].clone())); i = i + 1 }
+    ri_J.Obj(vec_jm([
+        ("path", ri_J.Str(f.path.clone())),
+        ("role", ri_J.Str(f.role.clone())),
+        ("language", ri_J.Str(f.language.clone())),
+        ("estimatedTokens", ri_J.Num("${tokens}")),
+        ("includeByDefault", ri_J.Bool(f.include_by_default)),
+        ("reasons", ri_J.Arr(reasons)),
+    ]))
+}
+
+pub fn node_json(n: GraphNode) -> ri_J {
+    let ex: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < n.examples.len() { ex.push(ri_J.Str(n.examples[i].clone())); i = i + 1 }
+    ri_J.Obj(vec_jm([
+        ("label", ri_J.Str(n.label.clone())),
+        ("count", ri_J.Num("${n.count}")),
+        ("estimatedTokens", ri_J.Num("${n.estimated_tokens}")),
+        ("examples", ri_J.Arr(ex)),
+    ]))
+}
+
+pub fn edge_json(e: Edge) -> ri_J {
+    ri_J.Obj(vec_jm([
+        ("from", ri_J.Str(e.from.clone())),
+        ("to", ri_J.Str(e.to.clone())),
+        ("kind", ri_J.Str(e.kind.clone())),
+        ("reason", ri_J.Str(e.reason.clone())),
+    ]))
+}
+
+pub fn symbol_json(sym: Symbol) -> ri_J {
+    let parent: ri_J = match sym.parent {
+        .Some(p) => ri_J.Str(p.clone()),
+        .None => ri_J.Null,
+    }
+    ri_J.Obj(vec_jm([
+        ("name", ri_J.Str(sym.name.clone())),
+        ("kind", ri_J.Str(sym.kind.clone())),
+        ("file", ri_J.Str(sym.file.clone())),
+        ("line", ri_J.Num("${sym.line}")),
+        ("parent", parent),
+    ]))
+}
+
+pub fn rank_json(r: Rank) -> ri_J {
+    let reasons: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < r.reasons.len() { reasons.push(ri_J.Str(r.reasons[i].clone())); i = i + 1 }
+    let risks: Vec<ri_J> = Vec.new<ri_J>()
+    let j: u64 = 0
+    while j < r.risks.len() { risks.push(ri_J.Str(r.risks[j].clone())); j = j + 1 }
+    ri_J.Obj(vec_jm([
+        ("path", ri_J.Str(r.path.clone())),
+        ("score", ri_J.Num("${r.score}")),
+        ("estimatedTokens", ri_J.Num("${r.estimated_tokens}")),
+        ("reasons", ri_J.Arr(reasons)),
+        ("risks", ri_J.Arr(risks)),
+    ]))
+}
+
+pub fn task_pack_json(tp: TaskPack) -> ri_J {
+    let fl: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < tp.files.len() { fl.push(rank_json(tp.files[i])); i = i + 1 }
+    let tl: Vec<ri_J> = Vec.new<ri_J>()
+    let j: u64 = 0
+    while j < tp.tests.len() { tl.push(rank_json(tp.tests[j])); j = j + 1 }
+    let cl: Vec<ri_J> = Vec.new<ri_J>()
+    let k: u64 = 0
+    while k < tp.commands.len() { cl.push(ri_J.Str(tp.commands[k].clone())); k = k + 1 }
+    let ol: Vec<ri_J> = Vec.new<ri_J>()
+    let o: u64 = 0
+    while o < tp.omitted.len() { ol.push(rank_json(tp.omitted[o])); o = o + 1 }
+    ri_J.Obj(vec_jm([
+        ("id", ri_J.Str(tp.id.clone())),
+        ("task", ri_J.Str(tp.task.clone())),
+        ("budgetTokens", if tp.budget_null { ri_J.Null } else { ri_J.Num("${tp.budget_tokens}") }),
+        ("files", ri_J.Arr(fl)),
+        ("tests", ri_J.Arr(tl)),
+        ("commands", ri_J.Arr(cl)),
+        ("omitted", ri_J.Arr(ol)),
+    ]))
+}
+
+pub fn pack_json(s: Summary, p: Pack) -> ri_J {
+    let fl: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < p.files.len() {
+        let f = s.files[p.files[i]]
+        fl.push(signal_json_tokens(f, pack_file_tokens(p, f)))
+        i = i + 1
+    }
+    if p.compression is .Some(meta) {
+        return ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(p.id.clone())),
+            ("title", ri_J.Str(p.title.clone())),
+            ("purpose", ri_J.Str(p.purpose.clone())),
+            ("estimatedTokens", ri_J.Num("${p.estimated_tokens}")),
+            ("savingsVsFullScanPct", ri_J.Num(tenths_to_js(p.savings_tenths))),
+            ("files", ri_J.Arr(fl)),
+            ("compression", meta.clone()),
+        ]))
+    }
+    ri_J.Obj(vec_jm([
+        ("id", ri_J.Str(p.id.clone())),
+        ("title", ri_J.Str(p.title.clone())),
+        ("purpose", ri_J.Str(p.purpose.clone())),
+        ("estimatedTokens", ri_J.Num("${p.estimated_tokens}")),
+        ("savingsVsFullScanPct", ri_J.Num(tenths_to_js(p.savings_tenths))),
+        ("files", ri_J.Arr(fl)),
+    ]))
+}
+
+pub fn graph_json(s: Summary) -> ri_J {
+    let dirs: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < s.graph.top_directories.len() { dirs.push(node_json(s.graph.top_directories[i])); i = i + 1 }
+    let langs: Vec<ri_J> = Vec.new<ri_J>()
+    let i2: u64 = 0
+    while i2 < s.graph.top_languages.len() { langs.push(node_json(s.graph.top_languages[i2])); i2 = i2 + 1 }
+    let eps: Vec<ri_J> = Vec.new<ri_J>()
+    let i3: u64 = 0
+    while i3 < s.graph.entrypoints.len() { eps.push(signal_json(s.files[s.graph.entrypoints[i3]])); i3 = i3 + 1 }
+    let tests: Vec<ri_J> = Vec.new<ri_J>()
+    let i4: u64 = 0
+    while i4 < s.graph.likely_tests.len() { tests.push(signal_json(s.files[s.graph.likely_tests[i4]])); i4 = i4 + 1 }
+    let trels: Vec<ri_J> = Vec.new<ri_J>()
+    let i5: u64 = 0
+    while i5 < s.graph.test_relationships.len() {
+        let t = s.graph.test_relationships[i5]
+        trels.push(ri_J.Obj(vec_jm([
+            ("testPath", ri_J.Str(t.test_path.clone())),
+            ("sourcePath", ri_J.Str(t.source_path.clone())),
+            ("reason", ri_J.Str(t.reason.clone())),
+        ])))
+        i5 = i5 + 1
+    }
+    let configs: Vec<ri_J> = Vec.new<ri_J>()
+    let i6: u64 = 0
+    while i6 < s.graph.config_hubs.len() { configs.push(signal_json(s.files[s.graph.config_hubs[i6]])); i6 = i6 + 1 }
+    let deps: Vec<ri_J> = Vec.new<ri_J>()
+    let i7: u64 = 0
+    while i7 < s.graph.dependency_hubs.len() { deps.push(signal_json(s.files[s.graph.dependency_hubs[i7]])); i7 = i7 + 1 }
+    let iedges: Vec<ri_J> = Vec.new<ri_J>()
+    let i8: u64 = 0
+    while i8 < s.graph.import_edges.len() { iedges.push(edge_json(s.graph.import_edges[i8])); i8 = i8 + 1 }
+    let rev: Vec<ri_J> = Vec.new<ri_J>()
+    let i9: u64 = 0
+    while i9 < s.graph.reverse_hubs.len() {
+        let n = s.graph.reverse_hubs[i9]
+        let ex: Vec<ri_J> = Vec.new<ri_J>()
+        let e: u64 = 0
+        while e < n.examples.len() { ex.push(ri_J.Str(n.examples[e].clone())); e = e + 1 }
+        rev.push(ri_J.Obj(vec_jm([
+            ("label", ri_J.Str(n.label.clone())),
+            ("count", ri_J.Num("${n.count}")),
+            ("estimatedTokens", ri_J.Num("${n.estimated_tokens}")),
+            ("examples", ri_J.Arr(ex)),
+        ])))
+        i9 = i9 + 1
+    }
+    let syms: Vec<ri_J> = Vec.new<ri_J>()
+    let i10: u64 = 0
+    while i10 < s.graph.symbols.len() { syms.push(symbol_json(s.graph.symbols[i10])); i10 = i10 + 1 }
+    let sedges: Vec<ri_J> = Vec.new<ri_J>()
+    let i11: u64 = 0
+    while i11 < s.graph.symbol_edges.len() { sedges.push(edge_json(s.graph.symbol_edges[i11])); i11 = i11 + 1 }
+    ri_J.Obj(vec_jm([
+        ("topDirectories", ri_J.Arr(dirs)),
+        ("topLanguages", ri_J.Arr(langs)),
+        ("entrypoints", ri_J.Arr(eps)),
+        ("likelyTests", ri_J.Arr(tests)),
+        ("testRelationships", ri_J.Arr(trels)),
+        ("configHubs", ri_J.Arr(configs)),
+        ("dependencyHubs", ri_J.Arr(deps)),
+        ("importEdges", ri_J.Arr(iedges)),
+        ("reverseDependencyHubs", ri_J.Arr(rev)),
+        ("symbols", ri_J.Arr(syms)),
+        ("symbolEdges", ri_J.Arr(sedges)),
+    ]))
+}
+
+pub fn index_metadata_json(s: Summary) -> ri_J {
+    let fps: Vec<ri_J> = Vec.new<ri_J>()
+    let skipped: Vec<ri_J> = Vec.new<ri_J>()
+    let ginputs: Vec<ri_J> = Vec.new<ri_J>()
+    let cache = std.bytes.Bytes.new()
+    cache.push_str("1|")
+    cache.push_str(INDEXER_VERSION)
+    cache.push_str("|metadata-fingerprint-v1|")
+    cache.push_str(s.repo_root)
+    let i: u64 = 0
+    while i < s.files.len() {
+        let f = s.files[i]
+        let fp = hash_string("${f.path}:${f.bytes}")
+        if f.include_by_default {
+            fps.push(ri_J.Obj(vec_jm([
+                ("path", ri_J.Str(f.path.clone())),
+                ("bytes", ri_J.Num("${f.bytes}")),
+                ("modifiedUnixMs", ri_J.Num("0".clone())),
+                ("fingerprint", ri_J.Str(fp.clone())),
+            ])))
+            cache.push_str("|")
+            cache.push_str(f.path)
+            cache.push_str(":")
+            cache.push_u64(f.bytes)
+            cache.push_str(":")
+            cache.push_str(fp)
+        }
+        i = i + 1
+    }
+    let gi_source: Vec<ri_J> = Vec.new<ri_J>()
+    let j: u64 = 0
+    while j < s.files.len() {
+        let f = s.files[j]
+        if f.include_by_default && (f.role == "source" || f.role == "test" || f.role == "config") {
+            let fp = hash_string("${f.path}:${f.bytes}")
+            ginputs.push(ri_J.Obj(vec_jm([
+                ("path", ri_J.Str(f.path.clone())),
+                ("role", ri_J.Str(f.role.clone())),
+                ("language", ri_J.Str(f.language.clone())),
+                ("bytes", ri_J.Num("${f.bytes}")),
+                ("fingerprint", ri_J.Str(fp)),
+            ])))
+            cache.push_str("|graph:")
+            cache.push_str(f.path)
+            cache.push_str(":")
+            cache.push_str(f.role)
+            cache.push_str(":")
+            cache.push_str(hash_string("${f.path}:${f.bytes}"))
+        }
+        j = j + 1
+    }
+    // skipped files sorted by displayed path
+    let skip_items: Vec<(str, ri_J)> = Vec.new<(str, ri_J)>()
+    let k: u64 = 0
+    while k < s.files.len() {
+        let f = s.files[k]
+        if !f.include_by_default {
+            let display = if f.reasons.contains("secret-like path excluded".clone()) { "<secret-like path>".clone() } else { f.path.clone() }
+            let reasons: Vec<ri_J> = Vec.new<ri_J>()
+            if f.reasons.len() > 0 {
+                let r: u64 = 0
+                while r < f.reasons.len() { reasons.push(ri_J.Str(f.reasons[r].clone())); r = r + 1 }
+            } else {
+                reasons.push(ri_J.Str("not included in default repo index".clone()))
+            }
+            skip_items.push((display.clone(), ri_J.Obj(vec_jm([
+                ("path", ri_J.Str(display)),
+                ("role", ri_J.Str(f.role.clone())),
+                ("reasons", ri_J.Arr(reasons)),
+            ]))))
+        }
+        k = k + 1
+    }
+    skip_items.sort_by(|a: (str, ri_J), b: (str, ri_J)| -> Ordering {
+        let c = collate_cmp(a.0, b.0)
+        if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+    })
+    let si: u64 = 0
+    while si < skip_items.len() {
+        skipped.push(skip_items[si].1.clone())
+        si = si + 1
+    }
+    let cache_key = hash_string(std.bytes.to_str(cache.view_of()) ?? "")
+    let _ = gi_source
+    ri_J.Obj(vec_jm([
+        ("schemaVersion", ri_J.Num("1".clone())),
+        ("indexerVersion", ri_J.Str(INDEXER_VERSION.clone())),
+        ("parserVersion", ri_J.Str("metadata-fingerprint-v1".clone())),
+        ("cacheKey", ri_J.Str(cache_key)),
+        ("cacheState", ri_J.Str("new".clone())),
+        ("generatedAt", ri_J.Str(s.indexed_at.clone())),
+        ("previousIndexedAt", ri_J.Null),
+        ("fileCount", ri_J.Num("${s.total_files}")),
+        ("indexedFileCount", ri_J.Num("${s.indexed_files}")),
+        ("skippedFileCount", ri_J.Num("${s.skipped_files}")),
+        ("fileFingerprints", ri_J.Arr(fps)),
+        ("skippedFiles", ri_J.Arr(skipped)),
+        ("graphInputs", ri_J.Arr(ginputs)),
+    ]))
+}
+
+pub fn summary_json(s: Summary) -> ri_J {
+    let rc: Vec<ri_JM> = Vec.new<ri_JM>()
+    let i: u64 = 0
+    while i < s.role_counts.len() {
+        rc.push(ri_JM { key: s.role_counts[i].0.clone(), val: ri_J.Num("${s.role_counts[i].1}") })
+        i = i + 1
+    }
+    let tps: Vec<ri_J> = Vec.new<ri_J>()
+    let j: u64 = 0
+    while j < s.task_packs.len() { tps.push(task_pack_json(s.task_packs[j].clone())); j = j + 1 }
+    let ps: Vec<ri_J> = Vec.new<ri_J>()
+    let k: u64 = 0
+    while k < s.packs.len() { ps.push(pack_json(s, s.packs[k].clone())); k = k + 1 }
+    ri_J.Obj(vec_jm([
+        ("repoRoot", ri_J.Str(s.repo_root.clone())),
+        ("indexedAt", ri_J.Str(s.indexed_at.clone())),
+        ("indexerVersion", ri_J.Str(INDEXER_VERSION.clone())),
+        ("totalFiles", ri_J.Num("${s.total_files}")),
+        ("indexedFiles", ri_J.Num("${s.indexed_files}")),
+        ("skippedFiles", ri_J.Num("${s.skipped_files}")),
+        ("estimatedFullScanTokens", ri_J.Num("${s.estimated_full_scan_tokens}")),
+        ("roleCounts", ri_J.Obj(rc)),
+        ("indexMetadata", index_metadata_json(s)),
+        ("graph", graph_json(s)),
+        ("taskPacks", ri_J.Arr(tps)),
+        ("packs", ri_J.Arr(ps)),
+    ]))
+}
+
+pub fn vec_jm(items: [(str, ri_J)]) -> Vec<ri_JM> {
+    let out: Vec<ri_JM> = Vec.new<ri_JM>()
+    let i: u64 = 0
+    while i < items.len() {
+        let pair = items[i]
+        out.push(ri_JM { key: pair.0.clone(), val: pair.1.clone() })
+        i = i + 1
+    }
+    out
+}

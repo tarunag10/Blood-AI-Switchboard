@@ -1,0 +1,617 @@
+namespace switchboard
+
+// Mechanical passes: whitespace normalization, repeated-line folding,
+// alias table, sentence splitting and anchor-aware selection.
+
+pub struct FoldResult {
+    pub text: str,
+    pub removed: u64,
+}
+
+pub struct AliasEntry {
+    pub alias: str,
+    pub ident: str,
+}
+
+pub struct AliasResult {
+    pub text: str,
+    pub legend: Vec<AliasEntry>,
+}
+
+pub struct RawSent {
+    pub lead: str,
+    pub text: str,
+}
+
+pub struct Sentence {
+    pub lead: str,
+    pub text: str,
+    pub mandatory: bool,
+    pub tokens: u64,
+    pub score: f64,
+    pub terms: Vec<str>,
+}
+
+pub struct SelectResult {
+    pub text: str,
+    pub omitted: u64,
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn join_lines(v: Vec<str>, cut: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= cut { break }
+        if i > 0 { out.push_byte(10u8) }
+        out.push_str(v[i])
+        continue(i + 1)
+    }
+    bt(out)
+}
+
+pub fn normalize_whitespace(text: str, collapse: bool) -> str {
+    let crlf = std.bytes.Bytes.new()
+    let n0 = text.len()
+    loop (i: u64 = 0) {
+        if i >= n0 { break }
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1 < n0 && text.byte(i + 1) == 10u8 {
+                crlf.push_byte(10u8)
+                continue(i + 2)
+            }
+            crlf.push_byte(10u8)
+            continue(i + 1)
+        }
+        crlf.push_byte(b)
+        continue(i + 1)
+    }
+    let norm = bt(crlf)
+    let n = norm.len()
+    let lines: Vec<str> = Vec.new<str>()
+    let blank_run: u64 = 0
+    loop (pos: u64 = 0) {
+        if pos > n { break }
+        let nl = loop (k: u64 = pos) {
+            if k >= n { break n }
+            if norm.byte(k) == 10u8 { break k }
+            continue(k + 1)
+        }
+        let line = norm[pos..nl]
+        let te = trim_sp_tab_end_len(line)
+        let trimmed = line[0..te]
+        if utrim(trimmed).len() == 0 {
+            blank_run += 1
+            if blank_run <= 1 && lines.len() > 0 { lines.push("") }
+        } else {
+            blank_run = 0
+            if !collapse {
+                lines.push(move trimmed.clone())
+            } else {
+                let il = loop (k: u64 = 0) {
+                    if k >= te { break k }
+                    let cb = trimmed.byte(k)
+                    if cb == 32u8 || cb == 9u8 { continue(k + 1) }
+                    break k
+                }
+                let col = std.bytes.Bytes.new()
+                col.push_str(trimmed[0..il])
+                let in_sp: bool = false
+                loop (k: u64 = il) {
+                    if k >= te { break }
+                    let cb = trimmed.byte(k)
+                    if cb == 32u8 || cb == 9u8 {
+                        if !in_sp {
+                            col.push_byte(32u8)
+                            in_sp = true
+                        }
+                        continue(k + 1)
+                    }
+                    col.push_byte(cb)
+                    in_sp = false
+                    continue(k + 1)
+                }
+                lines.push(move bt(col))
+            }
+        }
+        if nl >= n { break }
+        continue(nl + 1)
+    }
+    let cut = loop (c: u64 = lines.len()) {
+        if c == 0 { break 0u64 }
+        if lines[c - 1].len() == 0 { continue(c - 1) }
+        break c
+    }
+    join_lines(lines, cut)
+}
+
+pub fn fold_repeated_lines(text: str) -> FoldResult {
+    let n = text.len()
+    let lines: Vec<str> = Vec.new<str>()
+    loop (pos: u64 = 0) {
+        if pos > n { break }
+        let nl = loop (k: u64 = pos) {
+            if k >= n { break n }
+            if text.byte(k) == 10u8 { break k }
+            continue(k + 1)
+        }
+        lines.push(move text[pos..nl].clone())
+        if nl >= n { break }
+        continue(nl + 1)
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let removed: u64 = 0
+    let total = lines.len()
+    loop (index: u64 = 0) {
+        if index >= total { break }
+        let current = lines[index]
+        let trimmed = utrim(current)
+        let foldable = trimmed.len() > 0 && trimmed.len() <= 160 && !trimmed.starts_with("#") && !trimmed.starts_with("`")
+        if !foldable {
+            out.push(move current.clone())
+            continue(index + 1)
+        }
+        let run = loop (r: u64 = 1) {
+            if index + r >= total { break r }
+            if utrim(lines[index + r]) == trimmed { continue(r + 1) }
+            break r
+        }
+        if run >= 3 {
+            let tend = utrim_end(current)
+            out.push(move "${tend} [x${run}]")
+            removed += run - 1
+        } else {
+            loop (r: u64 = 0) {
+                if r >= run { break }
+                out.push(move current.clone())
+                continue(r + 1)
+            }
+        }
+        continue(index + run)
+    }
+    FoldResult { text: join_lines(out, out.len()), removed: removed }
+}
+
+priv fn pad8(n: u64) -> str {
+    let s = "${n}"
+    if s.len() >= 8 { return s }
+    let z = std.bytes.Bytes.new()
+    loop (k: u64 = 0) {
+        if k >= 8 - s.len() { break }
+        z.push_byte(48u8)
+        continue(k + 1)
+    }
+    z.push_str(s)
+    bt(z)
+}
+
+pub fn alias_repeated_identifiers(text: str, min_len: u64, min_count: u64) -> AliasResult {
+    let counts = Map.new<str, u64>()
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = text.byte(i)
+        if is_alpha_us(b) {
+            let e = loop (k: u64 = i) {
+                if k >= n { break k }
+                if is_us(text.byte(k)) { continue(k + 1) }
+                break k
+            }
+            let tok = text[i..e]
+            if tok.len() >= min_len && is_identifier_token(tok) {
+                let c = counts.get(tok) ?? 0
+                counts.insert(move tok.clone(), c + 1)
+            }
+            continue(e)
+        }
+        continue(i + 1)
+    }
+    let keys = counts.keys_view()
+    let sorted: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        sorted.push(move keys[i].clone())
+        continue(i + 1)
+    }
+    sorted.sort()
+    let cand_keys: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= sorted.len() { break }
+        let tok = sorted[i]
+        let c = counts.get(tok) ?? 0
+        if tok.len() >= min_len && c >= min_count {
+            let inv = 99999999 - c
+            cand_keys.push(move "${pad8(inv)}${tok}")
+        }
+        continue(i + 1)
+    }
+    cand_keys.sort()
+    let legend: Vec<AliasEntry> = Vec.new<AliasEntry>()
+    let alias_map = Map.new<str, str>()
+    let limit = if cand_keys.len() < 24 { cand_keys.len() } else { 24 }
+    loop (i: u64 = 0) {
+        if i >= limit { break }
+        let key = cand_keys[i]
+        let token = key[8..key.len()]
+        let alias = "§${i + 1}"
+        alias_map.insert(move token.clone(), move alias.clone())
+        legend.push(move AliasEntry { alias: alias, ident: token.clone() })
+        continue(i + 1)
+    }
+    if legend.len() == 0 {
+        return AliasResult { text: text.clone(), legend: legend }
+    }
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = text.byte(i)
+        if is_alpha_us(b) {
+            let e = loop (k: u64 = i) {
+                if k >= n { break k }
+                if is_us(text.byte(k)) { continue(k + 1) }
+                break k
+            }
+            let tok = text[i..e]
+            if alias_map.lookup(tok) is .Some(al) {
+                out.push_str(al)
+            } else {
+                out.push_str(tok)
+            }
+            continue(e)
+        }
+        let l = lead_len(b)
+        out.push_str(text[i..i + l])
+        continue(i + l)
+    }
+    AliasResult { text: bt(out), legend: legend }
+}
+
+pub fn legend_line(legend: Vec<AliasEntry>) -> str {
+    if legend.len() == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Legend: ")
+    loop (i: u64 = 0) {
+        if i >= legend.len() { break }
+        if i > 0 { out.push_str("; ") }
+        out.push_str(legend[i].alias)
+        out.push_str(" = ")
+        out.push_str(legend[i].ident)
+        continue(i + 1)
+    }
+    bt(out)
+}
+
+pub fn expand_aliases(text: str, legend: Vec<AliasEntry>) -> str {
+    let total = legend.len()
+    if total == 0 { return text.clone() }
+    let order: Vec<u64> = Vec.new<u64>()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        order.push(i)
+        continue(i + 1)
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let la = legend[a].alias.len()
+        let lb = legend[b].alias.len()
+        if la > lb { .Less } else if la < lb { .Greater } else { .Equal }
+    })
+    let res = text.clone()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        let e = legend[order[i]]
+        res = res.replace(e.alias.clone(), e.ident.clone())
+        continue(i + 1)
+    }
+    res
+}
+
+pub fn split_sentences(text: str) -> Vec<RawSent> {
+    let sentences: Vec<RawSent> = Vec.new<RawSent>()
+    let lead = std.bytes.Bytes.new()
+    let cur = std.bytes.Bytes.new()
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = text.byte(i)
+        let l = lead_len(b)
+        let cp = cp_at(text, i)
+        if cur.len() == 0 && is_ws_cp(cp) {
+            lead.push_str(text[i..i + l])
+            continue(i + l)
+        }
+        if b == 10u8 {
+            let cur_s = bt(cur)
+            let trimmed = utrim_end(cur_s)
+            if trimmed.len() > 0 {
+                let lead_s = bt(lead)
+                sentences.push(move RawSent { lead: lead_s, text: trimmed })
+                lead.clear()
+            } else if cur.len() > 0 {
+                lead.push_str(cur_s)
+            }
+            cur.clear()
+            if sentences.len() == 0 {
+                lead.push_byte(10u8)
+            } else {
+                lead.clear()
+                lead.push_byte(10u8)
+            }
+            continue(i + 1)
+        }
+        cur.push_str(text[i..i + l])
+        if (b == 46u8 || b == 33u8 || b == 63u8) && (i + l >= n || is_ws_cp(cp_at(text, i + l))) {
+            let cur_s = bt(cur)
+            let trimmed = utrim_end(cur_s)
+            if trimmed.len() > 0 {
+                let lead_s = bt(lead)
+                sentences.push(move RawSent { lead: lead_s, text: trimmed })
+                lead.clear()
+            } else if cur.len() > 0 {
+                lead.push_str(cur_s)
+            }
+            cur.clear()
+        }
+        continue(i + l)
+    }
+    let cur_s = bt(cur)
+    let trimmed = utrim_end(cur_s)
+    if trimmed.len() > 0 {
+        let lead_s = bt(lead)
+        sentences.push(move RawSent { lead: lead_s, text: trimmed })
+        lead.clear()
+    } else if cur.len() > 0 {
+        lead.push_str(cur_s)
+    }
+    sentences
+}
+
+
+priv fn is_stop_word(s: str) -> bool {
+    s == "the" || s == "and" || s == "for" || s == "that" || s == "with" || s == "this"
+        || s == "from" || s == "have" || s == "will" || s == "are" || s == "was" || s == "were"
+        || s == "been" || s == "being" || s == "into" || s == "onto" || s == "over" || s == "under"
+        || s == "then" || s == "than" || s == "them" || s == "they" || s == "their"
+        || s == "there" || s == "here" || s == "where" || s == "when" || s == "what" || s == "which"
+        || s == "while" || s == "would" || s == "could" || s == "should"
+        || s == "about" || s == "also" || s == "just" || s == "very" || s == "more" || s == "most"
+        || s == "some" || s == "such" || s == "only" || s == "your" || s == "you" || s == "our"
+        || s == "but" || s == "not" || s == "can" || s == "may" || s == "might" || s == "must"
+        || s == "let" || s == "its" || s == "it's" || s == "a" || s == "an" || s == "of" || s == "to"
+        || s == "in" || s == "on" || s == "is" || s == "be" || s == "as" || s == "at" || s == "by"
+        || s == "or" || s == "if" || s == "so" || s == "we" || s == "he" || s == "she" || s == "his"
+        || s == "her" || s == "has" || s == "had" || s == "do" || s == "does" || s == "did"
+        || s == "using" || s == "use" || s == "used" || s == "make" || s == "made" || s == "get"
+}
+
+priv fn has_constraint(lower: str) -> bool {
+    lower.contains("must") || lower.contains("never") || lower.contains("always")
+        || lower.contains("required") || lower.contains("require") || lower.contains("only")
+        || lower.contains("error") || lower.contains("warning") || lower.contains("important")
+        || lower.contains("ensure") || lower.contains("constraint") || lower.contains("mandatory")
+        || lower.contains("do not") || lower.contains("don't") || lower.contains("shall")
+        || lower.contains("cannot") || lower.contains("fail") || lower.contains("security")
+}
+
+pub fn terms_of(text: str) -> Vec<str> {
+    let set = Map.new<str, u64>()
+    let cur = std.bytes.Bytes.new()
+    let n = text.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = text.byte(i)
+        if is_us(b) {
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            cur.push_byte(lb)
+        } else if cur.len() > 0 {
+            let s = bt(cur)
+            if s.len() >= 3 && !is_stop_word(s) { set.insert(move s, 1) }
+            cur.clear()
+        }
+        continue(i + 1)
+    }
+    if cur.len() > 0 {
+        let s = bt(cur)
+        if s.len() >= 3 && !is_stop_word(s) { set.insert(move s, 1) }
+    }
+    let keys = set.keys_view()
+    let terms: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        terms.push(move keys[i].clone())
+        continue(i + 1)
+    }
+    terms.sort()
+    terms
+}
+
+pub fn build_sentences(text: str, keep_lower: Vec<str>) -> Vec<Sentence> {
+    let raw = split_sentences(text)
+    let total = raw.len()
+    let doc_freq = Map.new<str, u64>()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        let terms = terms_of(raw[i].text)
+        loop (j: u64 = 0) {
+            if j >= terms.len() { break }
+            let t = terms[j]
+            let c = doc_freq.get(t) ?? 0
+            doc_freq.insert(move t.clone(), c + 1)
+            continue(j + 1)
+        }
+        continue(i + 1)
+    }
+    let sentences: Vec<Sentence> = Vec.new<Sentence>()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        let lead = raw[i].lead.clone()
+        let sentence = raw[i].text.clone()
+        let lower = ascii_lower(sentence)
+        let keep_phrase: bool = loop (j: u64 = 0) {
+            if j >= keep_lower.len() { break false }
+            let ph = keep_lower[j]
+            if ph.len() > 0 && lower.contains(ph) { break true }
+            continue(j + 1)
+        }
+        let heading = utrim_start(sentence).starts_with("#")
+        let mandatory = keep_phrase || heading || sentence_has_anchor(sentence)
+        let terms = terms_of(sentence)
+        let score: f64 = 0.0
+        loop (j: u64 = 0) {
+            if j >= terms.len() { break }
+            let df = (doc_freq.get(terms[j]) ?? 1).to_f64()
+            score += 1.0 / (1.0 + df.ln())
+            continue(j + 1)
+        }
+        if i == 0 { score += 0.8 }
+        if i + 1 == total { score += 0.25 }
+        if has_constraint(lower) { score += 0.7 }
+        let tokens = estimate_tokens(sentence)
+        if tokens > 120 { score -= 0.3 }
+        if tokens <= 3 { score *= 0.5 }
+        sentences.push(move Sentence { lead: lead, text: sentence, mandatory: mandatory, tokens: tokens, score: score, terms: terms })
+        continue(i + 1)
+    }
+    sentences
+}
+
+priv fn count_newlines(s: str) -> u64 {
+    let n = s.len()
+    let c: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == 10u8 { c += 1 }
+        continue(i + 1)
+    }
+    c
+}
+
+pub fn select_sentences(sentences: Vec<Sentence>, budget: u64) -> SelectResult {
+    let total = sentences.len()
+    let selected: Vec<bool> = Vec.new<bool>()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        selected.push(false)
+        continue(i + 1)
+    }
+    let used: u64 = 0
+    let sel_terms = Map.new<str, u64>()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        if sentences[i].mandatory {
+            selected[i] = true
+            used = sat_add(used, sentences[i].tokens)
+            let ts = sentences[i].terms
+            loop (j: u64 = 0) {
+                if j >= ts.len() { break }
+                sel_terms.insert(move ts[j].clone(), 1)
+                continue(j + 1)
+            }
+        }
+        continue(i + 1)
+    }
+    let remaining: Vec<u64> = Vec.new<u64>()
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        if !sentences[i].mandatory { remaining.push(i) }
+        continue(i + 1)
+    }
+    loop (round: u64 = 0) {
+        let found: bool = false
+        let best_i: u64 = 0
+        let best_s: f64 = 0.0
+        loop (r: u64 = 0) {
+            if r >= remaining.len() { break }
+            let idx = remaining[r]
+            let st = sentences[idx].terms
+            let overlap: f64 = 0.0
+            if st.len() > 0 {
+                let shared: u64 = 0
+                loop (j: u64 = 0) {
+                    if j >= st.len() { break }
+                    if sel_terms.contains(st[j]) { shared += 1 }
+                    continue(j + 1)
+                }
+                overlap = shared.to_f64() / st.len().to_f64()
+            }
+            let adjusted = sentences[idx].score * (1.0 - 0.5 * overlap)
+            if sat_add(used, sentences[idx].tokens) > budget { continue(r + 1) }
+            if !found || adjusted > best_s {
+                found = true
+                best_i = idx
+                best_s = adjusted
+            }
+            continue(r + 1)
+        }
+        if !found { break }
+        selected[best_i] = true
+        used = sat_add(used, sentences[best_i].tokens)
+        let ts2 = sentences[best_i].terms
+        loop (j: u64 = 0) {
+            if j >= ts2.len() { break }
+            sel_terms.insert(move ts2[j].clone(), 1)
+            continue(j + 1)
+        }
+        let r2: Vec<u64> = Vec.new<u64>()
+        loop (r: u64 = 0) {
+            if r >= remaining.len() { break }
+            if remaining[r] != best_i { r2.push(remaining[r]) }
+            continue(r + 1)
+        }
+        remaining = r2
+        continue(round + 1)
+    }
+    let any_sel: bool = loop (i: u64 = 0) {
+        if i >= total { break false }
+        if selected[i] { break true }
+        continue(i + 1)
+    }
+    if !any_sel && total > 0 {
+        let best: u64 = 0
+        let bs: f64 = 0.0
+        loop (i: u64 = 0) {
+            if i >= total { break }
+            if i == 0 || sentences[i].score >= bs {
+                best = i
+                bs = sentences[i].score
+            }
+            continue(i + 1)
+        }
+        selected[best] = true
+    }
+    let out = std.bytes.Bytes.new()
+    let omitted: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= total { break }
+        if !selected[i] {
+            omitted += 1
+            continue(i + 1)
+        }
+        if out.len() > 0 {
+            let lead = sentences[i].lead
+            if lead.contains("\n") {
+                let cnt = count_newlines(lead)
+                let nls = if cnt < 1 { 1u64 } else if cnt > 2 { 2u64 } else { cnt }
+                loop (k: u64 = 0) {
+                    if k >= nls { break }
+                    out.push_byte(10u8)
+                    continue(k + 1)
+                }
+            } else if lead.len() > 0 {
+                out.push_byte(32u8)
+            }
+        }
+        out.push_str(sentences[i].text)
+        continue(i + 1)
+    }
+    if omitted > 0 {
+        let marker = if omitted == 1 { "[omitted 1 sentence]" } else { "[omitted ${omitted} sentences]" }
+        if out.len() > 0 && out.view_of()[out.len() - 1] != 10u8 {
+            out.push_byte(10u8)
+        }
+        out.push_str(marker)
+    }
+    SelectResult { text: bt(out), omitted: omitted }
+}

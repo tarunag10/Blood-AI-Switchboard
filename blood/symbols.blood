@@ -1,0 +1,289 @@
+namespace switchboard
+
+// Symbol extraction (mirrors the Node CLI's line-oriented heuristics).
+
+priv fn rx(pat: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+const R_PREFIX_MOD: Option<regex.Matcher> = rx("^(?:public|private|internal|open|fileprivate)\\s+")
+const R_PREFIX_FINAL: Option<regex.Matcher> = rx("^(?:final|static|mutating)\\s+")
+const R_PREFIX_DEFAULT: Option<regex.Matcher> = rx("^(?:export\\s+)?default\\s+")
+const R_PREFIX_EXPORT: Option<regex.Matcher> = rx("^(?:export\\s+)?(?:async\\s+)?")
+const R_PREFIX_PUB: Option<regex.Matcher> = rx("^pub(?:\\([^)]*\\))?\\s+")
+const R_PREFIX_ASYNC: Option<regex.Matcher> = rx("^async\\s+")
+
+const R_JS_FUNC: Option<regex.Matcher> = rx("^function\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+const R_JS_CLASS: Option<regex.Matcher> = rx("^class\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+const R_JS_INTERFACE: Option<regex.Matcher> = rx("^interface\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+const R_JS_TYPE: Option<regex.Matcher> = rx("^type\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+const R_JS_ARROW: Option<regex.Matcher> = rx("^(?:const|let|var)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][A-Za-z0-9_$]*)\\s*=>")
+const R_JS_VAR: Option<regex.Matcher> = rx("^(?:const|let|var)\\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+
+const R_RS_FN: Option<regex.Matcher> = rx("^fn\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_RS_STRUCT: Option<regex.Matcher> = rx("^struct\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_RS_ENUM: Option<regex.Matcher> = rx("^enum\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_RS_TRAIT: Option<regex.Matcher> = rx("^trait\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_RS_CONST: Option<regex.Matcher> = rx("^const\\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+const R_PY_DEF: Option<regex.Matcher> = rx("^def\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_PY_CLASS: Option<regex.Matcher> = rx("^class\\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+const R_SW_FUNC: Option<regex.Matcher> = rx("^func\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_SW_CLASS: Option<regex.Matcher> = rx("^class\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_SW_STRUCT: Option<regex.Matcher> = rx("^struct\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_SW_ENUM: Option<regex.Matcher> = rx("^enum\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_SW_PROTOCOL: Option<regex.Matcher> = rx("^protocol\\s+([A-Za-z_][A-Za-z0-9_]*)")
+const R_SW_LET: Option<regex.Matcher> = rx("^(?:let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+const R_CSS_SEL: Option<regex.Matcher> = rx("^([.#][A-Za-z_][A-Za-z0-9_-]*)\\s*[,>{:.\\[#\\s{]")
+const R_HTML_ID: Option<regex.Matcher> = rx("^(?:<[^>]+\\s+id=[\"'])([A-Za-z_][A-Za-z0-9_-]*)")
+const R_HTML_TAG: Option<regex.Matcher> = rx("^<([A-Za-z][A-Za-z0-9-]*)\\b")
+
+priv fn cap1_first(m_opt: Option<regex.Matcher>, s: str) -> Option<str> {
+    if m_opt is .Some(m) {
+        if m.captures(s) is .Some(c) {
+            if c.get(1) is .Some(sp) {
+                if sp.hi > sp.lo {
+                    return .Some("${s[sp.lo..sp.hi]}")
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn strip_anchored(m_opt: Option<regex.Matcher>, s: str) -> str {
+    if m_opt is .Some(m) {
+        if m.captures(s) is .Some(c) {
+            if c.get(0) is .Some(sp) {
+                if sp.lo == 0 && sp.hi > 0 && sp.hi <= s.len() {
+                    return "${s[sp.hi..s.len()]}"
+                }
+            }
+        }
+    }
+    s.clone()
+}
+
+pub fn extract_symbol_from_line(language: str, raw_line: str) -> Option<(str, str)> {
+    let line = raw_line.clone()
+    line = strip_anchored(R_PREFIX_MOD, line)
+    line = strip_anchored(R_PREFIX_FINAL, line)
+    line = strip_anchored(R_PREFIX_DEFAULT, line)
+    line = strip_anchored(R_PREFIX_EXPORT, line)
+    line = strip_anchored(R_PREFIX_PUB, line)
+    line = strip_anchored(R_PREFIX_ASYNC, line)
+    if language == "TypeScript" || language == "JavaScript" || language == "React" {
+        if cap1_first(R_JS_FUNC, line) is .Some(n) { return .Some((n, "function")) }
+        if cap1_first(R_JS_CLASS, line) is .Some(n) { return .Some((n, "class")) }
+        if cap1_first(R_JS_INTERFACE, line) is .Some(n) { return .Some((n, "trait")) }
+        if cap1_first(R_JS_TYPE, line) is .Some(n) { return .Some((n, "trait")) }
+        if cap1_first(R_JS_ARROW, line) is .Some(n) { return .Some((n, "function")) }
+        if cap1_first(R_JS_VAR, line) is .Some(n) { return .Some((n, "const")) }
+        return .None
+    }
+    if language == "Rust" {
+        if cap1_first(R_RS_FN, line) is .Some(n) { return .Some((n, "function")) }
+        if cap1_first(R_RS_STRUCT, line) is .Some(n) { return .Some((n, "struct")) }
+        if cap1_first(R_RS_ENUM, line) is .Some(n) { return .Some((n, "enum")) }
+        if cap1_first(R_RS_TRAIT, line) is .Some(n) { return .Some((n, "trait")) }
+        if cap1_first(R_RS_CONST, line) is .Some(n) { return .Some((n, "const")) }
+        return .None
+    }
+    if language == "Python" {
+        if cap1_first(R_PY_DEF, line) is .Some(n) { return .Some((n, "function")) }
+        if cap1_first(R_PY_CLASS, line) is .Some(n) { return .Some((n, "class")) }
+        return .None
+    }
+    if language == "Swift" {
+        if cap1_first(R_SW_FUNC, line) is .Some(n) { return .Some((n, "function")) }
+        if cap1_first(R_SW_CLASS, line) is .Some(n) { return .Some((n, "class")) }
+        if cap1_first(R_SW_STRUCT, line) is .Some(n) { return .Some((n, "struct")) }
+        if cap1_first(R_SW_ENUM, line) is .Some(n) { return .Some((n, "enum")) }
+        if cap1_first(R_SW_PROTOCOL, line) is .Some(n) { return .Some((n, "trait")) }
+        if cap1_first(R_SW_LET, line) is .Some(n) { return .Some((n, "const")) }
+        return .None
+    }
+    if language == "CSS" {
+        if cap1_first(R_CSS_SEL, line) is .Some(n) { return .Some((n, "const")) }
+        return .None
+    }
+    if language == "HTML" {
+        if cap1_first(R_HTML_ID, line) is .Some(n) { return .Some((n, "const")) }
+        if cap1_first(R_HTML_TAG, line) is .Some(n) { return .Some((n, "const")) }
+        return .None
+    }
+    .None
+}
+
+pub fn is_js_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+pub fn leading_ws_len(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() {
+        if is_js_space(line.byte(i)) { i = i + 1 } else { break }
+    }
+    i
+}
+
+pub fn trim_start_ws(line: str) -> str {
+    let i = leading_ws_len(line)
+    "${line[i..line.len()]}"
+}
+
+pub fn trim_end_ws(line: str) -> str {
+    let end = line.len()
+    while end > 0 {
+        if is_js_space(line.byte(end - 1)) { end = end - 1 } else { break }
+    }
+    "${line[0..end]}"
+}
+
+pub fn trim_ws(line: str) -> str {
+    let s = trim_start_ws(line)
+    trim_end_ws(s)
+}
+
+pub fn split_lines(content: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = content.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || content.byte(i) == 10u8 {
+            let end = i
+            if end > start && content.byte(end - 1) == 13u8 { end = end - 1 }
+            out.push("${content[start..end]}")
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn md_heading(line: str) -> Option<(u64, str)> {
+    let hashes: u64 = 0
+    while hashes < line.len() && line.byte(hashes) == 35u8 { hashes = hashes + 1 }
+    if hashes == 0 || hashes > 6 { return .None }
+    if hashes >= line.len() { return .None }
+    if !is_js_space(line.byte(hashes)) { return .None }
+    let rest = "${line[hashes + 1..line.len()]}"
+    let s0 = trim_end_ws(rest)
+    let s = s0
+    while s.len() > 0 && s.byte(s.len() - 1) == 35u8 {
+        s = "${s[0..s.len() - 1]}"
+    }
+    let name = trim_end_ws(s)
+    if name.len() == 0 { return .None }
+    .Some((hashes, name))
+}
+
+pub fn extract_markdown_heading_symbols(file_path: str, content: str, remaining: u64) -> Vec<Symbol> {
+    let symbols: Vec<Symbol> = Vec.new<Symbol>()
+    let lines = split_lines(content)
+    let parents: Vec<MdParent> = Vec.new<MdParent>()
+    let ps = parents
+    let i: u64 = 0
+    while i < lines.len() {
+        if symbols.len() >= remaining { break }
+        if md_heading(lines[i]) is .Some(h) {
+            let level = h.0
+            let name = h.1
+            while ps.len() > 0 && ps[ps.len() - 1].level >= level {
+                try { let _ = ps.pop()? } catch { std.NotFound { .. } => () }
+            }
+            let parent: Option<str> = if ps.len() > 0 { .Some(ps[ps.len() - 1].name.clone()) } else { .None }
+            symbols.push(Symbol {
+                name: name.clone(),
+                kind: "heading".clone(),
+                file: file_path.clone(),
+                line: i + 1,
+                parent: parent,
+            })
+            ps.push(MdParent { level: level, name: name })
+        }
+        i = i + 1
+    }
+    symbols
+}
+
+struct MdParent {
+    level: u64,
+    name: str,
+}
+
+pub fn extract_file_symbols(file_path: str, language: str, content: str, remaining: u64) -> Vec<Symbol> {
+    if language == "Markdown" {
+        return extract_markdown_heading_symbols(file_path, content, remaining)
+    }
+    let symbols: Vec<Symbol> = Vec.new<Symbol>()
+    let parents: Vec<IndentParent> = Vec.new<IndentParent>()
+    let ps = parents
+    let lines = split_lines(content)
+    let i: u64 = 0
+    while i < lines.len() {
+        if symbols.len() >= remaining { break }
+        let raw = lines[i]
+        let indent = leading_ws_len(raw)
+        while ps.len() > 0 && indent <= ps[ps.len() - 1].indent {
+                try { let _ = ps.pop()? } catch { std.NotFound { .. } => () }
+        }
+        let parsed = extract_symbol_from_line(language, trim_start_ws(raw))
+        if parsed is .Some(pr) {
+            let name = pr.0
+            let kind = pr.1
+            let parent: Option<str> = if ps.len() > 0 { .Some(ps[ps.len() - 1].name.clone()) } else { .None }
+            if kind == "class" || kind == "struct" || kind == "enum" || kind == "trait" {
+                ps.push(IndentParent { indent: indent, name: name.clone() })
+            }
+            symbols.push(Symbol {
+                name: name,
+                kind: kind,
+                file: file_path.clone(),
+                line: i + 1,
+                parent: parent,
+            })
+        }
+        i = i + 1
+    }
+    symbols
+}
+
+struct IndentParent {
+    indent: u64,
+    name: str,
+}
+
+pub fn build_repo_symbols(repo_root: str, files: [FileSig], included: [u64]) -> Vec<Symbol> needs { std.sys.Fs } {
+    let symbols: Vec<Symbol> = Vec.new<Symbol>()
+    let out = symbols
+    let idx: u64 = 0
+    while idx < included.len() {
+        if out.len() >= 200 { break }
+        let file = files[included[idx]]
+        let symbol_language = file.language == "TypeScript" || file.language == "JavaScript" ||
+            file.language == "React" || file.language == "Rust" || file.language == "Python" ||
+            file.language == "Swift" || file.language == "CSS" || file.language == "HTML"
+        let markdown_docs = file.role == "docs" && file.language == "Markdown"
+        let role_ok = file.role == "source" || file.role == "test" || markdown_docs
+        if role_ok && (symbol_language || markdown_docs) {
+            let content_opt = read_text_lossy("${repo_root}/${file.path}")
+            if content_opt is .Some(content) {
+                let remaining = 200 - out.len()
+                let syms = extract_file_symbols(file.path, file.language, content, remaining)
+                for sym in move syms {
+                    out.push(sym)
+                }
+            }
+        }
+        idx = idx + 1
+    }
+    out
+}

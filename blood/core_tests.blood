@@ -1,0 +1,504 @@
+namespace switchboard
+
+// Blood ports of the switchboard-core router/workbench/harness unit tests.
+
+priv fn test_request() -> EndpointRouteRequest {
+    EndpointRouteRequest {
+        requested_model: "model-a",
+        required_features: ["vision"].to_vec(),
+        privacy: PrivacyRequirement.Any,
+        maximum_cost_microusd_per_million_input_tokens: .None,
+        maximum_queue_latency_ms: .None,
+        preferred_endpoint_id: .None,
+    }
+}
+
+priv fn test_candidate(id: str) -> EndpointRouteCandidate {
+    EndpointRouteCandidate {
+        id: id.clone(),
+        enabled: true,
+        verified: true,
+        health: EndpointHealth.Healthy,
+        privacy: EndpointPrivacy.Local,
+        cost_microusd_per_million_input_tokens: .None,
+        queue_latency_ms: .None,
+        features: ["vision"].to_vec(),
+        available_models: ["model-a"].to_vec(),
+    }
+}
+
+priv fn test_input(move cands: Vec<EndpointRouteCandidate>) -> EndpointRoutePlanInput {
+    EndpointRoutePlanInput {
+        schema_version: 1,
+        request: test_request(),
+        candidates: cands,
+    }
+}
+
+priv fn explanation_index(plan: EndpointRoutePlan, id: str) -> u64 {
+    let i = 0
+    while i < plan.endpoint.explanations.len() {
+        let .Some(ex) = plan.endpoint.explanations.get_view(i) else { break }
+        if ex.endpoint_id == id { return i }
+        i = i + 1
+    }
+    0
+}
+
+priv fn is_selected(plan: EndpointRoutePlan, id: str) -> bool {
+    if plan.endpoint.selected_endpoint_id is .Some(selected) {
+        return selected == id
+    }
+    false
+}
+
+priv fn is_rejected_validation(value: bool) -> bool {
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Harness tests
+
+test "harness local preview is fail closed and serializable" {
+    let status = harness_status_local_preview(HarnessSurface.Cli)
+    assert status.contract_version == 1
+    assert status.provider_traffic_enabled == false
+    assert status.process_start_enabled == false
+    assert serialize_harness_status(status) == "{\"contractVersion\":1,\"surface\":\"cli\",\"executionMode\":\"observe_only\",\"providerTrafficEnabled\":false,\"processStartEnabled\":false}"
+}
+
+test "harness surfaces serialize their snake case names" {
+    assert serialize_harness_status(harness_status_local_preview(HarnessSurface.Desktop)).contains("\"surface\":\"desktop\"")
+    assert serialize_harness_status(harness_status_local_preview(HarnessSurface.Workbench)).contains("\"surface\":\"workbench\"")
+}
+
+// ---------------------------------------------------------------------------
+// Router tests
+
+test "router plan is deterministic and independent of candidate order" {
+    let c1 = test_candidate("c1")
+    let c2 = test_candidate("c2")
+    c2.health = EndpointHealth.Degraded
+    c2.privacy = EndpointPrivacy.Remote
+    let p1 = build_endpoint_route_plan(test_input(move [c1, c2].to_vec()))?
+    let d1 = serialize_plan(p1)
+    let c1b = test_candidate("c1")
+    let c2b = test_candidate("c2")
+    c2b.health = EndpointHealth.Degraded
+    c2b.privacy = EndpointPrivacy.Remote
+    let p2 = build_endpoint_route_plan(test_input(move [c2b, c1b].to_vec()))?
+    let d2 = serialize_plan(p2)
+    assert d1 == d2
+    assert d1.contains("\"selectedEndpointId\":\"c1\"")
+}
+
+test "router equal ranks use endpoint id as a stable tie break" {
+    let a = test_candidate("b-endpoint")
+    let b = test_candidate("a-endpoint")
+    let plan = build_endpoint_route_plan(test_input(move [a, b].to_vec()))?
+    let idx = explanation_index(plan, "a-endpoint")
+    let .Some(first) = plan.endpoint.explanations.get_view(0) else { assert false; return }
+    assert first.endpoint_id == "a-endpoint"
+    let _ = idx
+    assert is_selected(plan, "a-endpoint")
+}
+
+test "router wire visible metrics accept the javascript safe integer" {
+    let req = test_request()
+    req.maximum_cost_microusd_per_million_input_tokens = .Some(9007199254740991)
+    let cand = test_candidate("c1")
+    cand.cost_microusd_per_million_input_tokens = .Some(9007199254740991)
+    let input = EndpointRoutePlanInput { schema_version: 1, request: req, candidates: [cand].to_vec() }
+    let plan = build_endpoint_route_plan(input)?
+    assert is_selected(plan, "c1")
+    assert serialize_plan(plan).contains("\"costMicrousdPerMillionInputTokens\":9007199254740991")
+}
+
+test "router wire visible metrics reject values above the safe integer" {
+    let req = test_request()
+    req.maximum_cost_microusd_per_million_input_tokens = .Some(9007199254740992)
+    let input = EndpointRoutePlanInput { schema_version: 1, request: req, candidates: [test_candidate("c1")].to_vec() }
+    let rejected: bool = try { let _ = build_endpoint_route_plan(input)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert is_rejected_validation(rejected)
+}
+
+test "router unknown rank metrics are explicit nulls and ranked last" {
+    let known = test_candidate("known")
+    known.cost_microusd_per_million_input_tokens = .Some(5)
+    known.queue_latency_ms = .Some(5)
+    let unknown = test_candidate("unknown")
+    let plan = build_endpoint_route_plan(test_input(move [unknown, known].to_vec()))?
+    assert is_selected(plan, "known")
+    let idx = explanation_index(plan, "unknown")
+    let .Some(ux) = plan.endpoint.explanations.get_view(idx) else { assert false; return }
+    assert ux.eligible
+    if ux.rank is .Some(rank) {
+        assert rank.cost_microusd_per_million_input_tokens is .None
+        assert rank.queue_latency_ms is .None
+        assert rank.unknown_cost_penalty == 1
+        assert rank.unknown_queue_penalty == 1
+    } else {
+        assert false
+    }
+    let json = serialize_plan(plan)
+    assert json.contains("\"costMicrousdPerMillionInputTokens\":null")
+    assert json.contains("\"queueLatencyMs\":null")
+}
+
+test "router plan is observe only and never changes the requested model" {
+    let plan = build_endpoint_route_plan(test_input(move [test_candidate("c1")].to_vec()))?
+    let json = serialize_plan(plan)
+    assert json.contains("\"contractVersion\":1")
+    assert json.contains("\"strategy\":\"deterministic_endpoint\"")
+    assert json.contains("\"executionMode\":\"observe_only\"")
+    assert json.contains("\"requestedModel\":\"model-a\"")
+    assert json.contains("\"actualModel\":\"model-a\"")
+    assert json.contains("\"providerTrafficEnabled\":false")
+    assert json.contains("\"processStartEnabled\":false")
+}
+
+test "router hard gates fail closed without preference fallback" {
+    let cand = test_candidate("c1")
+    cand.enabled = false
+    cand.verified = false
+    cand.health = EndpointHealth.Unknown
+    cand.available_models = ["other"].to_vec()
+    let plan = build_endpoint_route_plan(test_input(move [cand].to_vec()))?
+    assert !is_selected(plan, "c1")
+    assert plan.endpoint.reason == "no_eligible_endpoint_no_automatic_fallback"
+    let idx = explanation_index(plan, "c1")
+    let .Some(ex) = plan.endpoint.explanations.get_view(idx) else { assert false; return }
+    assert ex.eligible == false
+    assert ex.rank is .None
+    assert ex.reasons.len() == 4
+    assert ex.reasons[0] == "endpoint_disabled"
+    assert ex.reasons[1] == "endpoint_unverified"
+    assert ex.reasons[2] == "health_unknown"
+    assert ex.reasons[3] == "requested_model_unavailable"
+}
+
+test "router privacy policy and bounded cost policies fail closed" {
+    let req = test_request()
+    req.privacy = PrivacyRequirement.RequireLocal
+    req.maximum_cost_microusd_per_million_input_tokens = .Some(10)
+    req.maximum_queue_latency_ms = .Some(10)
+    let cand = test_candidate("c1")
+    cand.privacy = EndpointPrivacy.Remote
+    cand.cost_microusd_per_million_input_tokens = .Some(11)
+    cand.queue_latency_ms = .Some(11)
+    let input = EndpointRoutePlanInput { schema_version: 1, request: req, candidates: [cand].to_vec() }
+    let plan = build_endpoint_route_plan(input)?
+    assert !is_selected(plan, "c1")
+    let idx = explanation_index(plan, "c1")
+    let .Some(ex) = plan.endpoint.explanations.get_view(idx) else { assert false; return }
+    assert ex.reasons.len() == 3
+    assert ex.reasons[0] == "privacy_requires_local_endpoint"
+    assert ex.reasons[1] == "cost_above_limit"
+    assert ex.reasons[2] == "queue_latency_above_limit"
+}
+
+test "router unknown cost and queue under bounded policy are blocked" {
+    let req = test_request()
+    req.maximum_cost_microusd_per_million_input_tokens = .Some(10)
+    req.maximum_queue_latency_ms = .Some(10)
+    let cand = test_candidate("c1")
+    let input = EndpointRoutePlanInput { schema_version: 1, request: req, candidates: [cand].to_vec() }
+    let plan = build_endpoint_route_plan(input)?
+    let idx = explanation_index(plan, "c1")
+    let .Some(ex) = plan.endpoint.explanations.get_view(idx) else { assert false; return }
+    assert ex.reasons.len() == 2
+    assert ex.reasons[0] == "cost_unknown_under_bounded_policy"
+    assert ex.reasons[1] == "queue_latency_unknown_under_bounded_policy"
+}
+
+test "router duplicate candidates and unsupported schema are rejected" {
+    let dup: bool = try { let _ = build_endpoint_route_plan(test_input(move [test_candidate("c1"), test_candidate("c1")].to_vec()))?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert dup
+    let input = test_input(move [test_candidate("c1")].to_vec())
+    input.schema_version = 2
+    let bad_schema: bool = try { let _ = build_endpoint_route_plan(input)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert bad_schema
+}
+
+test "router identifiers candidate counts and feature limits are validated" {
+    let bad_id: bool = try { let _ = build_endpoint_route_plan(test_input(move [test_candidate("bad id")].to_vec()))?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert bad_id
+    let feats = Vec.new<str>()
+    let i: u64 = 0
+    while i < 33 {
+        feats.push("f${i}")
+        i = i + 1
+    }
+    let req = test_request()
+    req.required_features = feats
+    let input2 = EndpointRoutePlanInput { schema_version: 1, request: req, candidates: [test_candidate("c1")].to_vec() }
+    let too_many: bool = try { let _ = build_endpoint_route_plan(input2)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert too_many
+    let cands = Vec.new<EndpointRouteCandidate>()
+    let j: u64 = 0
+    while j < 65 {
+        cands.push(test_candidate("c${j}"))
+        j = j + 1
+    }
+    let input3 = test_input(move cands)
+    let too_many_cands: bool = try { let _ = build_endpoint_route_plan(input3)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert too_many_cands
+    let big_features = Vec.new<str>()
+    let k: u64 = 0
+    while k < 65 {
+        big_features.push("f${k}")
+        k = k + 1
+    }
+    let big_cand = test_candidate("c1")
+    big_cand.features = big_features
+    let input4 = test_input(move [big_cand].to_vec())
+    let too_many_features: bool = try { let _ = build_endpoint_route_plan(input4)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert too_many_features
+}
+
+test "router unknown fields are rejected at every object" {
+    let base = "{\"schemaVersion\":1,\"request\":{\"requestedModel\":\"model-a\",\"requiredFeatures\":[],\"privacy\":\"any\"},\"candidates\":[{\"id\":\"c1\",\"enabled\":true,\"verified\":true,\"health\":\"healthy\",\"privacy\":\"local\",\"features\":[],\"availableModels\":[\"model-a\"]}]}"
+    let ok: bool = try { let _ = parse_route_input(base)?; true } catch { Fault.Malformed => false, Fault.UnsupportedField => false, Fault.UnsupportedEnumValue => false, Fault.ValidationFailed => false, Fault.Internal => false }
+    assert ok
+    let top = base.replace("\"schemaVersion\":1", "\"schemaVersion\":1,\"zz\":1")
+    let rejected: bool = try { let _ = parse_route_input(top)?; false } catch { Fault.UnsupportedField => true, Fault.Malformed | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected
+    let nested = base.replace("\"privacy\":\"any\"", "\"privacy\":\"any\",\"zz\":1")
+    let rejected2: bool = try { let _ = parse_route_input(nested)?; false } catch { Fault.UnsupportedField => true, Fault.Malformed | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected2
+    let cand = base.replace("\"enabled\":true", "\"enabled\":true,\"zz\":1")
+    let rejected3: bool = try { let _ = parse_route_input(cand)?; false } catch { Fault.UnsupportedField => true, Fault.Malformed | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected3
+}
+
+test "router parsing classifies malformed unknown and invalid input" {
+    let base = "{\"schemaVersion\":1,\"request\":{\"requestedModel\":\"model-a\",\"requiredFeatures\":[],\"privacy\":\"any\"},\"candidates\":[]}"
+    let malformed: bool = try { let _ = parse_route_input("{")?; false } catch { Fault.Malformed => true, Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert malformed
+    let enum_bad = base.replace("\"privacy\":\"any\"", "\"privacy\":\"local\"")
+    let rejected: bool = try { let _ = parse_route_input(enum_bad)?; false } catch { Fault.UnsupportedEnumValue => true, Fault.Malformed | Fault.UnsupportedField | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected
+    let dup = base.replace("\"schemaVersion\":1", "\"schemaVersion\":1,\"schemaVersion\":1")
+    let rejected2: bool = try { let _ = parse_route_input(dup)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected2
+}
+
+test "router validation rejects tampered execution mode" {
+    let plan = build_endpoint_route_plan(test_input(move [test_candidate("c1")].to_vec()))?
+    plan.provider_traffic_enabled = true
+    let tampered: bool = try { validate_plan(plan)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert tampered
+}
+
+// ---------------------------------------------------------------------------
+// Workbench tests
+
+priv fn test_event(eid: str, seq: u64, kind: WorkbenchEventKind) -> WorkbenchEvent {
+    WorkbenchEvent {
+        event_id: eid.clone(),
+        session_id: "s1",
+        sequence: seq,
+        kind: kind,
+        parent_event_id: .None,
+        occurred_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+priv fn test_session(status: WorkbenchSessionStatus, move events: Vec<WorkbenchEvent>) -> WorkbenchSession {
+    WorkbenchSession {
+        schema_version: 1,
+        session_id: "s1",
+        workspace_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        task_class: "coding",
+        status: status,
+        parent_session_id: .None,
+        fork_event_id: .None,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        execution_mode: "plan_only",
+        provider_traffic: "none",
+        events: events,
+    }
+}
+
+test "workbench explicit session creation is deterministic" {
+    let session = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    validate_session(session)?
+    let json = serialize_workbench_session(session)
+    let parsed = parse_workbench_session(json)?
+    validate_session(parsed)?
+    let json2 = serialize_workbench_session(parsed)
+    assert json == json2
+    assert json.contains("\"parentSessionId\":null")
+    assert json.contains("\"forkEventId\":null")
+    assert json.contains("\"parentEventId\":null")
+    assert json.contains("\"status\":\"active\"")
+    assert json.contains("\"kind\":\"started\"")
+}
+
+test "workbench explicit creation rejects invalid identifiers and digests" {
+    let bad_id = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    bad_id.session_id = "bad id"
+    let rejected: bool = try { validate_session(bad_id)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected
+    let bad_digest = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    bad_digest.workspace_digest = "sha256:xyz"
+    let rejected2: bool = try { validate_session(bad_digest)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected2
+    let bad_task = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    bad_task.task_class = "other"
+    let rejected3: bool = try { validate_session(bad_task)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected3
+    let bad_schema = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    bad_schema.schema_version = 2
+    let rejected4: bool = try { validate_session(bad_schema)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected4
+    let bad_mode = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    bad_mode.execution_mode = "live"
+    let rejected5: bool = try { validate_session(bad_mode)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected5
+}
+
+test "workbench session transitions are fail closed" {
+    let paused = test_session(WorkbenchSessionStatus.Paused, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 1, WorkbenchEventKind.Paused)].to_vec())
+    validate_session(paused)?
+    let resumed = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 1, WorkbenchEventKind.Paused), test_event("e2", 2, WorkbenchEventKind.Resumed)].to_vec())
+    validate_session(resumed)?
+    let cancelled = test_session(WorkbenchSessionStatus.Cancelled, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 1, WorkbenchEventKind.Cancelled)].to_vec())
+    validate_session(cancelled)?
+    let completed = test_session(WorkbenchSessionStatus.Completed, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 1, WorkbenchEventKind.Completed)].to_vec())
+    validate_session(completed)?
+    let bad_transition = test_session(WorkbenchSessionStatus.Completed, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 1, WorkbenchEventKind.Paused), test_event("e2", 2, WorkbenchEventKind.Completed)].to_vec())
+    let rejected: bool = try { validate_session(bad_transition)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected
+    let mismatch = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 1, WorkbenchEventKind.Paused)].to_vec())
+    let rejected2: bool = try { validate_session(mismatch)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected2
+    let wrong_root = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Attached)].to_vec())
+    let rejected3: bool = try { validate_session(wrong_root)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected3
+    let gap = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started), test_event("e1", 2, WorkbenchEventKind.Attached)].to_vec())
+    let rejected4: bool = try { validate_session(gap)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected4
+    let empty_events = test_session(WorkbenchSessionStatus.Active, Vec.new<WorkbenchEvent>())
+    let rejected5: bool = try { validate_session(empty_events)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected5
+}
+
+test "workbench fork lineage is validated" {
+    let fork = WorkbenchSession {
+        schema_version: 1,
+        session_id: "s1",
+        workspace_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        task_class: "coding",
+        status: WorkbenchSessionStatus.Active,
+        parent_session_id: .Some("s-parent"),
+        fork_event_id: .Some("fork-evt"),
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        execution_mode: "plan_only",
+        provider_traffic: "none",
+        events: [WorkbenchEvent { event_id: "e0", session_id: "s1", sequence: 0, kind: WorkbenchEventKind.Started, parent_event_id: .Some("fork-evt"), occurred_at: "2026-01-01T00:00:00Z" }].to_vec(),
+    }
+    validate_session(fork)?
+    let json = serialize_workbench_session(fork)
+    let parsed = parse_workbench_session(json)?
+    validate_session(parsed)?
+    let bad = WorkbenchSession {
+        schema_version: 1,
+        session_id: "s1",
+        workspace_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        task_class: "coding",
+        status: WorkbenchSessionStatus.Active,
+        parent_session_id: .Some("s-parent"),
+        fork_event_id: .Some("fork-evt"),
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        execution_mode: "plan_only",
+        provider_traffic: "none",
+        events: [WorkbenchEvent { event_id: "e0", session_id: "s1", sequence: 0, kind: WorkbenchEventKind.Started, parent_event_id: .None, occurred_at: "2026-01-01T00:00:00Z" }].to_vec(),
+    }
+    let rejected: bool = try { validate_session(bad)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected
+    let bad2 = WorkbenchSession {
+        schema_version: 1,
+        session_id: "s1",
+        workspace_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        task_class: "coding",
+        status: WorkbenchSessionStatus.Active,
+        parent_session_id: .None,
+        fork_event_id: .Some("fork-evt"),
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        execution_mode: "plan_only",
+        provider_traffic: "none",
+        events: [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec(),
+    }
+    let rejected2: bool = try { validate_session(bad2)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected2
+    let bad3 = WorkbenchSession {
+        schema_version: 1,
+        session_id: "s1",
+        workspace_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        task_class: "coding",
+        status: WorkbenchSessionStatus.Active,
+        parent_session_id: .Some("s-parent"),
+        fork_event_id: .None,
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        execution_mode: "plan_only",
+        provider_traffic: "none",
+        events: [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec(),
+    }
+    let rejected3: bool = try { validate_session(bad3)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected3
+}
+
+test "workbench persisted sessions and events reject unknown content" {
+    let session = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    let json = serialize_workbench_session(session)
+    let top = json.replace("\"schemaVersion\":1", "\"schemaVersion\":1,\"zz\":1")
+    let rejected: bool = try { let _ = parse_workbench_session(top)?; false } catch { Fault.UnsupportedField => true, Fault.Malformed | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected
+    let ev = json.replace("\"eventId\":\"e0\"", "\"eventId\":\"e0\",\"zz\":1")
+    let rejected2: bool = try { let _ = parse_workbench_session(ev)?; false } catch { Fault.UnsupportedField => true, Fault.Malformed | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected2
+    let dup = json.replace("\"schemaVersion\":1", "\"schemaVersion\":1,\"schemaVersion\":1")
+    let rejected3: bool = try { let _ = parse_workbench_session(dup)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected3
+}
+
+test "workbench rfc3339 timestamps are validated" {
+    assert rfc3339_ok("2026-01-01T00:00:00Z")
+    assert rfc3339_ok("2026-01-01t00:00:00z")
+    assert rfc3339_ok("2026-01-01 00:00:00Z")
+    assert rfc3339_ok("2026-01-01T00:00:00.5Z")
+    assert rfc3339_ok("2026-01-01T00:00:00+05:30")
+    assert rfc3339_ok("2024-02-29T23:59:60Z")
+    assert rfc3339_ok("0000-02-29T00:00:00Z")
+    assert !rfc3339_ok("2026-02-30T00:00:00Z")
+    assert !rfc3339_ok("1900-02-29T00:00:00Z")
+    assert !rfc3339_ok("2026-13-01T00:00:00Z")
+    assert !rfc3339_ok("2026-01-01T24:00:00Z")
+    assert !rfc3339_ok("2026-01-01T00:00:00+0530")
+    assert !rfc3339_ok("2026-01-01T00:00:00")
+    assert !rfc3339_ok("10000-01-01T00:00:00Z")
+    assert !rfc3339_ok("not-a-timestamp")
+}
+
+test "workbench parsing validates all field types and enums" {
+    let session = test_session(WorkbenchSessionStatus.Active, [test_event("e0", 0, WorkbenchEventKind.Started)].to_vec())
+    let json = serialize_workbench_session(session)
+    let bad_enum = json.replace("\"status\":\"active\"", "\"status\":\"running\"")
+    let rejected: bool = try { let _ = parse_workbench_session(bad_enum)?; false } catch { Fault.UnsupportedEnumValue => true, Fault.Malformed | Fault.UnsupportedField | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected
+    let bad_kind = json.replace("\"kind\":\"started\"", "\"kind\":\"booted\"")
+    let rejected2: bool = try { let _ = parse_workbench_session(bad_kind)?; false } catch { Fault.UnsupportedEnumValue => true, Fault.Malformed | Fault.UnsupportedField | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected2
+    let missing = "{\"schemaVersion\":1}"
+    let rejected3: bool = try { let _ = parse_workbench_session(missing)?; false } catch { Fault.ValidationFailed => true, Fault.Malformed | Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.Internal => false }
+    assert rejected3
+    let malformed = "{"
+    let rejected4: bool = try { let _ = parse_workbench_session(malformed)?; false } catch { Fault.Malformed => true, Fault.UnsupportedField | Fault.UnsupportedEnumValue | Fault.ValidationFailed | Fault.Internal => false }
+    assert rejected4
+}

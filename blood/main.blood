@@ -1,0 +1,225 @@
+namespace switchboard
+
+pub const MAX_SESSION_INPUT_BYTES: u64 = 1048576
+pub const MAX_ROUTER_INPUT_BYTES: u64 = 1048576
+pub const EXIT_SUCCESS: u8 = 0
+pub const EXIT_INTERNAL: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+
+pub enum Outcome {
+    Success(str)
+    Invalid(str)
+    Usage(str)
+    Internal(str)
+}
+
+pub enum ReadOutcome {
+    Data(std.bytes.Bytes)
+    TooLarge
+    Failed
+}
+
+pub fn all_ascii_ws(data: [u8]) -> bool {
+    let i = 0
+    while i < data.len() {
+        let b = data[i]
+        if !(b == 32 || b == 9 || b == 10 || b == 12 || b == 13) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn read_bounded(maximum: u64) -> ReadOutcome needs { std.sys.Stdio } {
+    let res = try { std.sys.Stdio.read_all_bytes(maximum + 1)? } catch { std.sys.IoError { .. } => return .Failed }
+    if res.len() > maximum { return .TooLarge }
+    .Data(res)
+}
+
+pub fn run_plan(text: str) -> str fails { Fault } {
+    let input = parse_route_input(text)?
+    let plan = build_endpoint_route_plan(input)?
+    serialize_plan(plan)
+}
+
+pub fn run_workbench(text: str) -> str fails { Fault } {
+    let session = parse_workbench_session(text)?
+    validate_session(session)?
+    if session.created_at.len() > 64 || !rfc3339_ok(session.created_at) { fail .ValidationFailed }
+    if session.updated_at.len() > 64 || !rfc3339_ok(session.updated_at) { fail .ValidationFailed }
+    serialize_workbench_session(session)
+}
+
+pub fn cmd_compress() -> Outcome needs { std.sys.Stdio } {
+    let outcome = read_bounded(MAX_SESSION_INPUT_BYTES)
+    if outcome is .Failed { return .Invalid("failed to read compression input") }
+    if outcome is .TooLarge { return .Invalid("compression input exceeds 1 MiB limit") }
+    let .Data(bytes) = outcome else { return .Invalid("failed to read compression input") }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => return .Invalid("compression input must be valid UTF-8") }
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let res = compress_prompt(text, opts)
+    .Success(result_json(res))
+}
+
+pub fn cmd_harness_status() -> Outcome {
+    let status = harness_status_local_preview(HarnessSurface.Cli)
+    if status.provider_traffic_enabled || status.process_start_enabled { return .Internal("portable runtime did not remain fail-closed") }
+    .Success(serialize_harness_status(status))
+}
+
+pub fn cmd_router_plan() -> Outcome needs { std.sys.Stdio } {
+    let outcome = read_bounded(MAX_ROUTER_INPUT_BYTES)
+    if outcome is .Failed { return .Internal("failed to read Router endpoint plan from stdin") }
+    if outcome is .TooLarge { return .Invalid("Router endpoint plan input exceeds the 1 MiB limit") }
+    let .Data(bytes) = outcome else { return .Internal("failed to read Router endpoint plan from stdin") }
+    if all_ascii_ws(bytes.view_of()) { return .Invalid("Router endpoint plan JSON is required on stdin") }
+    let text = try { std.bytes.to_str(bytes.view_of())? } catch { std.Malformed { .. } => return .Invalid("Router endpoint plan JSON is malformed") }
+    try {
+        .Success(run_plan(text)?)
+    } catch {
+        Fault.Malformed => .Invalid("Router endpoint plan JSON is malformed"),
+        Fault.UnsupportedField => .Invalid("Router endpoint plan JSON contains an unsupported field"),
+        Fault.UnsupportedEnumValue => .Invalid("Router endpoint plan JSON contains an unsupported enum value"),
+        Fault.ValidationFailed => .Invalid("Router endpoint plan JSON failed validation"),
+        Fault.Internal => .Internal("failed to encode Router endpoint plan")
+    }
+}
+
+pub fn cmd_workbench_serialize() -> Outcome needs { std.sys.Stdio } {
+    let outcome = read_bounded(MAX_SESSION_INPUT_BYTES)
+    if outcome is .Failed { return .Internal("failed to read Workbench session from stdin") }
+    if outcome is .TooLarge { return .Invalid("Workbench session input exceeds the 1 MiB limit") }
+    let .Data(bytes) = outcome else { return .Internal("failed to read Workbench session from stdin") }
+    if all_ascii_ws(bytes.view_of()) { return .Invalid("Workbench session JSON is required on stdin") }
+    let text = try { std.bytes.to_str(bytes.view_of())? } catch { std.Malformed { .. } => return .Invalid("Workbench session JSON is malformed") }
+    try {
+        .Success(run_workbench(text)?)
+    } catch {
+        Fault.Malformed => .Invalid("Workbench session JSON is malformed"),
+        Fault.UnsupportedField => .Invalid("Workbench session JSON contains an unsupported field"),
+        Fault.UnsupportedEnumValue => .Invalid("Workbench session JSON contains an unsupported enum value"),
+        Fault.ValidationFailed => .Invalid("Workbench session JSON failed validation"),
+        Fault.Internal => .Internal("failed to encode Workbench session")
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> Outcome needs { std.sys.Stdio } {
+    let n = args.len()
+    if n == 1 {
+        let a = args[0]
+        if a == "--help" || a == "-h" || a == "help" { return .Success(USAGE.clone()) }
+        if a == "compress" { return cmd_compress() }
+    }
+    if n == 2 {
+        if args[0] == "harness" && args[1] == "status" { return cmd_harness_status() }
+    }
+    if n == 3 {
+        if args[0] == "router" && args[1] == "endpoint" && args[2] == "plan" { return cmd_router_plan() }
+        if args[0] == "workbench" && args[1] == "session" && args[2] == "serialize" { return cmd_workbench_serialize() }
+    }
+    if n == 0 { return .Usage("a command is required") }
+    let first = args[0]
+    if first == "harness" { return .Usage("expected `switchboard harness status`") }
+    if first == "router" { return .Usage("expected `switchboard router endpoint plan`") }
+    if first == "workbench" { return .Usage("expected `switchboard workbench session serialize`") }
+    .Usage("unsupported command")
+}
+
+pub fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        std.sys.Stdio.write_out("\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn emit_outcome(outcome: Outcome) -> u8 needs { std.sys.Stdio } {
+    match outcome {
+        .Success(s) => {
+            if write_stdout_line(s) { EXIT_SUCCESS } else { EXIT_INTERNAL }
+        },
+        .Invalid(msg) => {
+            write_stderr_line("error: ${msg}")
+            EXIT_USAGE
+        },
+        .Usage(msg) => {
+            write_stderr_line("error: ${msg}\n\n${USAGE}")
+            EXIT_USAGE
+        },
+        .Internal(msg) => {
+            write_stderr_line("error: ${msg}")
+            EXIT_INTERNAL
+        }
+    }
+}
+
+pub fn has_export_flag(a: Vec<str>) -> bool {
+    has_arg(a, "--print-managed-footprint")
+        || has_arg(a, "--uninstall-dry-run")
+        || has_arg(a, "--print-request-log-summary")
+        || has_arg(a, "--export-request-log")
+        || has_arg(a, "--print-provider-presets")
+        || has_arg(a, "--print-provider-failover")
+        || has_arg(a, "--print-mcp-registry")
+        || has_arg(a, "--print-skills-inventory")
+        || has_arg(a, "--print-usage-blocks")
+        || has_arg(a, "--export-savings-ledger")
+}
+
+pub fn repo_session_args(args: Vec<str>, start: u64) -> Vec<str> {
+    let sub: Vec<str> = Vec.new<str>()
+    let n = args.len()
+    if start < n && args[start].len() > 0 {
+        sub.push(args[start].clone())
+    } else {
+        sub.push(".".clone())
+    }
+    sub.push("--start-session".clone())
+    let i: u64 = start + 1
+    while i < n {
+        sub.push(args[i].clone())
+        i = i + 1
+    }
+    sub
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw = std.os.args()
+        if has_export_flag(raw) { return run_exports_cli(raw) }
+        let args: Vec<str> = Vec.new<str>()
+        let ri: u64 = 0
+        while ri < raw.len() {
+            if raw[ri] != "--native" { args.push(raw[ri].clone()) }
+            ri = ri + 1
+        }
+        let n = args.len()
+        if n == 0 { return emit_outcome(.Usage("a command is required")) }
+        let first = args[0].clone()
+        if first == "--version" || first == "-v" || first == "version" {
+            if write_stdout_line("Switchboard CLI 0.0.2") { return EXIT_SUCCESS }
+            return EXIT_INTERNAL
+        }
+        if first == "repo-intelligence" || first == "repo" || first == "intelligence" {
+            return ri_main(args.slice(1, n))
+        }
+        if first == "harness" && n >= 2 && args[1] == "session" {
+            return ri_main(repo_session_args(args, 2))
+        }
+        if first == "optimize" {
+            return ri_main(repo_session_args(args, 1))
+        }
+        if first == "router" && n >= 2 && args[1] != "endpoint" && !(n == 3 && args[2] == "plan") {
+            return ri_main(repo_session_args(args, 1))
+        }
+        if first.starts_with("--") && first != "--help" {
+            return EXIT_INTERNAL
+        }
+        emit_outcome(run_cli(args))
+    }
+}

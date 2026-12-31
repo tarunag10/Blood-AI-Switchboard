@@ -1,0 +1,644 @@
+namespace switchboard
+
+// JSON minification (serde_json-compatible) and ryu-style float formatting.
+
+pub fn format_f64(f: f64) -> str {
+    let bits = f.to_bits()
+    if (bits & 0x7FFFFFFFFFFFFFFF) == 0u64 {
+        if (bits >> 63) == 1u64 { return "-0.0" }
+        return "0.0"
+    }
+    let neg = bits >= 0x8000000000000000u64
+    let a: f64 = if neg { 0.0 - f } else { f }
+    let s = std.text.show(a)
+    let n = s.len()
+    // locate 'e'
+    let epos: u64 = n
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == 101u8 { epos = i; break }
+        continue(i + 1)
+    }
+    let mant = if epos < n { s[0..epos].clone() } else { s.clone() }
+    let eexp: i64 = if epos < n { parse_i64_slice(s, epos + 1, n) } else { 0i64 }
+    // collect digits and frac length
+    let db = std.bytes.Bytes.new()
+    let frac: u64 = 0
+    let seen_dot: bool = false
+    let mn = mant.len()
+    loop (i: u64 = 0) {
+        if i >= mn { break }
+        let b = mant.byte(i)
+        if b == 46u8 {
+            seen_dot = true
+        } else {
+            db.push_byte(b)
+            if seen_dot { frac += 1 }
+        }
+        continue(i + 1)
+    }
+    let digs = bt(db)
+    // strip leading zeros
+    let dn = digs.len()
+    let a0 = loop (i: u64 = 0) {
+        if i >= dn { break dn }
+        if digs.byte(i) == 48u8 { continue(i + 1) }
+        break i
+    }
+    // strip trailing zeros
+    let a1 = loop (j: u64 = dn) {
+        if j <= a0 { break a0 }
+        if digs.byte(j - 1) == 48u8 { continue(j - 1) }
+        break j
+    }
+    let d = digs[a0..a1].clone()
+    let dlen = d.len()
+    let exp10: i64 = eexp - frac.to_i64() + (dn - a1).to_i64()
+    let kk: i64 = dlen.to_i64() + exp10
+    let out = std.bytes.Bytes.new()
+    if kk > 0 && kk <= 16 {
+        let kku = kk.to_u64()
+        if dlen <= kku {
+            out.push_str(d)
+            loop (i: u64 = dlen) {
+                if i >= kku { break }
+                out.push_byte(48u8)
+                continue(i + 1)
+            }
+            out.push_str(".0")
+        } else {
+            out.push_str(d[0..kku])
+            out.push_byte(46u8)
+            out.push_str(d[kku..dlen])
+        }
+    } else if kk > -5 && kk <= 0 {
+        out.push_str("0.")
+        let z = (0i64 - kk).to_u64()
+        loop (i: u64 = 0) {
+            if i >= z { break }
+            out.push_byte(48u8)
+            continue(i + 1)
+        }
+        out.push_str(d)
+    } else {
+        let ex = kk - 1
+        if dlen == 1 {
+            out.push_str(d)
+        } else {
+            out.push_str(d[0..1])
+            out.push_byte(46u8)
+            out.push_str(d[1..dlen])
+        }
+        out.push_byte(101u8)
+        if ex >= 0 {
+            out.push_byte(43u8)
+        }
+        out.push_str("${ex}")
+    }
+    let body = bt(out)
+    if neg { "-${body}" } else { body }
+}
+
+priv fn parse_i64_slice(s: str, start: u64, end: u64) -> i64 {
+    let neg: bool = false
+    let i: u64 = start
+    if i < end && s.byte(i) == 45u8 {
+        neg = true
+        i += 1
+    }
+    let v: i64 = 0
+    loop (k: u64 = i) {
+        if k >= end { break }
+        let b = s.byte(k)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10 + (b.to_i64() - 48)
+        continue(k + 1)
+    }
+    if neg { 0 - v } else { v }
+}
+
+pub enum JVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<JVal>),
+    Obj(Vec<JMember>),
+}
+
+pub struct JMember {
+    pub key: str,
+    pub val: JVal,
+}
+
+pub struct JP {
+    pub s: str,
+    pub i: u64,
+}
+
+priv fn skip_ws(mut p: JP) {
+    let n = p.s.len()
+    loop (k: u64 = p.i) {
+        if k >= n {
+            p.i = k
+            break
+        }
+        let b = p.s.byte(k)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { continue(k + 1) }
+        p.i = k
+        break
+    }
+}
+
+priv fn parse_hex4(mut p: JP) -> Result<u64, u64> {
+    let v: u64 = 0
+    let n = p.s.len()
+    loop (k: u64 = 0) {
+        if k >= 4 { break }
+        if p.i >= n { return .Err(1u64) }
+        let b = p.s.byte(p.i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { b.to_u64() - 48 }
+            else if b >= 65u8 && b <= 70u8 { b.to_u64() - 55 }
+            else if b >= 97u8 && b <= 102u8 { b.to_u64() - 87 }
+            else { return .Err(1u64) }
+        v = v * 16 + d
+        p.i += 1
+        continue(k + 1)
+    }
+    .Ok(v)
+}
+
+priv fn json_push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0u64 + (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0u64 + (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0u64 + (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_string(mut p: JP) -> Result<str, u64> {
+    let n = p.s.len()
+    p.i += 1
+    let out = std.bytes.Bytes.new()
+    loop (iter: u64 = 0) {
+        if p.i >= n { return .Err(1u64) }
+        let b = p.s.byte(p.i)
+        if b == 34u8 {
+            p.i += 1
+            return .Ok(bt(out))
+        }
+        if b == 92u8 {
+            p.i += 1
+            if p.i >= n { return .Err(1u64) }
+            let e = p.s.byte(p.i)
+            if e == 34u8 { out.push_byte(34u8); p.i += 1; continue(iter + 1) }
+            if e == 92u8 { out.push_byte(92u8); p.i += 1; continue(iter + 1) }
+            if e == 47u8 { out.push_byte(47u8); p.i += 1; continue(iter + 1) }
+            if e == 98u8 { out.push_byte(8u8); p.i += 1; continue(iter + 1) }
+            if e == 102u8 { out.push_byte(12u8); p.i += 1; continue(iter + 1) }
+            if e == 110u8 { out.push_byte(10u8); p.i += 1; continue(iter + 1) }
+            if e == 114u8 { out.push_byte(13u8); p.i += 1; continue(iter + 1) }
+            if e == 116u8 { out.push_byte(9u8); p.i += 1; continue(iter + 1) }
+            if e == 117u8 {
+                p.i += 1
+                let v = match parse_hex4(mut p) {
+                    .Ok(x) => x,
+                    .Err(er) => return .Err(er),
+                }
+                if v >= 0xD800 && v <= 0xDBFF {
+                    if p.i + 6 > n { return .Err(1u64) }
+                    if p.s.byte(p.i) != 92u8 || p.s.byte(p.i + 1) != 117u8 { return .Err(1u64) }
+                    p.i += 2
+                    let lo = match parse_hex4(mut p) {
+                        .Ok(x) => x,
+                        .Err(er) => return .Err(er),
+                    }
+                    if lo < 0xDC00 || lo > 0xDFFF { return .Err(1u64) }
+                    let cp = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+                    json_push_utf8(mut out, cp)
+                    continue(iter + 1)
+                }
+                if v >= 0xDC00 && v <= 0xDFFF { return .Err(1u64) }
+                json_push_utf8(mut out, v)
+                continue(iter + 1)
+            }
+            return .Err(1u64)
+        }
+        if b < 32u8 { return .Err(1u64) }
+        out.push_byte(b)
+        p.i += 1
+        continue(iter + 1)
+    }
+}
+
+priv fn pow10(k: u64) -> f64 {
+    std.num.parse_f64("1e${k}") ?? 1.0
+}
+
+priv fn neg_f64(v: f64) -> f64 {
+    f64.from_bits(v.to_bits() ^ 0x8000000000000000u64)
+}
+
+priv fn f64_from_parts(positive: bool, significand: u64, exponent: i64) -> Result<f64, u64> {
+    let val: f64 = significand.to_f64()
+    let ee: i64 = exponent
+    loop (iter: u64 = 0) {
+        let ae: i64 = if ee < 0 { 0i64 - ee } else { ee }
+        if ae <= 308 {
+            let pw = pow10(ae.to_u64())
+            if ee >= 0 {
+                val = val * pw
+                if val.is_infinite() { return .Err(1u64) }
+            } else {
+                val = val / pw
+            }
+            break
+        }
+        if val == 0.0 { break }
+        if ee >= 0 { return .Err(1u64) }
+        let big: f64 = pow10(308)
+        val = val / big
+        ee = ee + 308
+        continue(iter + 1)
+    }
+    if positive { .Ok(val) } else { .Ok(neg_f64(val)) }
+}
+
+priv fn num_from_f64(positive: bool, significand: u64, exponent: i64) -> Result<str, u64> {
+    match f64_from_parts(positive, significand, exponent) {
+        .Ok(f) => .Ok(format_f64(f))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn parse_long_integer(mut p: JP, positive: bool, significand: u64) -> Result<str, u64> {
+    let n = p.s.len()
+    let exponent: i64 = 0
+    loop (iter: u64 = 0) {
+        if p.i >= n {
+            return num_from_f64(positive, significand, exponent)
+        }
+        let b = p.s.byte(p.i)
+        if is_digit_b(b) {
+            p.i += 1
+            exponent += 1
+            continue(iter + 1)
+        }
+        if b == 46u8 {
+            return parse_decimal(mut p, positive, significand, exponent)
+        }
+        if b == 101u8 || b == 69u8 {
+            return parse_exponent(mut p, positive, significand, exponent)
+        }
+        return num_from_f64(positive, significand, exponent)
+    }
+}
+
+priv fn finish_number(mut p: JP, positive: bool, significand: u64) -> Result<str, u64> {
+    let n = p.s.len()
+    if p.i < n {
+        let b = p.s.byte(p.i)
+        if b == 46u8 {
+            return parse_decimal(mut p, positive, significand, 0)
+        }
+        if b == 101u8 || b == 69u8 {
+            return parse_exponent(mut p, positive, significand, 0)
+        }
+    }
+    if positive {
+        return .Ok("${significand}")
+    }
+    if significand == 0 {
+        return .Ok("-0.0")
+    }
+    if significand <= 9223372036854775808u64 {
+        return .Ok("-${significand}")
+    }
+    let f: f64 = significand.to_f64()
+    .Ok(format_f64(neg_f64(f)))
+}
+
+priv fn parse_decimal(mut p: JP, positive: bool, significand: u64, exp_before: i64) -> Result<str, u64> {
+    let n = p.s.len()
+    p.i += 1
+    let sig: u64 = significand
+    let exp_after: i64 = 0
+    loop (iter: u64 = 0) {
+        if p.i >= n { break }
+        let b = p.s.byte(p.i)
+        if !is_digit_b(b) { break }
+        let digit = b.to_u64() - 48
+        if sig > (std.u64.MAX - digit) / 10 {
+            let exponent = exp_before + exp_after
+            loop (k: u64 = 0) {
+                if p.i < n && is_digit_b(p.s.byte(p.i)) {
+                    p.i += 1
+                    continue(k + 1)
+                }
+                break
+            }
+            if p.i < n && (p.s.byte(p.i) == 101u8 || p.s.byte(p.i) == 69u8) {
+                return parse_exponent(mut p, positive, sig, exponent)
+            }
+            return num_from_f64(positive, sig, exponent)
+        }
+        p.i += 1
+        sig = sig * 10 + digit
+        exp_after -= 1
+        continue(iter + 1)
+    }
+    if exp_after == 0 {
+        return .Err(1u64)
+    }
+    let exponent = exp_before + exp_after
+    if p.i < n && (p.s.byte(p.i) == 101u8 || p.s.byte(p.i) == 69u8) {
+        return parse_exponent(mut p, positive, sig, exponent)
+    }
+    num_from_f64(positive, sig, exponent)
+}
+
+priv fn parse_exponent(mut p: JP, positive: bool, significand: u64, starting_exp: i64) -> Result<str, u64> {
+    let n = p.s.len()
+    p.i += 1
+    let positive_exp: bool = true
+    if p.i < n {
+        let b = p.s.byte(p.i)
+        if b == 43u8 {
+            p.i += 1
+        } else if b == 45u8 {
+            p.i += 1
+            positive_exp = false
+        }
+    }
+    if p.i >= n { return .Err(1u64) }
+    let c = p.s.byte(p.i)
+    if !is_digit_b(c) { return .Err(1u64) }
+    p.i += 1
+    let expv: i64 = c.to_i64() - 48
+    loop (iter: u64 = 0) {
+        if p.i >= n { break }
+        let b = p.s.byte(p.i)
+        if !is_digit_b(b) { break }
+        p.i += 1
+        let digit = b.to_i64() - 48
+        if expv > (2147483647i64 - digit) / 10 {
+            let zero_sig = significand == 0
+            if !zero_sig && positive_exp { return .Err(1u64) }
+            loop (k: u64 = 0) {
+                if p.i < n && is_digit_b(p.s.byte(p.i)) {
+                    p.i += 1
+                    continue(k + 1)
+                }
+                break
+            }
+            if positive {
+                return .Ok("0.0")
+            }
+            return .Ok("-0.0")
+        }
+        expv = expv * 10 + digit
+        continue(iter + 1)
+    }
+    let se: i64 = starting_exp
+    let fe: i64 = if positive_exp { se + expv } else { se - expv }
+    let final_exp: i64 = if fe > 2147483647i64 { 2147483647i64 } else if fe < 0i64 - 2147483647i64 - 1i64 { 0i64 - 2147483647i64 - 1i64 } else { fe }
+    num_from_f64(positive, significand, final_exp)
+}
+
+priv fn parse_number(mut p: JP) -> Result<str, u64> {
+    let n = p.s.len()
+    if p.i >= n { return .Err(1u64) }
+    let positive = p.s.byte(p.i) != 45u8
+    if !positive { p.i += 1 }
+    if p.i >= n { return .Err(1u64) }
+    let c = p.s.byte(p.i)
+    if c == 48u8 {
+        p.i += 1
+        if p.i < n && is_digit_b(p.s.byte(p.i)) { return .Err(1u64) }
+        return finish_number(mut p, positive, 0)
+    }
+    if c < 49u8 || c > 57u8 { return .Err(1u64) }
+    p.i += 1
+    let sig: u64 = c.to_u64() - 48
+    loop (iter: u64 = 0) {
+        if p.i >= n {
+            return finish_number(mut p, positive, sig)
+        }
+        let b = p.s.byte(p.i)
+        if is_digit_b(b) {
+            let digit = b.to_u64() - 48
+            if sig > (std.u64.MAX - digit) / 10 {
+                return parse_long_integer(mut p, positive, sig)
+            }
+            p.i += 1
+            sig = sig * 10 + digit
+            continue(iter + 1)
+        }
+        return finish_number(mut p, positive, sig)
+    }
+}
+
+priv fn parse_value(mut p: JP, depth: u64) -> Result<JVal, u64> {
+    if depth > 128 { return .Err(1u64) }
+    skip_ws(mut p)
+    let n = p.s.len()
+    if p.i >= n { return .Err(1u64) }
+    let b = p.s.byte(p.i)
+    if b == 123u8 {
+        p.i += 1
+        let members: Vec<JMember> = Vec.new<JMember>()
+        skip_ws(mut p)
+        if p.i < n && p.s.byte(p.i) == 125u8 {
+            p.i += 1
+            return .Ok(JVal.Obj(members))
+        }
+        loop (round: u64 = 0) {
+            skip_ws(mut p)
+            if p.i >= n || p.s.byte(p.i) != 34u8 { return .Err(1u64) }
+            let key = match parse_string(mut p) {
+                .Ok(k) => k,
+                .Err(er) => return .Err(er),
+            }
+            skip_ws(mut p)
+            if p.i >= n || p.s.byte(p.i) != 58u8 { return .Err(1u64) }
+            p.i += 1
+            let val = match parse_value(mut p, depth + 1) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            let fi: u64 = loop (k: u64 = 0) {
+                if k >= members.len() { break std.u64.MAX }
+                if members[k].key == key { break k }
+                continue(k + 1)
+            }
+            if fi == std.u64.MAX {
+                members.push(move JMember { key: key, val: val })
+            } else {
+                members[fi].val = val
+            }
+            skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 { p.i += 1; continue(round + 1) }
+            if c == 125u8 {
+                p.i += 1
+                members.sort_by(|x: JMember, y: JMember| -> Ordering { std.text.cmp(x.key, y.key) })
+                return .Ok(JVal.Obj(members))
+            }
+            return .Err(1u64)
+        }
+    }
+    if b == 91u8 {
+        p.i += 1
+        let items: Vec<JVal> = Vec.new<JVal>()
+        skip_ws(mut p)
+        if p.i < n && p.s.byte(p.i) == 93u8 {
+            p.i += 1
+            return .Ok(JVal.Arr(items))
+        }
+        loop (round: u64 = 0) {
+            skip_ws(mut p)
+            let val = match parse_value(mut p, depth + 1) {
+                .Ok(v) => v,
+                .Err(er) => return .Err(er),
+            }
+            items.push(move val)
+            skip_ws(mut p)
+            if p.i >= n { return .Err(1u64) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 { p.i += 1; continue(round + 1) }
+            if c == 93u8 {
+                p.i += 1
+                return .Ok(JVal.Arr(items))
+            }
+            return .Err(1u64)
+        }
+    }
+    if b == 34u8 {
+        let s = match parse_string(mut p) {
+            .Ok(x) => x,
+            .Err(er) => return .Err(er),
+        }
+        return .Ok(JVal.Str(s))
+    }
+    if b == 116u8 {
+        if starts_at(p.s, p.i, "true") {
+            p.i += 4
+            return .Ok(JVal.Bool(true))
+        }
+        return .Err(1u64)
+    }
+    if b == 102u8 {
+        if starts_at(p.s, p.i, "false") {
+            p.i += 5
+            return .Ok(JVal.Bool(false))
+        }
+        return .Err(1u64)
+    }
+    if b == 110u8 {
+        if starts_at(p.s, p.i, "null") {
+            p.i += 4
+            return .Ok(JVal.Null)
+        }
+        return .Err(1u64)
+    }
+    if b == 45u8 || is_digit_b(b) {
+        let num = match parse_number(mut p) {
+            .Ok(x) => x,
+            .Err(er) => return .Err(er),
+        }
+        return .Ok(JVal.Num(num))
+    }
+    .Err(1u64)
+}
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b >> 4))
+            out.push_byte(hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_value(mut out: std.bytes.Bytes, v: JVal) {
+    match v {
+        .Null => { out.push_str("null") }
+        .Bool(b) => {
+            if b { out.push_str("true") } else { out.push_str("false") }
+        }
+        .Num(t) => { out.push_str(t) }
+        .Str(s) => { push_json_str(mut out, s) }
+        .Arr(items) => {
+            out.push_byte(91u8)
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                if i > 0 { out.push_byte(44u8) }
+                push_json_value(mut out, items[i])
+                continue(i + 1)
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(members) => {
+            out.push_byte(123u8)
+            loop (i: u64 = 0) {
+                if i >= members.len() { break }
+                if i > 0 { out.push_byte(44u8) }
+                push_json_str(mut out, members[i].key)
+                out.push_byte(58u8)
+                push_json_value(mut out, members[i].val)
+                continue(i + 1)
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn try_minify_json(text: str) -> Option<str> {
+    let trimmed = utrim(text)
+    if trimmed.len() == 0 { return .None }
+    let f = trimmed.byte(0)
+    if f != 123u8 && f != 91u8 { return .None }
+    let p = JP { s: trimmed, i: 0 }
+    let parsed = parse_value(mut p, 1)
+    match parsed {
+        .Err(_) => .None
+        .Ok(v) => {
+            skip_ws(mut p)
+            if p.i != p.s.len() { return .None }
+            let out = std.bytes.Bytes.new()
+            push_json_value(mut out, v)
+            .Some(bt(out))
+        }
+    }
+}

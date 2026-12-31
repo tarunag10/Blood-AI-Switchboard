@@ -1,0 +1,494 @@
+namespace switchboard
+
+pub fn trim_budget_norm(value: Option<f64>, fallback: Option<u64>) -> Option<u64> {
+    if value is .Some(v) {
+        if v == 0.0 { return .None }
+        if v > 0.0 {
+            let rounded = (v + 0.5).to_u64()
+            return .Some(rounded)
+        }
+    }
+    fallback
+}
+
+pub fn has_finite_budget(value: Option<f64>) -> bool {
+    if value is .Some(v) { return v != 0.0 }
+    false
+}
+
+pub fn resolve_selected_pack(s: Summary, profile: AgentProfile, requested: Option<str>) -> Option<Pack> {
+    let want = if requested is .Some(id) { id.clone() } else { profile.default_pack_id.clone() }
+    let i: u64 = 0
+    while i < s.packs.len() {
+        if s.packs[i].id == want { return .Some(s.packs[i].clone()) }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < s.packs.len() {
+        if s.packs[j].id == profile.default_pack_id { return .Some(s.packs[j].clone()) }
+        j = j + 1
+    }
+    if s.packs.len() > 0 { return .Some(s.packs[0].clone()) }
+    .None
+}
+
+pub fn handoff_file_json(f: FileSig) -> ri_J {
+    let reasons: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < f.reasons.len() { reasons.push(ri_J.Str(f.reasons[i].clone())); i = i + 1 }
+    ri_J.Obj(vec_jm([
+        ("path", ri_J.Str(f.path.clone())),
+        ("role", ri_J.Str(f.role.clone())),
+        ("language", ri_J.Str(f.language.clone())),
+        ("estimatedTokens", ri_J.Num("${f.estimated_tokens}")),
+        ("reasons", ri_J.Arr(reasons)),
+    ]))
+}
+
+pub fn handoff_pack_json(s: Summary, pack: Pack) -> ri_J {
+    let files: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < pack.files.len() {
+        files.push(handoff_file_json(s.files[pack.files[i]]))
+        i = i + 1
+    }
+    let avoided = if s.estimated_full_scan_tokens > pack.estimated_tokens { s.estimated_full_scan_tokens - pack.estimated_tokens } else { 0 }
+    ri_J.Obj(vec_jm([
+        ("id", ri_J.Str(pack.id.clone())),
+        ("title", ri_J.Str(pack.title.clone())),
+        ("purpose", ri_J.Str(pack.purpose.clone())),
+        ("estimatedTokens", ri_J.Num("${pack.estimated_tokens}")),
+        ("estimatedTokensAvoided", ri_J.Num("${avoided}")),
+        ("savingsVsFullScanPct", ri_J.Num(tenths_to_js(pack.savings_tenths))),
+        ("files", ri_J.Arr(files)),
+    ]))
+}
+
+pub fn build_agent_handoff_payload(s: Summary, profile: AgentProfile, requested: Option<str>, cwd: str) -> Option<ri_J> needs { std.sys.Fs, std.sys.Clock } {
+    if resolve_selected_pack(s.clone(), profile.clone(), requested.clone()) is .None { return .None }
+    let pack = match resolve_selected_pack(s.clone(), profile.clone(), requested) { .Some(p) => p, .None => return .None }
+    let prim = primary_agent_ids()
+    let dep_hubs: Vec<ri_J> = Vec.new<ri_J>()
+    let i: u64 = 0
+    while i < s.graph.dependency_hubs.len() { dep_hubs.push(signal_json(s.files[s.graph.dependency_hubs[i]])); i = i + 1 }
+    let syms: Vec<ri_J> = Vec.new<ri_J>()
+    let i2: u64 = 0
+    while i2 < s.graph.symbols.len() { syms.push(symbol_json(s.graph.symbols[i2])); i2 = i2 + 1 }
+    let sedges: Vec<ri_J> = Vec.new<ri_J>()
+    let i3: u64 = 0
+    while i3 < s.graph.symbol_edges.len() { sedges.push(edge_json(s.graph.symbol_edges[i3])); i3 = i3 + 1 }
+    let iedges: Vec<ri_J> = Vec.new<ri_J>()
+    let i4: u64 = 0
+    while i4 < s.graph.import_edges.len() { iedges.push(edge_json(s.graph.import_edges[i4])); i4 = i4 + 1 }
+    let revs: Vec<ri_J> = Vec.new<ri_J>()
+    let i5: u64 = 0
+    while i5 < s.graph.reverse_hubs.len() { revs.push(rev_json(s.graph.reverse_hubs[i5])); i5 = i5 + 1 }
+    let graph = ri_J.Obj(vec_jm([
+        ("available", ri_J.Bool(true)),
+        ("dependencyHubs", ri_J.Arr(dep_hubs)),
+        ("symbols", ri_J.Arr(syms)),
+        ("symbolEdges", ri_J.Arr(sedges)),
+        ("importEdges", ri_J.Arr(iedges)),
+        ("reverseDependencyHubs", ri_J.Arr(revs)),
+    ]))
+    let rmc2 = repo_map_json(read_repo_map_context(s.repo_root.clone()))
+    let members: Vec<ri_JM> = Vec.new<ri_JM>()
+    members.push(ri_JM { key: "schemaVersion".clone(), val: ri_J.Num("1".clone()) })
+    members.push(ri_JM { key: "kind".clone(), val: ri_J.Str("mac_ai_switchboard.repo_agent_handoff".clone()) })
+    members.push(ri_JM { key: "repoRoot".clone(), val: ri_J.Str(s.repo_root.clone()) })
+    members.push(ri_JM { key: "agent".clone(), val: ri_J.Obj(vec_jm([
+        ("id", ri_J.Str(profile.id.clone())),
+        ("label", ri_J.Str(profile.label.clone())),
+        ("toolKind", ri_J.Str(profile.tool_kind.clone())),
+        ("guidance", ri_J.Str(profile.guidance.clone())),
+    ])) })
+    members.push(ri_JM { key: "pack".clone(), val: handoff_pack_json(s.clone(), pack) })
+    members.push(ri_JM { key: "graph".clone(), val: graph })
+    members.push(ri_JM { key: "repoMapContext".clone(), val: rmc2 })
+    members.push(ri_JM { key: "safety".clone(), val: ri_J.Obj(vec_jm([
+        ("readOnly", ri_J.Bool(true)),
+        ("excludesSecretLikePaths", ri_J.Bool(true)),
+        ("modifiesRepository", ri_J.Bool(false)),
+        ("manualProviderRouting", ri_J.Bool(!prim.contains(profile.id.clone()))),
+    ])) })
+    if config_readiness_json(profile.id) is .Some(cr) {
+        members.push(ri_JM { key: "configReadiness".clone(), val: cr })
+    }
+    let _ = cwd
+    .Some(ri_J.Obj(members))
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+pub fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+pub fn format_agent_handoff_markdown(s: Summary, profile: AgentProfile, requested: Option<str>, cwd: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let pack_opt = resolve_selected_pack(s.clone(), profile.clone(), requested)
+    if pack_opt is .None { return "No repo intelligence packs are available.".clone() }
+    let pack = match pack_opt { .Some(p) => p, .None => return "".clone() }
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# ${profile.label} Handoff")
+    lines.push("Repository: ${s.repo_root}")
+    lines.push("Tool kind: ${profile.tool_kind}")
+    lines.push("Selected pack: ${pack.title}")
+    lines.push("Estimated context tokens: ${fmt_commas(pack.estimated_tokens)}")
+    let avoided = if s.estimated_full_scan_tokens > pack.estimated_tokens { s.estimated_full_scan_tokens - pack.estimated_tokens } else { 0 }
+    lines.push("Estimated tokens avoided: ${fmt_commas(avoided)}")
+    lines.push("## Use".clone())
+    lines.push(profile.guidance.clone())
+    lines.push("Treat this as read-only planning context unless the user explicitly asks for edits.".clone())
+    lines.push("Secret-like paths and generated folders are excluded from this handoff.".clone())
+    let has_cr = dossier_for(profile.id) is .Some(_)
+    if has_cr {
+        lines.push("Connector readiness payload in agent handoffs: do not create or modify this connector's config unless every gated config-creation step is implemented and verified.".clone())
+    }
+    if has_cr {
+        if dossier_for(profile.id) is .Some(d) {
+            lines.push("## Connector Config Readiness".clone())
+            lines.push("Connector readiness: ${d.name} (${d.connector_id})")
+            let auto_yes = if d.automation { "yes" } else { "no" }
+            lines.push("Automation enabled: ${auto_yes}")
+            lines.push("Next gate: Detect config surface".clone())
+            lines.push(d.safety_note.clone())
+            lines.push("Config path strategy: ${d.config_path_strategy}")
+            lines.push("Account caveat: ${d.account_caveat}")
+            lines.push("Rollback strategy: ${d.rollback_strategy}")
+            lines.push("Gated steps:".clone())
+            let labels = gate_step_labels()
+            let evs = gate_step_evidence()
+            let i: u64 = 0
+            while i < labels.len() {
+                lines.push("- ${labels[i]}: evidence required: ${join_strs(evs[i].view_of(), " ")}")
+                i = i + 1
+            }
+            lines.push("")
+        }
+    }
+    let rmc = format_repo_map_context_markdown(s.repo_root)
+    if rmc.len() > 0 { lines.push(rmc) }
+    lines.push(format_single_pack_markdown(s, pack))
+    let _ = cwd
+    join_strs(lines.view_of(), "\n")
+}
+
+pub struct ModeRec {
+    pub mode: str,
+    pub reason: str,
+}
+
+pub fn recommend_session_mode(opts: Args, routing_default: bool) -> ModeRec {
+    let routing_safe = if opts.provider_routing_safe is .Some(v) { v } else { routing_default }
+    if opts.clean_pass_through {
+        return ModeRec { mode: "off".clone(), reason: "Clean pass-through/debugging was requested.".clone() }
+    }
+    if opts.headroom_healthy && opts.rtk_healthy && routing_safe {
+        return ModeRec { mode: "full".clone(), reason: "Headroom engine and RTK are healthy.".clone() }
+    }
+    if opts.headroom_healthy && !opts.rtk_healthy && routing_safe {
+        return ModeRec { mode: "headroom".clone(), reason: "Headroom engine is healthy; RTK is unavailable.".clone() }
+    }
+    if opts.rtk_healthy && (!routing_safe || opts.headroom_compression_risk) {
+        return ModeRec { mode: "rtk".clone(), reason: "RTK is healthy while provider routing is unsafe or Headroom compression is risky.".clone() }
+    }
+    if opts.rtk_healthy {
+        return ModeRec { mode: "rtk".clone(), reason: "RTK is healthy; Headroom engine is unavailable.".clone() }
+    }
+    ModeRec { mode: "off".clone(), reason: "No optimization dependency is currently healthy.".clone() }
+}
+
+pub fn pack_id_for_task(profile: AgentProfile, task_type: str) -> str {
+    if task_type == "implementation" || task_type == "verification" || task_type == "handoff" ||
+        task_type == "risk_review" || task_type == "release_handoff" {
+        return task_type.clone()
+    }
+    profile.default_pack_id.clone()
+}
+
+pub struct SessionPrep {
+    pub profile: AgentProfile,
+    pub task_type: str,
+    pub pack_id: str,
+    pub copy_status: str,
+    pub copy_detail: str,
+    pub freshness_label: str,
+    pub recommended_mode: str,
+    pub mode_reason: str,
+    pub warning: Option<str>,
+    pub suggested_pack_id: Option<str>,
+    pub budget_norm: Option<u64>,
+    pub exceeds_budget: bool,
+    pub routing_safe: bool,
+    pub task_context: TaskPack,
+    pub task_context_from_query: bool,
+    pub handoff_markdown: Option<str>,
+    pub config_readiness: Option<Dossier>,
+    pub repo_map: RepoMap,
+    pub copy_available: bool,
+}
+
+pub fn dedupe_pack_files(s: Summary) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let paths: Vec<str> = Vec.new<str>()
+    let p: u64 = 0
+    while p < s.packs.len() {
+        let fi: u64 = 0
+        while fi < s.packs[p].files.len() {
+            let idx = s.packs[p].files[fi]
+            let path = s.files[idx].path.clone()
+            if !paths.contains(path.clone()) {
+                paths.push(path)
+                out.push(idx)
+            }
+            fi = fi + 1
+        }
+        p = p + 1
+    }
+    out
+}
+
+pub fn build_session_prep(s: Summary, opts: Args, cwd: str) -> Option<SessionPrep> needs { std.sys.Fs, std.sys.Clock } {
+    let agent_id = match opts.agent { .Some(a) => a.clone(), .None => "codex".clone() }
+    if find_profile(agent_id) is .None { return .None }
+    let profile = match find_profile(agent_id.clone()) { .Some(p) => p, .None => return .None }
+    let task_type = match opts.task_type { .Some(t) => t.clone(), .None => profile.default_pack_id.clone() }
+    let valid_task = task_type == "implementation" || task_type == "verification" || task_type == "handoff" ||
+        task_type == "risk_review" || task_type == "release_handoff"
+    if !valid_task { return .None }
+    let pack_id = pack_id_for_task(profile.clone(), task_type.clone())
+    let prim = primary_agent_ids()
+    let routing_default = prim.contains(profile.id.clone())
+    let routing_safe = if opts.provider_routing_safe is .Some(v) { v } else { routing_default }
+    let freshness_label = "Fresh local index".clone()
+    let blocked = s.packs.len() == 0 || s.indexed_files == 0
+    let copy_status = if blocked { "blocked".clone() } else { "ready".clone() }
+    let copy_detail = if blocked { "Index a real local repo before copying agent context.".clone() } else { freshness_label.clone() }
+    let copy_available = !blocked
+    let mode = recommend_session_mode(opts.clone(), routing_default)
+    // budget check
+    let budget_norm = trim_budget_norm(opts.budget, .None)
+    let pack_opt = resolve_selected_pack(s.clone(), profile.clone(), .Some(pack_id.clone()))
+    let exceeds = false
+    let warning: Option<str> = .None
+    let suggested: Option<str> = .None
+    if pack_opt is .Some(pk) && budget_norm is .Some(b) {
+        if pk.estimated_tokens > b {
+            exceeds = true
+            warning = .Some("Selected pack \"${pk.id}\" (${fmt_commas(pk.estimated_tokens)} tokens) exceeds the ${fmt_commas(b)} token budget.")
+            // affordable packs sorted by estimatedTokens asc, id collate
+            let cand: Vec<u64> = Vec.new<u64>()
+            let i: u64 = 0
+            while i < s.packs.len() {
+                if s.packs[i].estimated_tokens <= b { cand.push(i) }
+                i = i + 1
+            }
+            cand.sort_by(|x: u64, y: u64| -> Ordering {
+                let px = s.packs[x]
+                let py = s.packs[y]
+                if px.estimated_tokens < py.estimated_tokens { .Less }
+                else if px.estimated_tokens > py.estimated_tokens { .Greater }
+                else {
+                    let c = collate_cmp(px.id, py.id)
+                    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+                }
+            })
+            if cand.len() > 0 { suggested = .Some(s.packs[cand[0]].id.clone()) }
+        }
+    }
+    // task context
+    let query_trimmed = match opts.task_query { .Some(q) => trim_ws(q), .None => "".clone() }
+    let has_budget = has_finite_budget(opts.budget)
+    let from_query = false
+    let task_context: TaskPack = if query_trimmed.len() > 0 || has_budget {
+        from_query = true
+        let fallback = if pack_opt is .Some(pk) { pk.estimated_tokens } else { 8000 }
+        let b = trim_budget_norm(opts.budget, .Some(fallback))
+        let q = if query_trimmed.len() > 0 { query_trimmed.clone() } else { task_type.clone() }
+        let ded = dedupe_pack_files(s.clone())
+        build_task_context_pack_opt(s.files.view_of(), ded.view_of(), s.graph.clone(), task_type.clone(), q, b)
+    } else {
+        let found: Option<TaskPack> = .None
+        let i: u64 = 0
+        while i < s.task_packs.len() {
+            if s.task_packs[i].task == task_type { found = .Some(s.task_packs[i].clone()) }
+            i = i + 1
+        }
+        if found is .None {
+            if s.task_packs.len() > 0 { found = .Some(s.task_packs[0].clone()) }
+        }
+        match found { .Some(t) => t, .None => TaskPack {
+            id: "task_context".clone(), task: task_type.clone(), budget_tokens: 0, budget_null: false,
+            files: Vec.new<Rank>(), tests: Vec.new<Rank>(), commands: Vec.new<str>(), omitted: Vec.new<Rank>(),
+        } }
+    }
+    let handoff_markdown: Option<str> = if blocked { .None } else { .Some(format_agent_handoff_markdown(s.clone(), profile.clone(), .Some(pack_id.clone()), cwd)) }
+    let config_readiness: Option<Dossier> = if blocked { .None } else { dossier_for(profile.id.clone()) }
+    let repo_map = read_repo_map_context(s.repo_root.clone())
+    .Some(SessionPrep {
+        profile: profile.clone(), task_type: task_type, pack_id: pack_id,
+        copy_status: copy_status, copy_detail: copy_detail, freshness_label: freshness_label,
+        recommended_mode: mode.mode, mode_reason: mode.reason,
+        warning: warning, suggested_pack_id: suggested, budget_norm: budget_norm,
+        exceeds_budget: exceeds, routing_safe: routing_safe,
+        task_context: task_context, task_context_from_query: from_query,
+        handoff_markdown: handoff_markdown, config_readiness: config_readiness,
+        repo_map: repo_map, copy_available: copy_available,
+    })
+}
+
+pub fn session_markdown(p: SessionPrep, repo_root: str) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("# Start Agent Session: ${p.profile.label}")
+    lines.push("")
+    lines.push("Repository: ${repo_root}")
+    lines.push("Task: ${p.task_type}")
+    lines.push("Selected pack: ${p.pack_id}")
+    lines.push("Copy status: ${p.copy_status}")
+    lines.push("Freshness: ${p.freshness_label}")
+    lines.push("Recommended mode: ${p.recommended_mode}")
+    lines.push("Mode reason: ${p.mode_reason}")
+    let art_state = if p.copy_available { "ready" } else { "blocked" }
+    lines.push("Copy artifacts: Full handoff=${art_state}, Selected pack=${art_state}, JSON payload=${art_state}")
+    if p.warning is .Some(w) {
+        lines.push("Budget warning: ${w}")
+        if p.suggested_pack_id is .Some(sp) {
+            lines.push("Suggested smaller pack: ${sp}")
+        } else {
+            lines.push("Suggested smaller pack: none available within budget".clone())
+        }
+    }
+    if p.config_readiness is .Some(cr) {
+        lines.push("Connector readiness: ${cr.name} (${cr.connector_id})")
+        lines.push("Connector next gate: Detect config surface".clone())
+        let cr_auto = if cr.automation { "yes" } else { "no" }
+        lines.push("Connector automation enabled: ${cr_auto}")
+        lines.push("Connector gated evidence: ${gate_step_labels().len()} steps")
+    }
+    if p.repo_map.available {
+        lines.push("")
+        lines.push("## Repo Map Compact Context".clone())
+        lines.push("Compact context: ${p.repo_map.compact_context_path}")
+        lines.push("Structured map: ${p.repo_map.map_path}")
+        lines.push("Estimated tokens avoided: ${fmt_commas(p.repo_map.estimated_tokens_avoided)}")
+    }
+    lines.push("")
+    lines.push("## Task-Aware Context".clone())
+    lines.push("Budget: ${fmt_commas(p.task_context.budget_tokens)} tokens")
+    lines.push("Ranked files: ${p.task_context.files.len()}")
+    lines.push("Likely tests: ${p.task_context.tests.len()}")
+    lines.push("Top files:".clone())
+    let i: u64 = 0
+    while i < p.task_context.files.len() && i < 8 {
+        let f = p.task_context.files[i]
+        lines.push("- ${f.path} (score ${f.score}, ~${fmt_commas(f.estimated_tokens)} tokens): ${join_strs(f.reasons.view_of(), "; ")}")
+        i = i + 1
+    }
+    lines.push("Suggested commands:".clone())
+    let c: u64 = 0
+    while c < p.task_context.commands.len() {
+        lines.push("- ${p.task_context.commands[c]}")
+        c = c + 1
+    }
+    lines.push("")
+    lines.push("## Safety".clone())
+    lines.push("- Read-only: yes".clone())
+    lines.push("- Secret-like paths excluded: yes".clone())
+    lines.push("- Repository modified: no".clone())
+    let manual_state = if p.routing_safe { "no" } else { "yes" }
+    lines.push("- Provider routing manual: ${manual_state}")
+    lines.push("")
+    lines.push("## Detail".clone())
+    lines.push(p.copy_detail.clone())
+    if p.handoff_markdown is .Some(hm) {
+        lines.push("")
+        lines.push("## Handoff".clone())
+        lines.push(hm.clone())
+    }
+    join_strs(lines.view_of(), "\n")
+}
+
+pub fn session_json(s: Summary, p: SessionPrep, opts: Args, cwd: str) -> ri_J needs { std.sys.Fs, std.sys.Clock } {
+    let freshness_base = ri_J.Obj(vec_jm([
+        ("apiAvailable", ri_J.Bool(true)),
+        ("graphAvailable", ri_J.Bool(true)),
+        ("indexerVersion", ri_J.Str(INDEXER_VERSION.clone())),
+        ("parserVersion", ri_J.Str("metadata-fingerprint-v1".clone())),
+        ("indexedFileCount", ri_J.Num("${s.indexed_files}")),
+        ("skippedFileCount", ri_J.Num("${s.skipped_files}")),
+        ("status", ri_J.Str("fresh".clone())),
+        ("label", ri_J.Str("Fresh local index".clone())),
+        ("detail", ri_J.Str("Indexed with metadata-fingerprint-v1.".clone())),
+    ]))
+    let artifacts: Vec<ri_J> = Vec.new<ri_J>()
+    let blocked_reason: ri_J = if p.copy_available { ri_J.Null } else { ri_J.Str(p.copy_detail.clone()) }
+    artifacts.push(ri_J.Obj(vec_jm([
+        ("id", ri_J.Str("full_handoff".clone())), ("label", ri_J.Str("Full handoff".clone())),
+        ("format", ri_J.Str("markdown".clone())), ("available", ri_J.Bool(p.copy_available)), ("blockedReason", blocked_reason.clone()),
+    ])))
+    artifacts.push(ri_J.Obj(vec_jm([
+        ("id", ri_J.Str("selected_pack".clone())), ("label", ri_J.Str("Selected pack".clone())),
+        ("format", ri_J.Str("markdown".clone())), ("available", ri_J.Bool(p.copy_available)), ("blockedReason", blocked_reason.clone()),
+    ])))
+    artifacts.push(ri_J.Obj(vec_jm([
+        ("id", ri_J.Str("json_payload".clone())), ("label", ri_J.Str("JSON payload".clone())),
+        ("format", ri_J.Str("json".clone())), ("available", ri_J.Bool(p.copy_available)), ("blockedReason", blocked_reason.clone()),
+    ])))
+    let budget_json = ri_J.Obj(vec_jm([
+        ("budgetTokens", ri_j_opt_u64(p.budget_norm)),
+        ("exceedsBudget", ri_J.Bool(p.exceeds_budget)),
+        ("warning", ri_j_opt_str(p.warning.clone())),
+        ("suggestedPackId", ri_j_opt_str(p.suggested_pack_id.clone())),
+    ]))
+    let safety = ri_J.Obj(vec_jm([
+        ("readOnly", ri_J.Bool(true)),
+        ("excludesSecretLikePaths", ri_J.Bool(true)),
+        ("modifiesRepository", ri_J.Bool(false)),
+        ("manualProviderRouting", ri_J.Bool(!p.routing_safe)),
+    ]))
+    let handoff_j: ri_J = if p.copy_available {
+        match build_agent_handoff_payload(s.clone(), p.profile.clone(), .Some(p.pack_id.clone()), cwd) {
+            .Some(h) => h,
+            .None => ri_J.Null,
+        }
+    } else { ri_J.Null }
+    let cr_j: ri_J = if p.copy_available {
+        match config_readiness_json(p.profile.id.clone()) { .Some(x) => x, .None => ri_J.Null }
+    } else { ri_J.Null }
+    let hm_j = ri_j_opt_str(p.handoff_markdown.clone())
+    let manifest = build_agent_manifest(s.clone())
+    let rmc = repo_map_json(p.repo_map.clone())
+    ri_J.Obj(vec_jm([
+        ("schemaVersion", ri_J.Num("1".clone())),
+        ("kind", ri_J.Str("mac_ai_switchboard.agent_session_preparation".clone())),
+        ("repoRoot", ri_J.Str(s.repo_root.clone())),
+        ("target", ri_J.Obj(vec_jm([
+            ("id", ri_J.Str(p.profile.id.clone())),
+            ("label", ri_J.Str(p.profile.label.clone())),
+            ("toolKind", ri_J.Str(p.profile.tool_kind.clone())),
+            ("guidance", ri_J.Str(p.profile.guidance.clone())),
+        ]))),
+        ("taskType", ri_J.Str(p.task_type.clone())),
+        ("packId", ri_J.Str(p.pack_id.clone())),
+        ("freshness", freshness_base),
+        ("copyStatus", ri_J.Str(p.copy_status.clone())),
+        ("copyDetail", ri_J.Str(p.copy_detail.clone())),
+        ("copyArtifacts", ri_J.Arr(artifacts)),
+        ("recommendedMode", ri_J.Str(p.recommended_mode.clone())),
+        ("recommendedModeReason", ri_J.Str(p.mode_reason.clone())),
+        ("budgetEnforcement", budget_json),
+        ("safety", safety),
+        ("handoff", handoff_j),
+        ("taskContext", task_pack_json(p.task_context.clone())),
+        ("configReadiness", cr_j),
+        ("repoMapContext", rmc),
+        ("handoffMarkdown", hm_j),
+        ("manifest", manifest),
+    ]))
+}
+
+pub fn find_pack_index(s: Summary, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.packs.len() {
+        if s.packs[i].id == id { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}

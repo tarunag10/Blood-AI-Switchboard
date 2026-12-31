@@ -1,0 +1,352 @@
+namespace switchboard
+
+test "token estimator basics" {
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("a") == 1
+    assert estimate_tokens("   ") == 1
+    let text = "estimate tokens reliably for switchboard compression"
+    assert estimate_tokens(text) == estimate_tokens(text)
+    assert estimate_tokens(text) > 3
+    assert estimate_tokens("hello world this is a much longer sentence about compression") > estimate_tokens("hello world")
+}
+
+test "unicode helpers and trim" {
+    assert char_count("a😀b") == 3
+    assert char_count("压缩引擎") == 4
+    assert utrim(" \u{00A0}a\u{3000}\t\u{2003} ") == "a"
+    assert utrim_start("  hi  ") == "hi  "
+    assert utrim_end("  hi  ") == "  hi"
+    assert ascii_lower("ÉA zZ") == "Éa zz"
+    assert is_ws_cp(0x20) && is_ws_cp(0x3000) && is_ws_cp(0xA0)
+    assert !is_ws_cp(0x41)
+}
+
+test "whitespace normalization matches reference" {
+    let text = "a  b   \r\n\r\n\r\n\r\nc   \n"
+    assert normalize_whitespace(text, false) == "a  b\n\nc"
+    assert normalize_whitespace(text, true) == "a b\n\nc"
+    assert normalize_whitespace("   indented   code", true) == "   indented code"
+    assert normalize_whitespace("", true) == ""
+}
+
+test "log folding collapses repeated runs" {
+    let text = "x\nx\nx\nx\nitem 123\nitem 123\nitem 123\nkeep\nkeep"
+    let r = fold_repeated_lines(text)
+    assert r.text.contains("x [x4]")
+    assert r.text.contains("item 123 [x3]")
+    assert r.removed == 5
+}
+
+test "identifier classifier" {
+    assert is_identifier_token("worker_alpha")
+    assert is_identifier_token("camelCaseName")
+    assert is_identifier_token("_private1")
+    assert is_identifier_token("value12345")
+    assert !is_identifier_token("abc")
+    assert !is_identifier_token("plain")
+    assert !is_identifier_token("snake_case_")
+    assert !is_identifier_token("a1b2")
+    assert !is_identifier_token("the")
+}
+
+test "fenced ranges and anchors" {
+    let text = "intro\n```rust\nlet x = 1;\n```\noutro\n~~~\nraw\n~~~\n"
+    let ranges = fenced_ranges(text)
+    assert ranges.len() == 2
+    let first = text[ranges[0].start..ranges[0].end]
+    assert first.starts_with("```rust")
+    let second = text[ranges[1].start..ranges[1].end]
+    assert second.contains("raw")
+    let unclosed = fenced_ranges("a\n```\ncode")
+    assert unclosed.len() == 1
+    assert unclosed[0].start == 2
+    assert unclosed[0].end == 10
+    let a = extract_anchors("See https://example.com/x?q=1. Call worker_alpha at 09:30 with 12.5% and \"literal\".")
+    assert a.urls.len() == 1
+    assert a.urls[0] == "https://example.com/x?q=1"
+    assert a.numbers.len() > 0
+    assert a.identifiers.len() > 0
+    assert sentence_has_anchor("code `x` here")
+    assert sentence_has_anchor("visit https://a.b/c now")
+    assert !sentence_has_anchor("plain sentence with no anchors anywhere")
+    let e = extract_anchors("plain words only")
+    assert e.code_blocks.len() == 0 && e.urls.len() == 0 && e.quoted.len() == 0 && e.numbers.len() == 0 && e.identifiers.len() == 0
+}
+
+test "sentence splitting" {
+    let sents = split_sentences("First one. Second one! Third?\nFourth line")
+    assert sents.len() == 4
+    assert sents[0].text == "First one."
+    assert sents[1].lead == " "
+    assert sents[2].text == "Third?"
+    assert sents[3].lead == "\n"
+    assert sents[3].text == "Fourth line"
+}
+
+test "sentence building marks mandatory and scores" {
+    let text = "# Heading here\nCall worker_alpha on port 8080. Plain filler sentence about general things."
+    let keep: Vec<str> = Vec.new<str>()
+    keep.push("filler")
+    let sents = build_sentences(text, keep)
+    assert sents.len() >= 2
+    assert sents[0].mandatory
+    assert sents[0].text.starts_with("# Heading")
+    assert sents[1].mandatory
+}
+
+test "sentence selection keeps mandatory and omits filler" {
+    let text = "Must keep this sentence about worker_alpha. Filler one about general things here. Filler two about general things here. Filler three about general things here."
+    let sents = build_sentences(text, Vec.new<str>())
+    let res = select_sentences(sents, 10)
+    assert res.omitted > 0
+    assert res.text.contains("worker_alpha")
+    assert res.text.contains("[omitted")
+    let all = build_sentences(text, Vec.new<str>())
+    let full = select_sentences(all, 100000)
+    assert full.omitted == 0
+    assert full.text == text
+}
+
+test "json minification" {
+    let m = try_minify_json("{\"b\":1,\"a\":2, \"c\": 1.50, \"d\":1e3, \"e\":\"x\\u00e9\\n\"}")
+    if m is .Some(v) {
+        assert v == "{\"a\":2,\"b\":1,\"c\":1.5,\"d\":1000.0,\"e\":\"xé\\n\"}"
+    } else {
+        assert false
+    }
+    let m2 = try_minify_json("[1e-7,1e16,0.0001,0.00001,-0,18446744073709551615,18446744073709551616]")
+    if m2 is .Some(v2) {
+        assert v2 == "[1e-7,1e+16,0.0001,0.00001,-0.0,18446744073709551615,1.8446744073709552e+19]"
+    } else {
+        assert false
+    }
+    let m3 = try_minify_json("{\"a\":1,\"b\":2,\"a\":3}")
+    if m3 is .Some(v3) {
+        assert v3 == "{\"a\":3,\"b\":2}"
+    } else {
+        assert false
+    }
+    assert try_minify_json("{\"a\":1,}") is .None
+    assert try_minify_json("[1,2] xyz") is .None
+    assert try_minify_json("\"top string\"") is .None
+    assert try_minify_json("  [ ]  ") is .Some("[]")
+}
+
+test "float formatting matches ryu pretty rules" {
+    let z: f64 = 0.0
+    let nz: f64 = f64.from_bits(0x8000000000000000u64)
+    assert format_f64(z) == "0.0"
+    assert format_f64(nz) == "-0.0"
+    assert format_f64(std.num.parse_f64("1e-7") ?? 0.0) == "1e-7"
+    assert format_f64(std.num.parse_f64("0.0001") ?? 0.0) == "0.0001"
+    assert format_f64(std.num.parse_f64("0.00001") ?? 0.0) == "0.00001"
+    assert format_f64(std.num.parse_f64("1e15") ?? 0.0) == "1000000000000000.0"
+    assert format_f64(std.num.parse_f64("1e16") ?? 0.0) == "1e+16"
+    assert format_f64(std.num.parse_f64("1.5e16") ?? 0.0) == "1.5e+16"
+    assert format_f64(std.num.parse_f64("1.234e-5") ?? 0.0) == "0.00001234"
+    assert format_f64(10.0 / 3.0) == "3.3333333333333335"
+}
+
+test "alias table replaces repeated identifiers and roundtrips" {
+    let text = "worker_alpha and worker_alpha and worker_alpha and other_worker_alpha and worker_alpha"
+    let r = alias_repeated_identifiers(text, 10, 3)
+    assert r.legend.len() == 1
+    assert r.legend[0].alias == "§1"
+    assert r.legend[0].ident == "worker_alpha"
+    assert r.text.contains("§1")
+    assert expand_aliases(r.text, r.legend) == text
+    assert legend_line(r.legend) == "Legend: §1 = worker_alpha"
+    let empty: Vec<AliasEntry> = Vec.new<AliasEntry>()
+    assert legend_line(empty) == ""
+}
+
+test "code block protect and restore roundtrip" {
+    let text = "before\n```rust\nlet x = 1;\n```\nafter"
+    let p = protect_code_blocks(text)
+    assert p.sentinels.len() == 1
+    assert p.codes.len() == 1
+    assert p.protected.contains("\u{E000}C0\u{E001}")
+    assert restore_code_blocks(p.protected, p.sentinels, p.codes) == text
+    let plain = protect_code_blocks("no code here")
+    assert plain.sentinels.len() == 0
+    assert plain.protected == "no code here"
+}
+
+test "empty input result shape" {
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt("   \n\t ", opts)
+    assert r.compressed_text == ""
+    assert r.original_chars == 6
+    assert r.original_bytes == 6
+    assert r.compressed_chars == 0
+    assert r.estimated_tokens_before == 0
+    assert r.estimated_tokens_after == 0
+    assert r.estimated_token_savings_percent is .None
+    assert r.passes_applied.len() == 0
+    assert r.verification.anchors_preserved
+    assert r.verification.checks.len() == 1
+    assert r.verification.checks[0] == "input:empty"
+    assert r.legend is .None
+    assert r.confidence == "estimated"
+}
+
+test "lossless whitespace pass and idempotence" {
+    let text = "  First   sentence here. \r\n\r\n\r\n\r\nSecond    line   with  spaces.  \n"
+    let opts = Options { mode: Mode.Lossless, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(text, opts)
+    assert r.passes_applied.contains("whitespace_normalize")
+    assert !r.passes_applied.contains("log_fold")
+    assert r.verification.anchors_preserved
+    assert r.estimated_tokens_after <= r.estimated_tokens_before
+    let opts2 = Options { mode: Mode.Lossless, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r2 = compress_prompt(r.compressed_text, opts2)
+    assert r2.compressed_text == r.compressed_text
+    let opts3 = Options { mode: Mode.Lossless, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r3 = compress_prompt("Alpha  beta. \r\n\r\n\r\nGamma   delta.  ", opts3)
+    let opts4 = Options { mode: Mode.Lossless, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r4 = compress_prompt(r3.compressed_text, opts4)
+    assert r3.compressed_text == r4.compressed_text
+}
+
+test "json documents are minified semantically" {
+    let json = "{\n  \"name\": \"userProfile\",\n  \"count\": 42,\n  \"items\": [1, 2, 3],\n  \"ok\": true\n}"
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(json, opts)
+    assert r.passes_applied.len() == 1
+    assert r.passes_applied[0] == "json_minify"
+    assert r.verification.json_valid is .Some(true)
+    assert r.verification.anchors_preserved
+    assert r.verification.numbers_preserved
+    assert r.verification.identifiers_preserved
+    assert r.compressed_text == "{\"count\":42,\"items\":[1,2,3],\"name\":\"userProfile\",\"ok\":true}"
+    assert r.omitted_sentences == 0
+    assert r.estimated_tokens_after < r.estimated_tokens_before
+    assert r.legend is .None
+}
+
+test "balanced compression drops filler and preserves anchors" {
+    let text = "This  is a pleasant introductory filler sentence about many general things. Call loadUserProfile from snake_case_handler on port 8080 at 09:30 with 12.5% headroom. Another filler sentence elaborates vaguely on the previous general idea. Please keep this required phrase in the result. A final filler sentence talks about miscellaneous topics."
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(text, opts)
+    assert r.compressed_text.len() < text.len()
+    assert r.passes_applied.contains("whitespace_normalize")
+    assert r.passes_applied.contains("extractive_anchor_guard")
+    assert r.omitted_sentences > 0
+    assert r.verification.anchors_preserved
+    assert r.verification.numbers_preserved
+    assert r.verification.identifiers_preserved
+    assert r.compressed_text.contains("loadUserProfile")
+    assert r.compressed_text.contains("8080")
+    assert r.compressed_text.contains("[omitted")
+    assert r.verification.checks.contains("numbers:preserved")
+    assert r.verification.checks.contains("identifiers:preserved")
+    assert r.verification.checks.contains("json:not_checked")
+    assert r.verification.checks.contains("alias_table:not_applied")
+}
+
+test "keep phrases force mandatory retention" {
+    let text = "First filler sentence about general topics. The special phrase appears right here in the middle. Last filler sentence about other topics."
+    let keep: Vec<str> = Vec.new<str>()
+    keep.push("SPECIAL PHRASE")
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: keep }
+    let r = compress_prompt(text, opts)
+    assert r.compressed_text.contains("special phrase")
+    assert r.verification.checks.contains("keep_phrases:preserved")
+}
+
+test "token budget is respected" {
+    let text = "Alpha one sentence about topic one. Beta two sentence about topic two. Gamma three sentence about topic three. Delta four sentence about topic four. Epsilon five sentence about topic five."
+    let opts = Options { mode: Mode.Balanced, token_budget: .Some(12), keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(text, opts)
+    assert r.omitted_sentences > 0
+    assert r.compressed_text.contains("[omitted")
+    assert r.estimated_tokens_after <= r.estimated_tokens_before
+}
+
+test "aggressive mode applies reversible alias table" {
+    let text = "First sentence references veryLongIdentifierName here. Second sentence mentions veryLongIdentifierName again. Third sentence cites veryLongIdentifierName too. Fourth sentence names veryLongIdentifierName once more. Fifth sentence repeats veryLongIdentifierName clearly. Sixth sentence uses veryLongIdentifierName often. Seventh sentence includes veryLongIdentifierName too. Eighth sentence shows veryLongIdentifierName well. Ninth sentence lists veryLongIdentifierName here. Tenth sentence calls veryLongIdentifierName now."
+    let opts = Options { mode: Mode.Aggressive, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(text, opts)
+    assert r.passes_applied.contains("alias_table")
+    if r.legend is .Some(lg) {
+        assert lg.starts_with("Legend: §1 = veryLongIdentifierName")
+    } else {
+        assert false
+    }
+    assert r.compressed_text.contains("§1")
+    assert r.verification.anchors_preserved
+    assert r.verification.checks.contains("alias_table:reversible")
+    if r.verification.json_valid is .None {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "verification block and result json encoding" {
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt("Hello world.", opts)
+    let js = result_json(r)
+    assert js.starts_with("{\"mode\":\"balanced\",\"compressedText\":\"Hello world.\",\"originalChars\":12,")
+    assert js.contains("\"passesApplied\":[],\"omittedSentences\":0")
+    assert js.contains("\"verification\":{\"anchorsPreserved\":true,\"jsonValid\":null,\"numbersPreserved\":true,\"identifiersPreserved\":true")
+    assert js.contains("\"checks\":[\"code_blocks:preserved\",\"urls:preserved\",\"quoted_literals:preserved\",\"keep_phrases:preserved\",\"numbers:preserved\",\"identifiers:preserved\",\"json:not_checked\",\"alias_table:not_applied\"]")
+    assert js.contains("\"legend\":null,\"confidence\":\"estimated\"}")
+    let opts2 = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r2 = compress_prompt("{\"a\":1}", opts2)
+    let js2 = result_json(r2)
+    assert js2.contains("\"jsonValid\":true")
+    assert js2.contains("\"checks\":[\"code_blocks:preserved\",\"urls:preserved\",\"quoted_literals:preserved\",\"keep_phrases:preserved\",\"numbers:preserved\",\"identifiers:preserved\",\"json:valid\",\"alias_table:not_applied\"]")
+}
+
+test "determinism across repeated runs" {
+    let text = "Repeated sentence about worker_alpha and numbers 42. Another sentence with https://example.com/x and \"quoted\". Repeated sentence about worker_alpha and numbers 42."
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let a = compress_prompt(text, opts)
+    let opts2 = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let b = compress_prompt(text, opts2)
+    assert a.compressed_text == b.compressed_text
+    let ja = result_json(a)
+    let jb = result_json(b)
+    assert ja == jb
+}
+
+test "savings percent rounding" {
+    assert savings_percent(0, 0) is .None
+    if savings_percent(100, 50) is .Some(v) {
+        assert v == 50.0
+    } else {
+        assert false
+    }
+    if savings_percent(3, 2) is .Some(v2) {
+        assert v2 == 33.3
+    } else {
+        assert false
+    }
+    if savings_percent(10, 20) is .Some(v3) {
+        assert v3 == 0.0
+    } else {
+        assert false
+    }
+}
+
+test "unicode compression preserves content" {
+    let text = "压缩引擎應該保留所有數字 12345 和標識符 worker_id。它必須快速運作。Another sentence with 🚀 emoji and more text."
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(text, opts)
+    assert r.verification.anchors_preserved
+    assert r.verification.numbers_preserved
+    assert r.compressed_text.contains("12345")
+    assert r.compressed_text.contains("🚀")
+    assert char_count(r.compressed_text) == r.compressed_chars
+    assert r.original_chars == char_count(text)
+}
+
+test "log fold pass activates on repeated lines" {
+    let text = "start of log\nwarning: retry needed\nwarning: retry needed\nwarning: retry needed\nwarning: retry needed\nend of log"
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(text, opts)
+    assert r.passes_applied.contains("log_fold")
+    assert r.compressed_text.contains("warning: retry needed [x4]")
+    assert r.verification.anchors_preserved
+}

@@ -1,0 +1,439 @@
+namespace switchboard
+
+// Ordered JSON reading primitives that mirror the serde_json acceptance
+// and error-classification behaviour used by the CLI contract.
+
+pub struct Reader {
+    s: str
+    pos: u64
+}
+
+pub enum JNum {
+    Num(u64)
+    Neg
+    Float
+    Null
+}
+
+pub fn reader_new(s: str) -> Reader {
+    Reader { s: s.clone(), pos: 0 }
+}
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+pub fn is_value_start(b: u8) -> bool {
+    b == 123 || b == 91 || b == 34 || b == 45 || (b >= 48 && b <= 57) || b == 116 || b == 102 || b == 110
+}
+
+pub fn r_skip_ws(mut r: Reader) {
+    while r.pos < r.s.len() {
+        if is_ascii_ws(r.s.byte(r.pos)) { r.pos = r.pos + 1 } else { break }
+    }
+}
+
+pub fn r_lit(mut r: Reader, lit: str) fails { Fault } {
+    if r.pos + lit.len() > r.s.len() { fail .Malformed }
+    let i = 0
+    while i < lit.len() {
+        if r.s.byte(r.pos + i) != lit.byte(i) { fail .Malformed }
+        i = i + 1
+    }
+    r.pos = r.pos + lit.len()
+}
+
+pub fn hex_val(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    255
+}
+
+pub fn r_hex4(mut r: Reader) -> u32 fails { Fault } {
+    if r.pos + 4 > r.s.len() { fail .Malformed }
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let h = hex_val(r.s.byte(r.pos + i))
+        if h == 255 { fail .Malformed }
+        v = v * 16 + h.to_u32()
+        i = i + 1
+    }
+    r.pos = r.pos + 4
+    v
+}
+
+pub fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + cp / 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + cp / 4096).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    } else {
+        buf.push_byte((240 + cp / 262144).to_u8())
+        buf.push_byte((128 + (cp / 4096) % 64).to_u8())
+        buf.push_byte((128 + (cp / 64) % 64).to_u8())
+        buf.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+pub fn r_string(mut r: Reader) -> str fails { Fault } {
+    // r.pos is on the opening quote
+    r.pos = r.pos + 1
+    let start = r.pos
+    let simple = true
+    while r.pos < r.s.len() {
+        let b = r.s.byte(r.pos)
+        if b == 34 { break }
+        if b == 92 || b < 32 { simple = false; break }
+        r.pos = r.pos + 1
+    }
+    if simple {
+        if r.pos >= r.s.len() { fail .Malformed }
+        let out = "${r.s[start..r.pos]}"
+        r.pos = r.pos + 1
+        return out
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(r.s[start..r.pos])
+    let done = false
+    while !done {
+        if r.pos >= r.s.len() { fail .Malformed }
+        let b = r.s.byte(r.pos)
+        if b == 34 {
+            r.pos = r.pos + 1
+            done = true
+        } else if b == 92 {
+            r.pos = r.pos + 1
+            if r.pos >= r.s.len() { fail .Malformed }
+            let e = r.s.byte(r.pos)
+            r.pos = r.pos + 1
+            if e == 34 { buf.push_byte(34) }
+            else if e == 92 { buf.push_byte(92) }
+            else if e == 47 { buf.push_byte(47) }
+            else if e == 98 { buf.push_byte(8) }
+            else if e == 102 { buf.push_byte(12) }
+            else if e == 110 { buf.push_byte(10) }
+            else if e == 114 { buf.push_byte(13) }
+            else if e == 116 { buf.push_byte(9) }
+            else if e == 117 {
+                let cp = r_hex4(mut r)?
+                if cp >= 55296 && cp <= 56319 {
+                    if r.pos + 1 >= r.s.len() { fail .Malformed }
+                    if r.s.byte(r.pos) != 92 || r.s.byte(r.pos + 1) != 117 { fail .Malformed }
+                    r.pos = r.pos + 2
+                    let lo = r_hex4(mut r)?
+                    if lo < 56320 || lo > 57343 { fail .Malformed }
+                    let full = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                    push_utf8(mut buf, full.to_u64())
+                } else if cp >= 56320 && cp <= 57343 {
+                    fail .Malformed
+                } else {
+                    push_utf8(mut buf, cp.to_u64())
+                }
+            }
+            else { fail .Malformed }
+        } else if b < 32 {
+            fail .Malformed
+        } else {
+            buf.push_byte(b)
+            r.pos = r.pos + 1
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => fail .Malformed }
+}
+
+pub fn r_number(mut r: Reader) -> JNum fails { Fault } {
+    let start = r.pos
+    let neg = false
+    if r.s.byte(r.pos) == 45 {
+        neg = true
+        r.pos = r.pos + 1
+        if r.pos >= r.s.len() { fail .Malformed }
+    }
+    let b0 = r.s.byte(r.pos)
+    let mag: u64 = 0
+    let overflow = false
+    if b0 == 48 {
+        r.pos = r.pos + 1
+        if r.pos < r.s.len() {
+            let nb = r.s.byte(r.pos)
+            if nb >= 48 && nb <= 57 { fail .Malformed }
+        }
+    } else if b0 >= 49 && b0 <= 57 {
+        let scanning = true
+        while scanning {
+            if r.pos >= r.s.len() { scanning = false }
+            else {
+                let b = r.s.byte(r.pos)
+                if b >= 48 && b <= 57 {
+                    let d = (b - 48).to_u64()
+                    if mag > 1844674407370955161 { overflow = true }
+                    else {
+                        let t = mag * 10
+                        if t > std.u64.MAX - d { overflow = true }
+                        else { mag = t + d }
+                    }
+                    r.pos = r.pos + 1
+                } else { scanning = false }
+            }
+        }
+    } else {
+        fail .Malformed
+    }
+    let is_float = false
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 46 {
+        is_float = true
+        r.pos = r.pos + 1
+        if r.pos >= r.s.len() { fail .Malformed }
+        let fb = r.s.byte(r.pos)
+        if fb < 48 || fb > 57 { fail .Malformed }
+        while r.pos < r.s.len() && r.s.byte(r.pos) >= 48 && r.s.byte(r.pos) <= 57 {
+            r.pos = r.pos + 1
+        }
+    }
+    if r.pos < r.s.len() {
+        let eb = r.s.byte(r.pos)
+        if eb == 101 || eb == 69 {
+            is_float = true
+            r.pos = r.pos + 1
+            if r.pos < r.s.len() && (r.s.byte(r.pos) == 43 || r.s.byte(r.pos) == 45) {
+                r.pos = r.pos + 1
+            }
+            if r.pos >= r.s.len() { fail .Malformed }
+            let db = r.s.byte(r.pos)
+            if db < 48 || db > 57 { fail .Malformed }
+            while r.pos < r.s.len() && r.s.byte(r.pos) >= 48 && r.s.byte(r.pos) <= 57 {
+                r.pos = r.pos + 1
+            }
+        }
+    }
+    if is_float || overflow {
+        let parsed = try { std.num.parse_f64(r.s[start..r.pos])? } catch { std.Malformed { .. } => fail .Malformed }
+        if parsed.is_infinite() { fail .Malformed }
+        return .Float
+    }
+    if neg {
+        if mag == 0 { return .Float }
+        if mag <= 9223372036854775808 { return .Neg }
+        return .Float
+    }
+    .Num(mag)
+}
+
+pub fn r_obj_begin(mut r: Reader) -> bool fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b != 123 {
+        if is_value_start(b) { fail .ValidationFailed }
+        fail .Malformed
+    }
+    r.pos = r.pos + 1
+    r_skip_ws(mut r)
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 125 {
+        r.pos = r.pos + 1
+        return false
+    }
+    true
+}
+
+pub fn r_key(mut r: Reader) -> str fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b != 34 {
+        if is_value_start(b) { fail .Malformed }
+        fail .Malformed
+    }
+    let k = r_string(mut r)?
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() || r.s.byte(r.pos) != 58 { fail .Malformed }
+    r.pos = r.pos + 1
+    k
+}
+
+pub fn r_next(mut r: Reader) -> bool fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b == 44 {
+        r.pos = r.pos + 1
+        r_skip_ws(mut r)
+        if r.pos >= r.s.len() { fail .Malformed }
+        let nb = r.s.byte(r.pos)
+        if nb == 125 || nb == 93 { fail .Malformed }
+        return true
+    }
+    if b == 125 {
+        r.pos = r.pos + 1
+        return false
+    }
+    fail .Malformed
+}
+
+pub fn r_finish(mut r: Reader) fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos != r.s.len() { fail .Malformed }
+}
+
+pub fn r_take_string(mut r: Reader) -> str fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b != 34 {
+        if is_value_start(b) { fail .ValidationFailed }
+        fail .Malformed
+    }
+    r_string(mut r)?
+}
+
+pub fn r_take_bool(mut r: Reader) -> bool fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b == 116 {
+        r_lit(mut r, "true")?
+        return true
+    }
+    if b == 102 {
+        r_lit(mut r, "false")?
+        return false
+    }
+    if b == 110 {
+        r_lit(mut r, "null")?
+        fail .ValidationFailed
+    }
+    if is_value_start(b) { fail .ValidationFailed }
+    fail .Malformed
+}
+
+pub fn r_take_num(mut r: Reader) -> JNum fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b == 110 {
+        r_lit(mut r, "null")?
+        return .Null
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return r_number(mut r)?
+    }
+    if is_value_start(b) { fail .ValidationFailed }
+    fail .Malformed
+}
+
+pub fn r_take_u64(mut r: Reader) -> u64 fails { Fault } {
+    match r_take_num(mut r)? {
+        .Num(v) => v,
+        .Neg => fail .UnsupportedEnumValue,
+        .Float => fail .ValidationFailed,
+        .Null => fail .ValidationFailed
+    }
+}
+
+pub fn r_take_u32(mut r: Reader) -> u32 fails { Fault } {
+    match r_take_num(mut r)? {
+        .Num(v) => {
+            if v > 4294967295 { fail .UnsupportedEnumValue }
+            v.to_u32()
+        },
+        .Neg => fail .UnsupportedEnumValue,
+        .Float => fail .ValidationFailed,
+        .Null => fail .ValidationFailed
+    }
+}
+
+pub fn r_take_opt_u64(mut r: Reader) -> Option<u64> fails { Fault } {
+    match r_take_num(mut r)? {
+        .Num(v) => .Some(v),
+        .Null => .None,
+        .Neg => fail .UnsupportedEnumValue,
+        .Float => fail .ValidationFailed
+    }
+}
+
+pub fn r_take_opt_string(mut r: Reader) -> Option<str> fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b == 110 {
+        r_lit(mut r, "null")?
+        return .None
+    }
+    if b == 34 {
+        return .Some(r_string(mut r)?)
+    }
+    if is_value_start(b) { fail .ValidationFailed }
+    fail .Malformed
+}
+
+pub fn r_take_enum_str(mut r: Reader) -> str fails { Fault } {
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b != 34 { fail .Malformed }
+    r_string(mut r)?
+}
+
+pub fn r_take_string_array(mut r: Reader) -> Vec<str> fails { Fault } {
+    let out = Vec.new<str>()
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b != 91 {
+        if is_value_start(b) { fail .ValidationFailed }
+        fail .Malformed
+    }
+    r.pos = r.pos + 1
+    r_skip_ws(mut r)
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 93 {
+        r.pos = r.pos + 1
+        return out
+    }
+    let more = true
+    while more {
+        r_skip_ws(mut r)
+        if r.pos >= r.s.len() { fail .Malformed }
+        let eb = r.s.byte(r.pos)
+        if eb != 34 {
+            if is_value_start(eb) { fail .ValidationFailed }
+            fail .Malformed
+        }
+        let item = r_string(mut r)?
+        out.push(move item)
+        r_skip_ws(mut r)
+        if r.pos >= r.s.len() { fail .Malformed }
+        let nb = r.s.byte(r.pos)
+        if nb == 44 {
+            r.pos = r.pos + 1
+            r_skip_ws(mut r)
+            if r.pos >= r.s.len() { fail .Malformed }
+            if r.s.byte(r.pos) == 93 { fail .Malformed }
+        } else if nb == 93 {
+            r.pos = r.pos + 1
+            more = false
+        } else {
+            fail .Malformed
+        }
+    }
+    out
+}
+
+pub fn sorted_set(mut values: Vec<str>) -> Vec<str> {
+    values.sort()
+    let out = Vec.new<str>()
+    let i = 0
+    while i < values.len() {
+        if i == 0 || !(values[i] == values[i - 1]) {
+            out.push(values[i].clone())
+        }
+        i = i + 1
+    }
+    out
+}

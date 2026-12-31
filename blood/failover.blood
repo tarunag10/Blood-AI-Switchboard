@@ -1,0 +1,336 @@
+namespace switchboard
+
+// Provider failover policy (port of provider_failover.rs load/validate/serialize).
+
+pub const FAILOVER_POLICY_SCHEMA_VERSION: u8 = 1
+pub const MAX_CHAIN_LENGTH: u64 = 8
+pub const MAX_NAME_LENGTH: u64 = 128
+
+pub struct FailoverTarget {
+    pub provider: str,
+    pub model: str,
+    pub credential_account: Option<str>,
+}
+
+pub struct FailoverPolicy {
+    pub schema_version: u8,
+    pub enabled: bool,
+    pub chain: Vec<FailoverTarget>,
+    pub retry_on_statuses: Vec<u16>,
+    pub max_attempts: u8,
+}
+
+pub fn default_retry_statuses() -> Vec<u16> {
+    let v: Vec<u16> = Vec.new<u16>()
+    v.push(429u16)
+    v.push(500u16)
+    v.push(502u16)
+    v.push(503u16)
+    v.push(504u16)
+    v
+}
+
+pub fn default_policy() -> FailoverPolicy {
+    FailoverPolicy {
+        schema_version: 1u8,
+        enabled: true,
+        chain: Vec.new<FailoverTarget>(),
+        retry_on_statuses: default_retry_statuses(),
+        max_attempts: 3u8,
+    }
+}
+
+pub fn ex_char_count(s: str) -> u64 {
+    let n = s.len()
+    let count: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if (b & 0xC0u8) != 0x80u8 { count += 1 }
+        continue(i + 1)
+    }
+    count
+}
+
+pub fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { break true }
+        if b == 0xC2u8 && i + 1 < n {
+            let b2 = s.byte(i + 1)
+            if b2 >= 0x80u8 && b2 <= 0x9Fu8 { break true }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn ex_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn validate_name(label: str, value: str, mut errors: Vec<str>) {
+    let trimmed = value.trim()
+    if trimmed.len() == 0 {
+        errors.push("${label} must not be empty")
+    } else if ex_char_count(trimmed) > MAX_NAME_LENGTH {
+        errors.push("${label} exceeds ${MAX_NAME_LENGTH} characters")
+    } else if has_control_char(trimmed) {
+        errors.push("${label} must not contain control characters")
+    }
+}
+
+pub fn validate_policy(p: FailoverPolicy) -> Result<(), str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if p.schema_version != FAILOVER_POLICY_SCHEMA_VERSION {
+        errors.push("schemaVersion must be ${FAILOVER_POLICY_SCHEMA_VERSION}")
+    }
+    if p.chain.len() > MAX_CHAIN_LENGTH {
+        errors.push("chain must contain at most ${MAX_CHAIN_LENGTH} targets")
+    }
+    if p.max_attempts == 0u8 || p.max_attempts.to_u64() > MAX_CHAIN_LENGTH {
+        errors.push("maxAttempts must be between 1 and ${MAX_CHAIN_LENGTH}")
+    }
+    if p.retry_on_statuses.len() > 16 {
+        errors.push("retryOnStatuses must contain at most 16 entries")
+    }
+    loop (i: u64 = 0) {
+        if i >= p.retry_on_statuses.len() { break }
+        let status = p.retry_on_statuses[i]
+        if status < 100u16 || status > 599u16 {
+            errors.push("retry status ${status} is outside 100-599")
+        }
+        continue(i + 1)
+    }
+    let seen: Vec<str> = Vec.new<str>()
+    loop (index: u64 = 0) {
+        if index >= p.chain.len() { break }
+        let target = p.chain[index]
+        validate_name("provider", target.provider, mut errors)
+        validate_name("model", target.model, mut errors)
+        if target.credential_account is .Some(account) {
+            validate_name("credentialAccount", account, mut errors)
+        }
+        let key = "${ex_ascii_lower(target.provider.trim())}::${ex_ascii_lower(target.model.trim())}"
+        let dup = seen.contains(key)
+        if dup {
+            errors.push("chain target ${index} duplicates provider/model ${target.provider}")
+        } else {
+            seen.push(move key)
+        }
+        continue(index + 1)
+    }
+    if errors.len() == 0 {
+        .Ok(())
+    } else {
+        .Err(std.text.join(errors, "; "))
+    }
+}
+
+priv fn expect_obj(v: J) -> Result<Vec<JField>, str> {
+    match as_members(v) {
+        .Some(members) => .Ok(members),
+        .None => .Err("invalid type: expected object".clone()),
+    }
+}
+
+priv fn read_u8(v: J, label: str) -> Result<u8, str> {
+    match as_u64(v) {
+        .Some(n) => {
+            if n > 255u64 { return .Err("${label}: value out of range".clone()) }
+            .Ok(n.to_u8())
+        }
+        .None => .Err("${label}: invalid type, expected u8".clone()),
+    }
+}
+
+priv fn read_u16(v: J, label: str) -> Result<u16, str> {
+    match as_u64(v) {
+        .Some(n) => {
+            if n > 65535u64 { return .Err("${label}: value out of range".clone()) }
+            .Ok(n.to_u16())
+        }
+        .None => .Err("${label}: invalid type, expected u16".clone()),
+    }
+}
+
+priv fn read_target(v: J) -> Result<FailoverTarget, str> {
+    let members = match expect_obj(v) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let provider: Option<str> = .None
+    let model: Option<str> = .None
+    let account: Option<str> = .None
+    loop (i: u64 = 0) {
+        if i >= members.len() { break }
+        let k = members[i].key
+        if k == "provider" {
+            match as_str(members[i].val) {
+                .Some(s) => { provider = .Some(s) }
+                .None => return .Err("target.provider: invalid type, expected string".clone()),
+            }
+        } else if k == "model" {
+            match as_str(members[i].val) {
+                .Some(s) => { model = .Some(s) }
+                .None => return .Err("target.model: invalid type, expected string".clone()),
+            }
+        } else if k == "credentialAccount" {
+            let is_null = match members[i].val {
+                .Null => true,
+                _ => false,
+            }
+            if is_null {
+                account = .None
+            } else {
+                match as_str(members[i].val) {
+                    .Some(s) => { account = .Some(s) }
+                    .None => return .Err("target.credentialAccount: invalid type, expected string".clone()),
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    if provider is .None { return .Err("missing field `provider`".clone()) }
+    if model is .None { return .Err("missing field `model`".clone()) }
+    let .Some(pv) = provider else { return .Err("missing field `provider`".clone()) }
+    let .Some(mv) = model else { return .Err("missing field `model`".clone()) }
+    .Ok(FailoverTarget { provider: pv, model: mv, credential_account: account })
+}
+
+pub fn parse_policy(text: str) -> Result<FailoverPolicy, str> {
+    let parsed = parse(text)
+    let v = match parsed {
+        .Ok(x) => x,
+        .Err(_) => return .Err("expected value".clone()),
+    }
+    let members = match expect_obj(v) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let schema_version: u8 = 1u8
+    let enabled: bool = true
+    let chain: Vec<FailoverTarget> = Vec.new<FailoverTarget>()
+    let retry_on_statuses: Vec<u16> = default_retry_statuses()
+    let max_attempts: u8 = 3u8
+    loop (i: u64 = 0) {
+        if i >= members.len() { break }
+        let k = members[i].key
+        if k == "schemaVersion" {
+            schema_version = match read_u8(members[i].val, "schemaVersion") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+        } else if k == "enabled" {
+            enabled = match as_bool(members[i].val) {
+                .Some(b) => b,
+                .None => return .Err("enabled: invalid type, expected a boolean".clone()),
+            }
+        } else if k == "chain" {
+            let items = match as_items(members[i].val) {
+                .Some(x) => x,
+                .None => return .Err("chain: invalid type, expected a sequence".clone()),
+            }
+            chain = Vec.new<FailoverTarget>()
+            loop (j: u64 = 0) {
+                if j >= items.len() { break }
+                let t = match read_target(items[j]) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                chain.push(move t)
+                continue(j + 1)
+            }
+        } else if k == "retryOnStatuses" {
+            let items = match as_items(members[i].val) {
+                .Some(x) => x,
+                .None => return .Err("retryOnStatuses: invalid type, expected a sequence".clone()),
+            }
+            retry_on_statuses = Vec.new<u16>()
+            loop (j: u64 = 0) {
+                if j >= items.len() { break }
+                let n = match read_u16(items[j], "retryOnStatuses") {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                retry_on_statuses.push(n)
+                continue(j + 1)
+            }
+        } else if k == "maxAttempts" {
+            max_attempts = match read_u8(members[i].val, "maxAttempts") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+        }
+        continue(i + 1)
+    }
+    .Ok(FailoverPolicy {
+        schema_version: schema_version,
+        enabled: enabled,
+        chain: chain,
+        retry_on_statuses: retry_on_statuses,
+        max_attempts: max_attempts,
+    })
+}
+
+pub fn target_to_j(t: FailoverTarget) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("provider", jstr(t.provider)))
+    f.push(fld("model", jstr(t.model)))
+    if t.credential_account is .Some(acct) {
+        f.push(fld("credentialAccount", jstr(acct)))
+    }
+    .Obj(f)
+}
+
+pub fn policy_to_j(p: FailoverPolicy) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("schemaVersion", jnum(p.schema_version.to_u64())))
+    f.push(fld("enabled", jbool(p.enabled)))
+    let ch: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= p.chain.len() { break }
+        ch.push(target_to_j(p.chain[i]))
+        continue(i + 1)
+    }
+    f.push(fld("chain", .Arr(ch)))
+    let rs: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= p.retry_on_statuses.len() { break }
+        rs.push(jnum(p.retry_on_statuses[i].to_u64()))
+        continue(i + 1)
+    }
+    f.push(fld("retryOnStatuses", .Arr(rs)))
+    f.push(fld("maxAttempts", jnum(p.max_attempts.to_u64())))
+    .Obj(f)
+}
+
+/// Load policy from raw file contents (or default when file absent).
+pub fn policy_json_from_text(text: Option<str>) -> Result<str, str> {
+    let policy = if text is .Some(t) {
+        let p = match parse_policy(t) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        match validate_policy(p) {
+            .Ok(()) => p,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        default_policy()
+    }
+    .Ok(pretty(policy_to_j(policy)))
+}
+
+pub fn default_policy_json() -> str {
+    pretty(policy_to_j(default_policy()))
+}

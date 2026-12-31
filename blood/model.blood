@@ -1,0 +1,219 @@
+namespace switchboard
+
+pub struct FileSig {
+    pub path: str,
+    pub bytes: u64,
+    pub role: str,
+    pub language: str,
+    pub estimated_tokens: u64,
+    pub include_by_default: bool,
+    pub reasons: Vec<str>,
+}
+
+pub struct GraphNode {
+    pub label: str,
+    pub count: u64,
+    pub estimated_tokens: u64,
+    pub examples: Vec<str>,
+}
+
+pub struct Edge {
+    pub from: str,
+    pub to: str,
+    pub kind: str,
+    pub reason: str,
+}
+
+pub struct Symbol {
+    pub name: str,
+    pub kind: str,
+    pub file: str,
+    pub line: u64,
+    pub parent: Option<str>,
+}
+
+pub struct TestRel {
+    pub test_path: str,
+    pub source_path: str,
+    pub reason: str,
+}
+
+pub struct RevHub {
+    pub label: str,
+    pub count: u64,
+    pub estimated_tokens: u64,
+    pub examples: Vec<str>,
+}
+
+pub struct Graph {
+    pub top_directories: Vec<GraphNode>,
+    pub top_languages: Vec<GraphNode>,
+    pub entrypoints: Vec<u64>,
+    pub likely_tests: Vec<u64>,
+    pub test_relationships: Vec<TestRel>,
+    pub config_hubs: Vec<u64>,
+    pub dependency_hubs: Vec<u64>,
+    pub import_edges: Vec<Edge>,
+    pub reverse_hubs: Vec<RevHub>,
+    pub symbols: Vec<Symbol>,
+    pub symbol_edges: Vec<Edge>,
+}
+
+pub struct Pack {
+    pub id: str,
+    pub title: str,
+    pub purpose: str,
+    pub estimated_tokens: u64,
+    pub savings_tenths: u64,
+    pub files: Vec<u64>,
+    pub compressed: bool,
+    pub compression: Option<ri_J>,
+}
+
+pub struct Rank {
+    pub path: str,
+    pub score: i64,
+    pub estimated_tokens: u64,
+    pub reasons: Vec<str>,
+    pub risks: Vec<str>,
+}
+
+pub struct TaskPack {
+    pub id: str,
+    pub task: str,
+    pub budget_tokens: u64,
+    pub budget_null: bool,
+    pub files: Vec<Rank>,
+    pub tests: Vec<Rank>,
+    pub commands: Vec<str>,
+    pub omitted: Vec<Rank>,
+}
+
+pub struct Summary {
+    pub repo_root: str,
+    pub indexed_at: str,
+    pub total_files: u64,
+    pub indexed_files: u64,
+    pub skipped_files: u64,
+    pub estimated_full_scan_tokens: u64,
+    pub role_counts: Vec<(str, u64)>,
+    pub files: Vec<FileSig>,
+    pub included: Vec<u64>,
+    pub graph: Graph,
+    pub task_packs: Vec<TaskPack>,
+    pub packs: Vec<Pack>,
+}
+
+pub fn fmt_commas(v: u64) -> str {
+    let digits = "${v}"
+    let n = digits.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        if i > 0 && (n - i) % 3 == 0 { out.push_byte(44u8) }
+        out.push_byte(digits.byte(i))
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+// Returns the percentage in tenths: Math.round((1 - est/full) * 1000) clamped >= 0.
+pub fn savings_tenths(estimated: u64, full: u64) -> u64 {
+    if full == 0 { return 0 }
+    if estimated >= full { return 0 }
+    let num = (full - estimated) * 1000
+    let t = (num * 2 + full) / (2 * full)
+    t
+}
+
+// Format tenths like JS Number.toString (e.g. 333 -> "33.3", 500 -> "50").
+pub fn tenths_to_js(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 { "${whole}" } else { "${whole}.${frac}" }
+}
+
+// Format tenths like Number.prototype.toFixed(1).
+pub fn tenths_fixed1(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}"
+}
+
+pub fn ri_estimate_tokens(bytes: u64) -> u64 {
+    if bytes == 0 { return 1 }
+    (bytes + 3) / 4
+}
+
+pub fn hash_string(value: str) -> str {
+    let h: u64 = 0x811c9dc5
+    let i: u64 = 0
+    let n = value.len()
+    let all_ascii: bool = true
+    while i < n {
+        if value.byte(i) >= 128u8 { all_ascii = false }
+        i = i + 1
+    }
+    if all_ascii {
+        let k: u64 = 0
+        while k < n {
+            let b = value.byte(k)
+            h = (h ^ b.to_u64()) * 0x01000193
+            h = h & 0xFFFFFFFF
+            k = k + 1
+        }
+    } else {
+        let cps = code_points(value)
+        let c: u64 = 0
+        while c < cps.len() {
+            let cp = cps[c]
+            if cp < 0x10000 {
+                h = (h ^ cp) * 0x01000193
+                h = h & 0xFFFFFFFF
+            } else {
+                let v = cp - 0x10000
+                let hi = 0xD800 + (v >> 10)
+                let lo = 0xDC00 + (v & 0x3FF)
+                h = (h ^ hi) * 0x01000193
+                h = h & 0xFFFFFFFF
+                h = (h ^ lo) * 0x01000193
+                h = h & 0xFFFFFFFF
+            }
+            c = c + 1
+        }
+    }
+    let hex = std.bytes.Bytes.new()
+    let shift: i64 = 28
+    while shift >= 0 {
+        let nib = (h >> shift.to_u64()) & 15
+        if nib < 10 { hex.push_byte(48 + nib.to_u8()) } else { hex.push_byte(87 + nib.to_u8()) }
+        shift = shift - 4
+    }
+    std.bytes.to_str(hex.view_of()) ?? ""
+}
+
+pub fn iso_now() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let ms = ns / 1000000
+    let ts = std.time.Timestamp { ns: ms * 1000000 }
+    let s = std.time.format_rfc3339(ts)
+    let dot = std.text.find(s, ".") ?? 0
+    let has_dot = try { let _p = std.text.find(s, ".")?; true } catch { std.NotFound { .. } => false }
+    let zpos = std.text.find(s, "Z") ?? s.len()
+    let has_z = try { let _p = std.text.find(s, "Z")?; true } catch { std.NotFound { .. } => false }
+    let ends = if has_z { zpos } else { s.len() }
+    if has_dot && dot < ends {
+        let base = "${s[0..dot]}"
+        let frac_all = "${s[dot + 1..ends]}"
+        let f0 = if frac_all.len() > 0 { frac_all.byte(0) } else { 48u8 }
+        let f1 = if frac_all.len() > 1 { frac_all.byte(1) } else { 48u8 }
+        let f2 = if frac_all.len() > 2 { frac_all.byte(2) } else { 48u8 }
+        let fb = std.bytes.Bytes.new()
+        fb.push_byte(f0)
+        fb.push_byte(f1)
+        fb.push_byte(f2)
+        let frac = std.bytes.to_str(fb.view_of()) ?? "000"
+        return "${base}.${frac}Z"
+    }
+    "${s[0..ends]}.000Z"
+}

@@ -1,0 +1,191 @@
+namespace switchboard
+
+// Built-in provider preset catalogue (port of provider_presets.rs).
+
+pub struct Preset {
+    pub id: str,
+    pub name: str,
+    pub protocols: Vec<str>,
+    pub base_url: str,
+    pub api_key_env: str,
+    pub default_model: str,
+    pub alternate_models: Vec<str>,
+    pub local_only: bool,
+    pub docs_url: str,
+    pub notes: str,
+}
+
+pub fn builtin_provider_presets() -> Vec<Preset> {
+    let out: Vec<Preset> = Vec.new<Preset>()
+    let p1: Vec<str> = Vec.new<str>()
+    p1.push("anthropic_messages")
+    let a1: Vec<str> = Vec.new<str>()
+    a1.push("claude-opus-4-1")
+    a1.push("claude-haiku-4-5")
+    out.push(Preset {
+        id: "anthropic".clone(),
+        name: "Anthropic".clone(),
+        protocols: p1,
+        base_url: "https://api.anthropic.com".clone(),
+        api_key_env: "ANTHROPIC_API_KEY".clone(),
+        default_model: "claude-sonnet-4-5".clone(),
+        alternate_models: a1,
+        local_only: false,
+        docs_url: "https://docs.anthropic.com".clone(),
+        notes: "Direct Anthropic Messages API. Switchboard's Headroom proxy normally sits in front of this endpoint.".clone(),
+    })
+    let p2: Vec<str> = Vec.new<str>()
+    p2.push("openai_responses")
+    p2.push("openai_chat")
+    let a2: Vec<str> = Vec.new<str>()
+    a2.push("gpt-5")
+    a2.push("gpt-5-mini")
+    out.push(Preset {
+        id: "openai".clone(),
+        name: "OpenAI".clone(),
+        protocols: p2,
+        base_url: "https://api.openai.com/v1".clone(),
+        api_key_env: "OPENAI_API_KEY".clone(),
+        default_model: "gpt-5-codex".clone(),
+        alternate_models: a2,
+        local_only: false,
+        docs_url: "https://platform.openai.com/docs".clone(),
+        notes: "Direct OpenAI Responses/Chat API, used for Codex-family clients.".clone(),
+    })
+    let p3: Vec<str> = Vec.new<str>()
+    p3.push("openai_chat")
+    p3.push("anthropic_messages")
+    let a3: Vec<str> = Vec.new<str>()
+    a3.push("openai/gpt-5")
+    a3.push("google/gemini-2.5-pro")
+    out.push(Preset {
+        id: "openrouter".clone(),
+        name: "OpenRouter".clone(),
+        protocols: p3,
+        base_url: "https://openrouter.ai/api/v1".clone(),
+        api_key_env: "OPENROUTER_API_KEY".clone(),
+        default_model: "anthropic/claude-sonnet-4.5".clone(),
+        alternate_models: a3,
+        local_only: false,
+        docs_url: "https://openrouter.ai/docs".clone(),
+        notes: "Aggregator with per-model routing; set provider order in the OpenRouter dashboard.".clone(),
+    })
+    let p4: Vec<str> = Vec.new<str>()
+    p4.push("openai_chat")
+    let a4: Vec<str> = Vec.new<str>()
+    a4.push("deepseek-reasoner")
+    out.push(Preset {
+        id: "deepseek".clone(),
+        name: "DeepSeek".clone(),
+        protocols: p4,
+        base_url: "https://api.deepseek.com/v1".clone(),
+        api_key_env: "DEEPSEEK_API_KEY".clone(),
+        default_model: "deepseek-chat".clone(),
+        alternate_models: a4,
+        local_only: false,
+        docs_url: "https://api-docs.deepseek.com".clone(),
+        notes: "OpenAI-compatible chat completions endpoint.".clone(),
+    })
+    let p5: Vec<str> = Vec.new<str>()
+    p5.push("openai_chat")
+    let a5: Vec<str> = Vec.new<str>()
+    a5.push("kimi-k2-turbo-preview")
+    out.push(Preset {
+        id: "moonshot".clone(),
+        name: "Moonshot (Kimi)".clone(),
+        protocols: p5,
+        base_url: "https://api.moonshot.ai/v1".clone(),
+        api_key_env: "MOONSHOT_API_KEY".clone(),
+        default_model: "kimi-k2-0905-preview".clone(),
+        alternate_models: a5,
+        local_only: false,
+        docs_url: "https://platform.moonshot.ai/docs".clone(),
+        notes: "OpenAI-compatible endpoint with long-context models.".clone(),
+    })
+    let p6: Vec<str> = Vec.new<str>()
+    p6.push("openai_chat")
+    let a6: Vec<str> = Vec.new<str>()
+    a6.push("gpt-oss:20b")
+    a6.push("llama3.3:70b")
+    out.push(Preset {
+        id: "ollama".clone(),
+        name: "Ollama (local)".clone(),
+        protocols: p6,
+        base_url: "http://127.0.0.1:11434/v1".clone(),
+        api_key_env: "OLLAMA_API_KEY".clone(),
+        default_model: "qwen3-coder:30b".clone(),
+        alternate_models: a6,
+        local_only: true,
+        docs_url: "https://ollama.com/blog/openai-compatibility".clone(),
+        notes: "Loopback OpenAI-compatible server; the API key value is ignored by Ollama.".clone(),
+    })
+    let p7: Vec<str> = Vec.new<str>()
+    p7.push("openai_chat")
+    p7.push("openai_responses")
+    let a7: Vec<str> = Vec.new<str>()
+    a7.push("meta-llama/Llama-3.3-70B-Instruct")
+    out.push(Preset {
+        id: "vllm".clone(),
+        name: "vLLM (local)".clone(),
+        protocols: p7,
+        base_url: "http://127.0.0.1:8000/v1".clone(),
+        api_key_env: "VLLM_API_KEY".clone(),
+        default_model: "Qwen/Qwen3-Coder-30B-A3B-Instruct".clone(),
+        alternate_models: a7,
+        local_only: true,
+        docs_url: "https://docs.vllm.ai".clone(),
+        notes: "Loopback OpenAI-compatible inference server; pass `--api-key` to require a bearer token.".clone(),
+    })
+    let p8: Vec<str> = Vec.new<str>()
+    p8.push("openai_chat")
+    let a8: Vec<str> = Vec.new<str>()
+    out.push(Preset {
+        id: "llama_cpp".clone(),
+        name: "llama.cpp server (local)".clone(),
+        protocols: p8,
+        base_url: "http://127.0.0.1:8080/v1".clone(),
+        api_key_env: "LLAMA_CPP_API_KEY".clone(),
+        default_model: "local-model".clone(),
+        alternate_models: a8,
+        local_only: true,
+        docs_url: "https://github.com/ggml-org/llama.cpp/tree/master/tools/server".clone(),
+        notes: "Loopback llama-server; model name is whatever the server was started with.".clone(),
+    })
+    out
+}
+
+priv fn jstr_vec(xs: Vec<str>) -> J {
+    let out: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        out.push(jstr(xs[i].clone()))
+        continue(i + 1)
+    }
+    .Arr(out)
+}
+
+pub fn preset_to_j(p: Preset) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("id", jstr(p.id)))
+    f.push(fld("name", jstr(p.name)))
+    f.push(fld("protocols", jstr_vec(p.protocols)))
+    f.push(fld("baseUrl", jstr(p.base_url)))
+    f.push(fld("apiKeyEnv", jstr(p.api_key_env)))
+    f.push(fld("defaultModel", jstr(p.default_model)))
+    f.push(fld("alternateModels", jstr_vec(p.alternate_models)))
+    f.push(fld("localOnly", jbool(p.local_only)))
+    f.push(fld("docsUrl", jstr(p.docs_url)))
+    f.push(fld("notes", jstr(p.notes)))
+    .Obj(f)
+}
+
+pub fn presets_json() -> str {
+    let ps = builtin_provider_presets()
+    let arr: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= ps.len() { break }
+        arr.push(preset_to_j(ps[i]))
+        continue(i + 1)
+    }
+    pretty(.Arr(arr))
+}

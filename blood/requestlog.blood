@@ -1,0 +1,306 @@
+namespace switchboard
+
+// Request-log summaries and exports (port of request_log.rs over the bounded,
+// content-free transport observation recorder).
+
+pub struct TransportObservation {
+    pub event_id: str,
+    pub started_at_ms: u64,
+    pub completed_at_ms: Option<u64>,
+    pub route: str,
+    pub request_class: str,
+    pub streaming: bool,
+    pub status_code: Option<u16>,
+    pub terminal_outcome: Option<str>,
+}
+
+pub const CSV_HEADER: str = "eventId,startedAtMs,completedAtMs,durationMs,route,requestClass,streaming,statusCode,outcome"
+
+pub fn csv_escape(value: str) -> str {
+    if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(34u8)
+        let n = value.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let b = value.byte(i)
+            if b == 34u8 {
+                out.push_byte(34u8)
+                out.push_byte(34u8)
+            } else {
+                out.push_byte(b)
+            }
+            continue(i + 1)
+        }
+        out.push_byte(34u8)
+        return ex_bt(out)
+    }
+    value.clone()
+}
+
+priv fn percentile_ms(sorted: Vec<u64>, percentile: u64) -> Option<u64> {
+    let count = sorted.len()
+    if count == 0 { return .None }
+    let rank = ((percentile * count) + 99) / 100
+    let index = if rank == 0 { 0 } else { rank - 1 }
+    let bounded = if index > count - 1 { count - 1 } else { index }
+    .Some(sorted[bounded])
+}
+
+priv fn count_inc(mut entries: Vec<(str, u64)>, key: str) {
+    let n = entries.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            entries.push((key.clone(), 1u64))
+            break
+        }
+        if entries[i].0 == key {
+            let old = entries[i].1
+            entries[i].1 = old + 1
+            break
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn count_set(mut entries: Vec<(str, u64)>, key: str, count: u64) {
+    let n = entries.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            entries.push((key.clone(), count))
+            break
+        }
+        if entries[i].0 == key {
+            entries[i].1 = count
+            break
+        }
+        continue(i + 1)
+    }
+}
+
+pub struct RequestLogSummary {
+    pub total: u64,
+    pub completed: u64,
+    pub in_progress: u64,
+    pub success: u64,
+    pub failures: u64,
+    pub has_rate: bool,
+    pub success_rate_percent: f64,
+    pub has_p50: bool,
+    pub latency_p50_ms: u64,
+    pub has_p95: bool,
+    pub latency_p95_ms: u64,
+    pub by_route: Vec<(str, u64)>,
+    pub by_outcome: Vec<(str, u64)>,
+}
+
+pub fn summarize(observations: Vec<TransportObservation>) -> RequestLogSummary {
+    let completed: u64 = 0
+    let success: u64 = 0
+    let failures: u64 = 0
+    let by_route: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let by_outcome: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let durations: Vec<u64> = Vec.new<u64>()
+
+    loop (i: u64 = 0) {
+        if i >= observations.len() { break }
+        let route = observations[i].route
+        let route_key = if route == "ingress" { "ingress".clone() }
+            else if route == "headroom" { "headroom".clone() }
+            else if route == "direct_anthropic" { "direct_anthropic".clone() }
+            else if route == "direct_openai" { "direct_openai".clone() }
+            else if route == "cache" { "cache".clone() }
+            else { route.clone() }
+        count_inc(mut by_route, route_key)
+        let done = observations[i].completed_at_ms
+        let outcome = observations[i].terminal_outcome
+        if done is .Some(completed_at) {
+            completed += 1
+            if outcome is .Some(oc) {
+                if oc == "success" {
+                    success += 1
+                } else {
+                    failures += 1
+                    count_inc(mut by_outcome, oc)
+                }
+            } else {
+                failures += 1
+                count_inc(mut by_outcome, "unknown".clone())
+            }
+            let started = observations[i].started_at_ms
+            let dur = if completed_at > started { completed_at - started } else { 0u64 }
+            durations.push(dur)
+        } else {
+            if outcome is .Some(oc) {
+                count_inc(mut by_outcome, oc)
+            }
+        }
+        continue(i + 1)
+    }
+
+    durations.sort()
+    let has_rate = completed > 0
+    let rate: f64 = if has_rate { (success.to_f64() / completed.to_f64()) * 100.0 } else { 0.0 }
+    let p50 = percentile_ms(durations, 50)
+    let p95 = percentile_ms(durations, 95)
+    if success > 0 {
+        count_set(mut by_outcome, "success".clone(), success)
+    }
+    by_route.sort_by(|a: (str, u64), b: (str, u64)| -> Ordering {
+        std.text.cmp(a.0, b.0)
+    })
+    by_outcome.sort_by(|a: (str, u64), b: (str, u64)| -> Ordering {
+        std.text.cmp(a.0, b.0)
+    })
+    let total = observations.len()
+    let in_progress = if total > completed { total - completed } else { 0u64 }
+    let has_p50 = p50 is .Some(_)
+    let p50v: u64 = if p50 is .Some(x) { x } else { 0u64 }
+    let has_p95 = p95 is .Some(_)
+    let p95v: u64 = if p95 is .Some(y) { y } else { 0u64 }
+    RequestLogSummary {
+        total: total,
+        completed: completed,
+        in_progress: in_progress,
+        success: success,
+        failures: failures,
+        has_rate: has_rate,
+        success_rate_percent: rate,
+        has_p50: has_p50,
+        latency_p50_ms: p50v,
+        has_p95: has_p95,
+        latency_p95_ms: p95v,
+        by_route: by_route,
+        by_outcome: by_outcome,
+    }
+}
+
+priv fn counts_to_j(xs: Vec<(str, u64)>) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        f.push(fld(xs[i].0.clone(), jnum(xs[i].1)))
+        continue(i + 1)
+    }
+    .Obj(f)
+}
+
+pub fn summary_to_j(s: RequestLogSummary) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("total", jnum(s.total)))
+    f.push(fld("completed", jnum(s.completed)))
+    f.push(fld("inProgress", jnum(s.in_progress)))
+    f.push(fld("success", jnum(s.success)))
+    f.push(fld("failures", jnum(s.failures)))
+    if s.has_rate {
+        f.push(fld("successRatePercent", .Num(ex_format_f64(s.success_rate_percent))))
+    } else {
+        f.push(fld("successRatePercent", .Null))
+    }
+    if s.has_p50 {
+        f.push(fld("latencyP50Ms", .Num("${s.latency_p50_ms}")))
+    } else {
+        f.push(fld("latencyP50Ms", .Null))
+    }
+    if s.has_p95 {
+        f.push(fld("latencyP95Ms", .Num("${s.latency_p95_ms}")))
+    } else {
+        f.push(fld("latencyP95Ms", .Null))
+    }
+    f.push(fld("byRoute", counts_to_j(s.by_route)))
+    f.push(fld("byOutcome", counts_to_j(s.by_outcome)))
+    .Obj(f)
+}
+
+pub fn ex_summary_json(observations: Vec<TransportObservation>) -> str {
+    pretty(summary_to_j(summarize(observations)))
+}
+
+pub fn empty_summary_json() -> str {
+    let none: Vec<TransportObservation> = Vec.new<TransportObservation>()
+    ex_summary_json(none)
+}
+
+pub fn observation_to_j(o: TransportObservation) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("eventId", jstr(o.event_id)))
+    f.push(fld("startedAtMs", .Num("${o.started_at_ms}")))
+    if o.completed_at_ms is .Some(c) {
+        f.push(fld("completedAtMs", .Num("${c}")))
+    } else {
+        f.push(fld("completedAtMs", .Null))
+    }
+    f.push(fld("route", jstr(o.route)))
+    f.push(fld("requestClass", jstr(o.request_class)))
+    f.push(fld("streaming", jbool(o.streaming)))
+    if o.status_code is .Some(sc) {
+        f.push(fld("statusCode", jnum(sc.to_u64())))
+    } else {
+        f.push(fld("statusCode", .Null))
+    }
+    if o.terminal_outcome is .Some(oc) {
+        f.push(fld("terminalOutcome", jstr(oc)))
+    } else {
+        f.push(fld("terminalOutcome", .Null))
+    }
+    .Obj(f)
+}
+
+pub fn observations_json(observations: Vec<TransportObservation>) -> str {
+    let arr: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= observations.len() { break }
+        arr.push(observation_to_j(observations[i]))
+        continue(i + 1)
+    }
+    pretty(.Arr(arr))
+}
+
+pub fn export_jsonl(observations: Vec<TransportObservation>) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= observations.len() { break }
+        out.push_str(compact(observation_to_j(observations[i])))
+        out.push_byte(10u8)
+        continue(i + 1)
+    }
+    ex_bt(out)
+}
+
+pub fn export_csv(observations: Vec<TransportObservation>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(CSV_HEADER)
+    out.push_byte(10u8)
+    loop (i: u64 = 0) {
+        if i >= observations.len() { break }
+        let o = observations[i]
+        let completed = if o.completed_at_ms is .Some(c) { "${c}" } else { "".clone() }
+        let duration: str = if o.completed_at_ms is .Some(c) {
+            let d = if c > o.started_at_ms { c - o.started_at_ms } else { 0u64 }
+            "${d}"
+        } else { "".clone() }
+        let status = if o.status_code is .Some(sc) { "${sc}" } else { "".clone() }
+        let outcome = if o.terminal_outcome is .Some(oc) { oc } else { "".clone() }
+        let streaming = if o.streaming { "true" } else { "false" }
+        out.push_str(csv_escape(o.event_id))
+        out.push_byte(44u8)
+        out.push_str("${o.started_at_ms}")
+        out.push_byte(44u8)
+        out.push_str(completed)
+        out.push_byte(44u8)
+        out.push_str(duration)
+        out.push_byte(44u8)
+        out.push_str(o.route)
+        out.push_byte(44u8)
+        out.push_str(csv_escape(o.request_class))
+        out.push_byte(44u8)
+        out.push_str(streaming)
+        out.push_byte(44u8)
+        out.push_str(status)
+        out.push_byte(44u8)
+        out.push_str(outcome)
+        out.push_byte(10u8)
+        continue(i + 1)
+    }
+    ex_bt(out)
+}

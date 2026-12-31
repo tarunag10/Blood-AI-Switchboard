@@ -1,0 +1,758 @@
+namespace switchboard
+
+pub const ENDPOINT_ROUTE_PLAN_SCHEMA_VERSION: u64 = 1
+pub const MAX_ENDPOINT_CANDIDATES: u64 = 64
+pub const MAX_REQUIRED_FEATURES: u64 = 32
+pub const MAX_CANDIDATE_FEATURES: u64 = 64
+pub const MAX_AVAILABLE_MODELS: u64 = 128
+pub const MAX_ROUTER_IDENTIFIER_BYTES: u64 = 128
+pub const MAX_ROUTER_SAFE_INTEGER: u64 = 9007199254740991
+pub const MAX_DECISION_REASONS: u64 = 40
+pub const MAX_REASON_BYTES: u64 = 256
+
+@derive(Copy)
+pub enum EndpointHealth {
+    Healthy,
+    Degraded,
+    Unknown,
+    Unhealthy,
+}
+
+@derive(Copy)
+pub enum EndpointPrivacy {
+    Local,
+    Lan,
+    Remote,
+}
+
+@derive(Copy)
+pub enum PrivacyRequirement {
+    Any,
+    PreferLocal,
+    RequireLocal,
+}
+
+pub struct EndpointRouteRequest {
+    pub requested_model: str,
+    pub required_features: Vec<str>,
+    pub privacy: PrivacyRequirement,
+    pub maximum_cost_microusd_per_million_input_tokens: Option<u64>,
+    pub maximum_queue_latency_ms: Option<u64>,
+    pub preferred_endpoint_id: Option<str>,
+}
+
+pub struct EndpointRouteCandidate {
+    pub id: str,
+    pub enabled: bool,
+    pub verified: bool,
+    pub health: EndpointHealth,
+    pub privacy: EndpointPrivacy,
+    pub cost_microusd_per_million_input_tokens: Option<u64>,
+    pub queue_latency_ms: Option<u64>,
+    pub features: Vec<str>,
+    pub available_models: Vec<str>,
+}
+
+pub struct EndpointRoutePlanInput {
+    pub schema_version: u32,
+    pub request: EndpointRouteRequest,
+    pub candidates: Vec<EndpointRouteCandidate>,
+}
+
+pub struct EndpointRank {
+    pub preferred_penalty: u64,
+    pub health_penalty: u64,
+    pub privacy_penalty: u64,
+    pub unknown_cost_penalty: u64,
+    pub cost_microusd_per_million_input_tokens: Option<u64>,
+    pub unknown_queue_penalty: u64,
+    pub queue_latency_ms: Option<u64>,
+    pub endpoint_id: str,
+}
+
+pub struct EndpointCandidateExplanation {
+    pub endpoint_id: str,
+    pub eligible: bool,
+    pub reasons: Vec<str>,
+    pub rank: Option<EndpointRank>,
+}
+
+pub struct EndpointRouteDecision {
+    pub selected_endpoint_id: Option<str>,
+    pub requested_model: str,
+    pub explanations: Vec<EndpointCandidateExplanation>,
+    pub reason: str,
+}
+
+pub struct EndpointRoutePlan {
+    pub contract_version: u32,
+    pub strategy: PlanningStrategy,
+    pub execution_mode: ExecutionMode,
+    pub requested_model: str,
+    pub actual_model: str,
+    pub provider_traffic_enabled: bool,
+    pub process_start_enabled: bool,
+    pub endpoint: EndpointRouteDecision,
+}
+
+// ---------------------------------------------------------------------------
+// Character classes
+
+pub fn is_unicode_whitespace(u: u32) -> bool {
+    if u == 9 || u == 10 || u == 11 || u == 12 || u == 13 || u == 32 { return true }
+    if u == 133 || u == 160 || u == 5760 { return true }
+    if u >= 8192 && u <= 8202 { return true }
+    if u == 8232 || u == 8233 || u == 8239 || u == 8287 || u == 12288 { return true }
+    false
+}
+
+pub fn is_unicode_control(u: u32) -> bool {
+    u <= 31 || (u >= 127 && u <= 159)
+}
+
+pub fn router_identifier_ok(value: str) -> bool {
+    if value.len() == 0 || value.len() > MAX_ROUTER_IDENTIFIER_BYTES { return false }
+    for c in value.chars() {
+        let u: u32 = c
+        if is_unicode_control(u) || is_unicode_whitespace(u) { return false }
+    }
+    true
+}
+
+pub fn valid_identifier_set(values: Vec<str>, maximum: u64) -> bool {
+    if values.len() > maximum { return false }
+    let i = 0
+    while i < values.len() {
+        if !router_identifier_ok(values[i]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn wire_integer_ok(value: Option<u64>) -> bool {
+    if value is .Some(v) {
+        if v > MAX_ROUTER_SAFE_INTEGER { return false }
+    }
+    true
+}
+
+pub fn trim_equals(value: str) -> bool {
+    let t = value.trim()
+    t == value
+}
+
+pub fn valid_reasons(reasons: Vec<str>) -> bool {
+    if reasons.len() == 0 || reasons.len() > MAX_DECISION_REASONS { return false }
+    let i = 0
+    while i < reasons.len() {
+        let r = reasons[i]
+        if r.len() == 0 || r.len() > MAX_REASON_BYTES || !trim_equals(r) { return false }
+        for c in r.chars() {
+            let u: u32 = c
+            if is_unicode_control(u) { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn vec_contains(values: Vec<str>, target: str) -> bool {
+    let i = 0
+    while i < values.len() {
+        if values[i] == target { return true }
+        i = i + 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+
+pub fn validate_route_request(req: EndpointRouteRequest) fails { Fault } {
+    if !router_identifier_ok(req.requested_model) { fail .ValidationFailed }
+    if !valid_identifier_set(req.required_features, MAX_REQUIRED_FEATURES) { fail .ValidationFailed }
+    if req.preferred_endpoint_id is .Some(pid) {
+        if !router_identifier_ok(pid) { fail .ValidationFailed }
+    }
+    if !wire_integer_ok(req.maximum_cost_microusd_per_million_input_tokens) { fail .ValidationFailed }
+    if !wire_integer_ok(req.maximum_queue_latency_ms) { fail .ValidationFailed }
+}
+
+pub fn validate_route_candidate(cand: EndpointRouteCandidate) fails { Fault } {
+    if !router_identifier_ok(cand.id) { fail .ValidationFailed }
+    if !valid_identifier_set(cand.features, MAX_CANDIDATE_FEATURES) { fail .ValidationFailed }
+    if !valid_identifier_set(cand.available_models, MAX_AVAILABLE_MODELS) { fail .ValidationFailed }
+    if !wire_integer_ok(cand.cost_microusd_per_million_input_tokens) { fail .ValidationFailed }
+    if !wire_integer_ok(cand.queue_latency_ms) { fail .ValidationFailed }
+}
+
+pub fn validate_route_input(input: EndpointRoutePlanInput) fails { Fault } {
+    if input.schema_version.to_u64() != ENDPOINT_ROUTE_PLAN_SCHEMA_VERSION { fail .ValidationFailed }
+    validate_route_request(input.request)?
+    if input.candidates.len() > MAX_ENDPOINT_CANDIDATES { fail .ValidationFailed }
+    let i = 0
+    while i < input.candidates.len() {
+        let .Some(c) = input.candidates.get_view(i) else { fail .ValidationFailed }
+        validate_route_candidate(c)?
+        let j = 0
+        while j < i {
+            let .Some(prev) = input.candidates.get_view(j) else { fail .ValidationFailed }
+            if prev.id == c.id { fail .ValidationFailed }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+pub fn unknown_penalty_ok(value: Option<u64>, penalty: u64) -> bool {
+    if value is .None {
+        penalty == 1
+    } else {
+        penalty == 0
+    }
+}
+
+pub fn validate_rank(rank: EndpointRank) fails { Fault } {
+    if !router_identifier_ok(rank.endpoint_id) { fail .ValidationFailed }
+    if !wire_integer_ok(rank.cost_microusd_per_million_input_tokens) { fail .ValidationFailed }
+    if !wire_integer_ok(rank.queue_latency_ms) { fail .ValidationFailed }
+    if !unknown_penalty_ok(rank.cost_microusd_per_million_input_tokens, rank.unknown_cost_penalty) { fail .ValidationFailed }
+    if !unknown_penalty_ok(rank.queue_latency_ms, rank.unknown_queue_penalty) { fail .ValidationFailed }
+}
+
+pub fn rank_less(a: EndpointRank, b: EndpointRank) -> bool {
+    if a.preferred_penalty != b.preferred_penalty { return a.preferred_penalty < b.preferred_penalty }
+    if a.health_penalty != b.health_penalty { return a.health_penalty < b.health_penalty }
+    if a.privacy_penalty != b.privacy_penalty { return a.privacy_penalty < b.privacy_penalty }
+    if a.unknown_cost_penalty != b.unknown_cost_penalty { return a.unknown_cost_penalty < b.unknown_cost_penalty }
+    let ac = a.cost_microusd_per_million_input_tokens
+    let bc = b.cost_microusd_per_million_input_tokens
+    if ac is .Some(av) {
+        if bc is .Some(bv) {
+            if av != bv { return av < bv }
+        } else {
+            return false
+        }
+    } else if bc is .Some(bv) {
+        return true
+    }
+    if a.unknown_queue_penalty != b.unknown_queue_penalty { return a.unknown_queue_penalty < b.unknown_queue_penalty }
+    let aq = a.queue_latency_ms
+    let bq = b.queue_latency_ms
+    if aq is .Some(av) {
+        if bq is .Some(bv) {
+            if av != bv { return av < bv }
+        } else {
+            return false
+        }
+    } else if bq is .Some(bv) {
+        return true
+    }
+    a.endpoint_id < b.endpoint_id
+}
+
+pub fn validate_decision(dec: EndpointRouteDecision) fails { Fault } {
+    if !router_identifier_ok(dec.requested_model) { fail .ValidationFailed }
+    if dec.explanations.len() > MAX_ENDPOINT_CANDIDATES { fail .ValidationFailed }
+    let i = 0
+    while i < dec.explanations.len() {
+        let .Some(ex) = dec.explanations.get_view(i) else { fail .ValidationFailed }
+        if !router_identifier_ok(ex.endpoint_id) { fail .ValidationFailed }
+        if i > 0 {
+            let .Some(prev) = dec.explanations.get_view(i - 1) else { fail .ValidationFailed }
+            if !(prev.endpoint_id < ex.endpoint_id) { fail .ValidationFailed }
+        }
+        if !valid_reasons(ex.reasons) { fail .ValidationFailed }
+        if ex.rank is .Some(r) {
+            if !ex.eligible { fail .ValidationFailed }
+            validate_rank(r)?
+            if r.endpoint_id != ex.endpoint_id { fail .ValidationFailed }
+        } else {
+            if ex.eligible { fail .ValidationFailed }
+        }
+        i = i + 1
+    }
+    // expected selection: min by rank among explanations with ranks
+    let found = false
+    let best_index: u64 = 0
+    let j = 0
+    while j < dec.explanations.len() {
+        let .Some(ex) = dec.explanations.get_view(j) else { fail .ValidationFailed }
+        if ex.rank is .Some(r) {
+            if !found {
+                found = true
+                best_index = j
+            } else {
+                let .Some(bex) = dec.explanations.get_view(best_index) else { fail .ValidationFailed }
+                if bex.rank is .Some(br) {
+                    if rank_less(r, br) { best_index = j }
+                }
+            }
+        }
+        j = j + 1
+    }
+    let .Some(selected_id) = dec.selected_endpoint_id else {
+        if found { fail .ValidationFailed }
+        if dec.reason != "no_eligible_endpoint_no_automatic_fallback" { fail .ValidationFailed }
+        return
+    }
+    if !found { fail .ValidationFailed }
+    if !router_identifier_ok(selected_id) { fail .ValidationFailed }
+    let .Some(bex) = dec.explanations.get_view(best_index) else { fail .ValidationFailed }
+    if selected_id != bex.endpoint_id { fail .ValidationFailed }
+    if dec.reason != "selected_eligible_endpoint:${selected_id}" { fail .ValidationFailed }
+}
+
+pub fn validate_plan(plan: EndpointRoutePlan) fails { Fault } {
+    if plan.contract_version.to_u64() != ENDPOINT_ROUTE_PLAN_SCHEMA_VERSION { fail .ValidationFailed }
+    if plan.provider_traffic_enabled || plan.process_start_enabled { fail .ValidationFailed }
+    if !router_identifier_ok(plan.requested_model) { fail .ValidationFailed }
+    if plan.actual_model != plan.requested_model { fail .ValidationFailed }
+    if plan.endpoint.requested_model != plan.requested_model { fail .ValidationFailed }
+    validate_decision(plan.endpoint)?
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+
+pub fn parse_health(mut r: Reader) -> EndpointHealth fails { Fault } {
+    let s = r_take_enum_str(mut r)?
+    if s == "healthy" { return .Healthy }
+    if s == "degraded" { return .Degraded }
+    if s == "unknown" { return .Unknown }
+    if s == "unhealthy" { return .Unhealthy }
+    fail .UnsupportedEnumValue
+}
+
+pub fn parse_privacy(mut r: Reader) -> EndpointPrivacy fails { Fault } {
+    let s = r_take_enum_str(mut r)?
+    if s == "local" { return .Local }
+    if s == "lan" { return .Lan }
+    if s == "remote" { return .Remote }
+    fail .UnsupportedEnumValue
+}
+
+pub fn parse_privacy_requirement(mut r: Reader) -> PrivacyRequirement fails { Fault } {
+    let s = r_take_enum_str(mut r)?
+    if s == "any" { return .Any }
+    if s == "prefer_local" { return .PreferLocal }
+    if s == "require_local" { return .RequireLocal }
+    fail .UnsupportedEnumValue
+}
+
+pub fn parse_request(mut r: Reader) -> EndpointRouteRequest fails { Fault } {
+    let more = r_obj_begin(mut r)?
+    let requested_model = ""
+    let seen_model = false
+    let required_features = Vec.new<str>()
+    let seen_features = false
+    let privacy = PrivacyRequirement.Any
+    let seen_privacy = false
+    let max_cost: Option<u64> = .None
+    let seen_cost = false
+    let max_queue: Option<u64> = .None
+    let seen_queue = false
+    let preferred: Option<str> = .None
+    let seen_preferred = false
+    while more {
+        let key = r_key(mut r)?
+        if key == "requestedModel" {
+            if seen_model { fail .ValidationFailed }
+            seen_model = true
+            requested_model = r_take_string(mut r)?
+        } else if key == "requiredFeatures" {
+            if seen_features { fail .ValidationFailed }
+            seen_features = true
+            required_features = r_take_string_array(mut r)?
+        } else if key == "privacy" {
+            if seen_privacy { fail .ValidationFailed }
+            seen_privacy = true
+            privacy = parse_privacy_requirement(mut r)?
+        } else if key == "maximumCostMicrousdPerMillionInputTokens" {
+            if seen_cost { fail .ValidationFailed }
+            seen_cost = true
+            max_cost = r_take_opt_u64(mut r)?
+        } else if key == "maximumQueueLatencyMs" {
+            if seen_queue { fail .ValidationFailed }
+            seen_queue = true
+            max_queue = r_take_opt_u64(mut r)?
+        } else if key == "preferredEndpointId" {
+            if seen_preferred { fail .ValidationFailed }
+            seen_preferred = true
+            preferred = r_take_opt_string(mut r)?
+        } else {
+            fail .UnsupportedField
+        }
+        more = r_next(mut r)?
+    }
+    if !seen_model || !seen_features || !seen_privacy { fail .ValidationFailed }
+    EndpointRouteRequest {
+        requested_model: requested_model,
+        required_features: sorted_set(mut required_features),
+        privacy: privacy,
+        maximum_cost_microusd_per_million_input_tokens: max_cost,
+        maximum_queue_latency_ms: max_queue,
+        preferred_endpoint_id: preferred,
+    }
+}
+
+pub fn parse_candidate(mut r: Reader) -> EndpointRouteCandidate fails { Fault } {
+    let more = r_obj_begin(mut r)?
+    let id = ""
+    let seen_id = false
+    let enabled = false
+    let seen_enabled = false
+    let verified = false
+    let seen_verified = false
+    let health = EndpointHealth.Healthy
+    let seen_health = false
+    let privacy = EndpointPrivacy.Local
+    let seen_privacy = false
+    let cost: Option<u64> = .None
+    let seen_cost = false
+    let queue: Option<u64> = .None
+    let seen_queue = false
+    let features = Vec.new<str>()
+    let seen_features = false
+    let models = Vec.new<str>()
+    let seen_models = false
+    while more {
+        let key = r_key(mut r)?
+        if key == "id" {
+            if seen_id { fail .ValidationFailed }
+            seen_id = true
+            id = r_take_string(mut r)?
+        } else if key == "enabled" {
+            if seen_enabled { fail .ValidationFailed }
+            seen_enabled = true
+            enabled = r_take_bool(mut r)?
+        } else if key == "verified" {
+            if seen_verified { fail .ValidationFailed }
+            seen_verified = true
+            verified = r_take_bool(mut r)?
+        } else if key == "health" {
+            if seen_health { fail .ValidationFailed }
+            seen_health = true
+            health = parse_health(mut r)?
+        } else if key == "privacy" {
+            if seen_privacy { fail .ValidationFailed }
+            seen_privacy = true
+            privacy = parse_privacy(mut r)?
+        } else if key == "costMicrousdPerMillionInputTokens" {
+            if seen_cost { fail .ValidationFailed }
+            seen_cost = true
+            cost = r_take_opt_u64(mut r)?
+        } else if key == "queueLatencyMs" {
+            if seen_queue { fail .ValidationFailed }
+            seen_queue = true
+            queue = r_take_opt_u64(mut r)?
+        } else if key == "features" {
+            if seen_features { fail .ValidationFailed }
+            seen_features = true
+            features = r_take_string_array(mut r)?
+        } else if key == "availableModels" {
+            if seen_models { fail .ValidationFailed }
+            seen_models = true
+            models = r_take_string_array(mut r)?
+        } else {
+            fail .UnsupportedField
+        }
+        more = r_next(mut r)?
+    }
+    if !seen_id || !seen_enabled || !seen_verified || !seen_health || !seen_privacy || !seen_features || !seen_models {
+        fail .ValidationFailed
+    }
+    EndpointRouteCandidate {
+        id: id,
+        enabled: enabled,
+        verified: verified,
+        health: health,
+        privacy: privacy,
+        cost_microusd_per_million_input_tokens: cost,
+        queue_latency_ms: queue,
+        features: sorted_set(mut features),
+        available_models: sorted_set(mut models),
+    }
+}
+
+pub fn parse_candidates(mut r: Reader) -> Vec<EndpointRouteCandidate> fails { Fault } {
+    let out = Vec.new<EndpointRouteCandidate>()
+    r_skip_ws(mut r)
+    if r.pos >= r.s.len() { fail .Malformed }
+    let b = r.s.byte(r.pos)
+    if b != 91 {
+        if is_value_start(b) { fail .ValidationFailed }
+        fail .Malformed
+    }
+    r.pos = r.pos + 1
+    r_skip_ws(mut r)
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 93 {
+        r.pos = r.pos + 1
+        return out
+    }
+    let more = true
+    while more {
+        let c = parse_candidate(mut r)?
+        out.push(move c)
+        r_skip_ws(mut r)
+        if r.pos >= r.s.len() { fail .Malformed }
+        let nb = r.s.byte(r.pos)
+        if nb == 44 {
+            r.pos = r.pos + 1
+            r_skip_ws(mut r)
+            if r.pos >= r.s.len() { fail .Malformed }
+            if r.s.byte(r.pos) == 93 { fail .Malformed }
+        } else if nb == 93 {
+            r.pos = r.pos + 1
+            more = false
+        } else {
+            fail .Malformed
+        }
+    }
+    out
+}
+
+pub fn parse_route_input(s: str) -> EndpointRoutePlanInput fails { Fault } {
+    let r = reader_new(s)
+    let more = r_obj_begin(mut r)?
+    let schema: u32 = 0
+    let seen_schema = false
+    let request_opt: Option<EndpointRouteRequest> = .None
+    let seen_request = false
+    let candidates = Vec.new<EndpointRouteCandidate>()
+    let seen_candidates = false
+    while more {
+        let key = r_key(mut r)?
+        if key == "schemaVersion" {
+            if seen_schema { fail .ValidationFailed }
+            seen_schema = true
+            schema = r_take_u32(mut r)?
+        } else if key == "request" {
+            if seen_request { fail .ValidationFailed }
+            seen_request = true
+            request_opt = .Some(parse_request(mut r)?)
+        } else if key == "candidates" {
+            if seen_candidates { fail .ValidationFailed }
+            seen_candidates = true
+            candidates = parse_candidates(mut r)?
+        } else {
+            fail .UnsupportedField
+        }
+        more = r_next(mut r)?
+    }
+    r_finish(mut r)?
+    if !seen_schema || !seen_request || !seen_candidates { fail .ValidationFailed }
+    let .Some(request) = request_opt else { fail .ValidationFailed }
+    EndpointRoutePlanInput { schema_version: schema, request: request, candidates: candidates }
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+
+pub fn explain_candidate(request: EndpointRouteRequest, cand: EndpointRouteCandidate) -> EndpointCandidateExplanation {
+    let blockers = Vec.new<str>()
+    if !cand.enabled { blockers.push("endpoint_disabled") }
+    if !cand.verified { blockers.push("endpoint_unverified") }
+    if cand.health is .Unknown { blockers.push("health_unknown") }
+    if cand.health is .Unhealthy { blockers.push("endpoint_unhealthy") }
+    if !vec_contains(cand.available_models, request.requested_model) { blockers.push("requested_model_unavailable") }
+    let fi = 0
+    while fi < request.required_features.len() {
+        let feature = request.required_features[fi]
+        if !vec_contains(cand.features, feature) {
+            blockers.push("required_feature_unavailable:${feature}")
+        }
+        fi = fi + 1
+    }
+    if request.privacy is .RequireLocal {
+        if !(cand.privacy is .Local) { blockers.push("privacy_requires_local_endpoint") }
+    }
+    if request.maximum_cost_microusd_per_million_input_tokens is .Some(maximum) {
+        if cand.cost_microusd_per_million_input_tokens is .Some(cost) {
+            if cost > maximum { blockers.push("cost_above_limit") }
+        } else {
+            blockers.push("cost_unknown_under_bounded_policy")
+        }
+    }
+    if request.maximum_queue_latency_ms is .Some(maximum) {
+        if cand.queue_latency_ms is .Some(latency) {
+            if latency > maximum { blockers.push("queue_latency_above_limit") }
+        } else {
+            blockers.push("queue_latency_unknown_under_bounded_policy")
+        }
+    }
+    if blockers.len() > 0 {
+        return EndpointCandidateExplanation {
+            endpoint_id: cand.id.clone(),
+            eligible: false,
+            reasons: blockers,
+            rank: .None,
+        }
+    }
+    let preferred_penalty: u64 = 0
+    if request.preferred_endpoint_id is .Some(preferred) {
+        if preferred != cand.id { preferred_penalty = 1 }
+    }
+    let health_penalty: u64 = 0
+    if cand.health is .Degraded { health_penalty = 1 }
+    let privacy_penalty: u64 = 0
+    if request.privacy is .PreferLocal {
+        if cand.privacy is .Lan { privacy_penalty = 1 }
+        if cand.privacy is .Remote { privacy_penalty = 2 }
+    }
+    let unknown_cost: u64 = 0
+    if cand.cost_microusd_per_million_input_tokens is .None { unknown_cost = 1 }
+    let unknown_queue: u64 = 0
+    if cand.queue_latency_ms is .None { unknown_queue = 1 }
+    let rank = EndpointRank {
+        preferred_penalty: preferred_penalty,
+        health_penalty: health_penalty,
+        privacy_penalty: privacy_penalty,
+        unknown_cost_penalty: unknown_cost,
+        cost_microusd_per_million_input_tokens: cand.cost_microusd_per_million_input_tokens,
+        unknown_queue_penalty: unknown_queue,
+        queue_latency_ms: cand.queue_latency_ms,
+        endpoint_id: cand.id.clone(),
+    }
+    let reasons = Vec.new<str>()
+    reasons.push("health_acceptable")
+    reasons.push("requested_model_available")
+    reasons.push("required_features_available")
+    reasons.push("privacy_policy_satisfied")
+    reasons.push("cost_policy_satisfied")
+    reasons.push("queue_latency_policy_satisfied")
+    EndpointCandidateExplanation {
+        endpoint_id: cand.id.clone(),
+        eligible: true,
+        reasons: reasons,
+        rank: .Some(rank),
+    }
+}
+
+pub fn build_endpoint_route_plan(input: EndpointRoutePlanInput) -> EndpointRoutePlan fails { Fault } {
+    validate_route_input(input)?
+    let explanations = Vec.new<EndpointCandidateExplanation>()
+    let i = 0
+    while i < input.candidates.len() {
+        let .Some(c) = input.candidates.get_view(i) else { break }
+        let ex = explain_candidate(input.request, c)
+        explanations.push(move ex)
+        i = i + 1
+    }
+    explanations.sort_by { a, b => a.endpoint_id.cmp(b.endpoint_id) }
+    let selected: Option<str> = .None
+    let chosen_index: u64 = 0
+    let found = false
+    let j = 0
+    while j < explanations.len() {
+        let .Some(ex) = explanations.get_view(j) else { break }
+        if ex.rank is .Some(r) {
+            if !found {
+                found = true
+                chosen_index = j
+                selected = .Some(ex.endpoint_id.clone())
+            } else {
+                let .Some(bex) = explanations.get_view(chosen_index) else { break }
+                if bex.rank is .Some(br) {
+                    if rank_less(r, br) {
+                        chosen_index = j
+                        selected = .Some(ex.endpoint_id.clone())
+                    }
+                }
+            }
+        }
+        j = j + 1
+    }
+    let reason = "no_eligible_endpoint_no_automatic_fallback"
+    if selected is .Some(sid) {
+        reason = "selected_eligible_endpoint:${sid}"
+    }
+    let requested = input.request.requested_model.clone()
+    let plan = EndpointRoutePlan {
+        contract_version: 1,
+        strategy: PlanningStrategy.DeterministicEndpoint,
+        execution_mode: ExecutionMode.ObserveOnly,
+        requested_model: requested.clone(),
+        actual_model: requested.clone(),
+        provider_traffic_enabled: false,
+        process_start_enabled: false,
+        endpoint: EndpointRouteDecision {
+            selected_endpoint_id: selected,
+            requested_model: requested.clone(),
+            explanations: explanations,
+            reason: reason,
+        },
+    }
+    validate_plan(plan)?
+    plan
+}
+
+// ---------------------------------------------------------------------------
+// Serialization
+
+pub fn push_opt_rank(mut b: std.bytes.Bytes, rank: Option<EndpointRank>) {
+    if rank is .Some(r) {
+        b.push_str("{\"preferredPenalty\":")
+        b.push_u64(r.preferred_penalty)
+        b.push_str(",\"healthPenalty\":")
+        b.push_u64(r.health_penalty)
+        b.push_str(",\"privacyPenalty\":")
+        b.push_u64(r.privacy_penalty)
+        b.push_str(",\"unknownCostPenalty\":")
+        b.push_u64(r.unknown_cost_penalty)
+        b.push_str(",\"costMicrousdPerMillionInputTokens\":")
+        push_json_opt_u64(mut b, r.cost_microusd_per_million_input_tokens)
+        b.push_str(",\"unknownQueuePenalty\":")
+        b.push_u64(r.unknown_queue_penalty)
+        b.push_str(",\"queueLatencyMs\":")
+        push_json_opt_u64(mut b, r.queue_latency_ms)
+        b.push_str(",\"endpointId\":")
+        push_json_string(mut b, r.endpoint_id)
+        b.push_byte(125)
+    } else {
+        b.push_str("null")
+    }
+}
+
+pub fn serialize_plan(plan: EndpointRoutePlan) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"contractVersion\":")
+    b.push_u64(plan.contract_version.to_u64())
+    b.push_str(",\"strategy\":\"deterministic_endpoint\",\"executionMode\":\"observe_only\",\"requestedModel\":")
+    push_json_string(mut b, plan.requested_model)
+    b.push_str(",\"actualModel\":")
+    push_json_string(mut b, plan.actual_model)
+    b.push_str(",\"providerTrafficEnabled\":")
+    push_json_bool(mut b, plan.provider_traffic_enabled)
+    b.push_str(",\"processStartEnabled\":")
+    push_json_bool(mut b, plan.process_start_enabled)
+    b.push_str(",\"endpoint\":{\"selectedEndpointId\":")
+    push_json_opt_string(mut b, plan.endpoint.selected_endpoint_id)
+    b.push_str(",\"requestedModel\":")
+    push_json_string(mut b, plan.endpoint.requested_model)
+    b.push_str(",\"explanations\":[")
+    let i = 0
+    while i < plan.endpoint.explanations.len() {
+        if i > 0 { b.push_byte(44) }
+        let .Some(ex) = plan.endpoint.explanations.get_view(i) else { break }
+        b.push_str("{\"endpointId\":")
+        push_json_string(mut b, ex.endpoint_id)
+        b.push_str(",\"eligible\":")
+        push_json_bool(mut b, ex.eligible)
+        b.push_str(",\"reasons\":[")
+        let ri = 0
+        while ri < ex.reasons.len() {
+            if ri > 0 { b.push_byte(44) }
+            push_json_string(mut b, ex.reasons[ri])
+            ri = ri + 1
+        }
+        b.push_str("],\"rank\":")
+        push_opt_rank(mut b, ex.rank)
+        b.push_byte(125)
+        i = i + 1
+    }
+    b.push_str("],\"reason\":")
+    push_json_string(mut b, plan.endpoint.reason)
+    b.push_str("}}")
+    must_str(b)
+}

@@ -1,0 +1,781 @@
+namespace switchboard
+
+// Read-only MCP server registry snapshot (port of mcp_registry.rs).
+
+pub struct McpServerEntry {
+    pub client: str,
+    pub name: str,
+    pub transport: str,
+    pub command: Option<str>,
+    pub url_host: Option<str>,
+    pub source_path: str,
+    pub managed_by_switchboard: bool,
+}
+
+pub struct CodexServer {
+    pub name: str,
+    pub command: Option<str>,
+    pub host: Option<str>,
+}
+
+pub fn take_chars(s: str, max: u64) -> str {
+    let n = s.len()
+    let count: u64 = 0
+    let end: u64 = loop (i: u64 = 0) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            if count >= max { break i }
+            count += 1
+        }
+        continue(i + 1)
+    }
+    s[0..end].clone()
+}
+
+pub fn ex_is_ascii_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn ws_len_at(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return 0 }
+    let b = s.byte(i)
+    if ex_is_ascii_ws_byte(b) { return 1 }
+    if b == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xA0u8 { return 2 }
+    if b == 0xE1u8 && i + 2 < n && s.byte(i + 1) == 0x9Au8 && s.byte(i + 2) == 0x80u8 { return 3 }
+    if b == 0xE2u8 && i + 2 < n {
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8) { return 3 }
+        if b1 == 0x81u8 && b2 == 0x9Fu8 { return 3 }
+    }
+    if b == 0xE3u8 && i + 2 < n && s.byte(i + 1) == 0x80u8 && s.byte(i + 2) == 0x80u8 { return 3 }
+    0
+}
+
+priv fn first_whitespace_token(s: str) -> Option<str> {
+    let n = s.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= n { break n }
+        let w = ws_len_at(s, i)
+        if w == 0 { break i }
+        continue(i + w)
+    }
+    if start >= n { return .None }
+    let end: u64 = loop (i: u64 = start) {
+        if i >= n { break n }
+        let w = ws_len_at(s, i)
+        if w > 0 { break i }
+        continue(i + 1)
+    }
+    if end <= start { return .None }
+    .Some(s[start..end].clone())
+}
+
+pub fn command_basename(command: str) -> Option<str> {
+    let first = match first_whitespace_token(command) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let n = first.len()
+    let end: u64 = loop (i: u64 = n) {
+        if i == 0 { break 0 }
+        if first.byte(i - 1) == 47u8 { continue(i - 1) }
+        break i
+    }
+    if end == 0 { return .Some(take_chars(first, 64)) }
+    let start: u64 = loop (i: u64 = end) {
+        if i == 0 { break 0 }
+        if first.byte(i - 1) == 47u8 { break i }
+        continue(i - 1)
+    }
+    let seg = first[start..end].clone()
+    if seg == "." || seg == ".." {
+        return .Some(take_chars(first, 64))
+    }
+    .Some(take_chars(seg, 64))
+}
+
+priv fn is_special_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" || scheme == "file"
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn valid_host_chars(h: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= h.len() { break true }
+        let b = h.byte(i)
+        if b <= 32u8 || b == 127u8 { break false }
+        if b == 60u8 || b == 62u8 || b == 34u8 || b == 96u8 || b == 123u8 || b == 125u8 || b == 124u8 || b == 94u8 || b == 92u8 { break false }
+        continue(i + 1)
+    }
+}
+
+pub fn url_host(url: str) -> Option<str> {
+    let t = url.trim()
+    let n = t.len()
+    if n == 0 { return .None }
+    let b0 = t.byte(0)
+    if !((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)) { return .None }
+    let scheme_end: u64 = loop (i: u64 = 1) {
+        if i >= n { break std.u64.MAX }
+        let b = t.byte(i)
+        if b == 58u8 { break i }
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok { break std.u64.MAX }
+        continue(i + 1)
+    }
+    if scheme_end == std.u64.MAX { return .None }
+    let scheme = ex_ascii_lower(t[0..scheme_end])
+    let rest_start = scheme_end + 1
+    let has_slashes = rest_start + 2 <= n && t.byte(rest_start) == 47u8 && t.byte(rest_start + 1) == 47u8
+    let special = is_special_scheme(scheme)
+    let auth_start: u64 = if special && scheme != "file" {
+        loop (k: u64 = rest_start) {
+            if k >= n { break n }
+            if t.byte(k) == 47u8 { continue(k + 1) }
+            break k
+        }
+    } else if has_slashes { rest_start + 2 } else if special { rest_start } else { return .None }
+    // authority ends at '/', '?', '#' or end
+    let auth_end: u64 = loop (i: u64 = auth_start) {
+        if i >= n { break n }
+        let b = t.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { break i }
+        continue(i + 1)
+    }
+    if auth_end <= auth_start { return .None }
+    let authority = t[auth_start..auth_end].clone()
+    // strip credentials: up to last '@'
+    let host_start: u64 = loop (i: u64 = authority.len()) {
+        if i == 0 { break 0 }
+        if authority.byte(i - 1) == 64u8 { break i }
+        continue(i - 1)
+    }
+    let host_port = authority[host_start..authority.len()].clone()
+    if host_port.len() == 0 { return .None }
+    if host_port.byte(0) == 91u8 {
+        let close: u64 = loop (i: u64 = 1) {
+            if i >= host_port.len() { break std.u64.MAX }
+            if host_port.byte(i) == 93u8 { break i }
+            continue(i + 1)
+        }
+        if close == std.u64.MAX { return .None }
+        let after = close + 1
+        if after < host_port.len() {
+            if host_port.byte(after) != 58u8 { return .None }
+            let port = host_port[after + 1..host_port.len()].clone()
+            if port.len() > 0 {
+                if !all_digits(port) { return .None }
+                let pv0 = std.num.parse_u64(port) ?? 99999u64
+                if pv0 > 65535u64 { return .None }
+            }
+        }
+        return .Some(take_chars(ex_ascii_lower(host_port[0..close + 1].clone()), 128))
+    }
+    let colon: i64 = loop (i: u64 = host_port.len()) {
+        if i == 0 { break -1i64 }
+        if host_port.byte(i - 1) == 58u8 { break (i - 1).to_i64() }
+        continue(i - 1)
+    }
+    let host_part: str = if colon >= 0 {
+        let c = colon.to_u64()
+        let port = host_port[c + 1..host_port.len()].clone()
+        if port.len() > 0 {
+            if !all_digits(port) { return .None }
+            let pv = std.num.parse_u64(port) ?? 99999u64
+            if pv > 65535u64 { return .None }
+        }
+        host_port[0..c].clone()
+    } else {
+        host_port.clone()
+    }
+    if host_part.len() == 0 { return .None }
+    if !valid_host_chars(host_part) { return .None }
+    .Some(take_chars(ex_ascii_lower(host_part), 128))
+}
+
+pub fn is_managed_name(name: str) -> bool {
+    let lower = ex_ascii_lower(name)
+    lower.contains("repo-memory") || lower.contains("ai-switchboard") || lower.contains("headroom")
+}
+
+pub fn parse_mcp_servers_object(
+    root: J,
+    map_key: str,
+    client: str,
+    source_path: str,
+    mut out: Vec<McpServerEntry>,
+) {
+    let map_val = match field_of(root, map_key) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let members = match as_members(map_val) {
+        .Some(m) => m,
+        .None => return,
+    }
+    let names: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= members.len() { break }
+        names.push("${members[i].key}")
+        continue(i + 1)
+    }
+    names.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    loop (ni: u64 = 0) {
+        if ni >= names.len() { break }
+        let name = names[ni]
+        let obj_val = match field_of(map_val, name) {
+            .Some(v) => v,
+            .None => continue(ni + 1),
+        }
+        let maybe = entry_from_object(client, name, obj_val, source_path)
+        if maybe is .Some(entry) {
+            out.push(clone_entry(entry))
+        }
+        continue(ni + 1)
+    }
+}
+
+pub fn entry_from_object(client: str, name: str, object: J, source_path: str) -> Option<McpServerEntry> {
+    let command: Option<str> = match field_of(object, "command") {
+        .Some(cv) => match as_str(cv) {
+            .Some(cs) => command_basename(cs),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let host: Option<str> = match field_of(object, "url") {
+        .Some(uv) => match as_str(uv) {
+            .Some(us) => url_host(us),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let declared_type: Option<str> = match field_of(object, "type") {
+        .Some(tv) => match as_str(tv) {
+            .Some(ts) => .Some(ex_ascii_lower(ts)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let transport: str = if declared_type is .Some(kind) {
+        if kind == "stdio" || kind == "local" { "stdio".clone() }
+        else if kind == "sse" { "sse".clone() }
+        else if kind == "http" || kind == "streamable-http" || kind == "streamable_http" || kind == "remote" { "http".clone() }
+        else { "unknown".clone() }
+    } else if command is .Some(_) {
+        "stdio".clone()
+    } else if host is .Some(_) {
+        "http".clone()
+    } else {
+        "unknown".clone()
+    }
+    let has_command = command is .Some(_)
+    let has_host = host is .Some(_)
+    if !has_command && !has_host && transport == "unknown" { return .None }
+    .Some(McpServerEntry {
+        client: "${client}",
+        name: take_chars(name, 128),
+        transport: transport,
+        command: command,
+        url_host: host,
+        source_path: "${source_path}",
+        managed_by_switchboard: is_managed_name(name),
+    })
+}
+
+pub fn parse_opencode(root: J, source_path: str, mut out: Vec<McpServerEntry>) {
+    let map_val = match field_of(root, "mcp") {
+        .Some(v) => v,
+        .None => return,
+    }
+    let members = match as_members(map_val) {
+        .Some(m) => m,
+        .None => return,
+    }
+    let names: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= members.len() { break }
+        names.push("${members[i].key}")
+        continue(i + 1)
+    }
+    names.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+    loop (ni: u64 = 0) {
+        if ni >= names.len() { break }
+        let name = names[ni]
+        let obj_val = match field_of(map_val, name) {
+            .Some(v) => v,
+            .None => continue(ni + 1),
+        }
+        let command: Option<str> = match field_of(obj_val, "command") {
+            .Some(cv) => {
+                match as_str(cv) {
+                    .Some(single) => command_basename(single),
+                    .None => {
+                        match as_items(cv) {
+                            .Some(items) => {
+                                if items.len() > 0 {
+                                    match as_str(items[0]) {
+                                        .Some(first) => command_basename(first),
+                                        .None => .None,
+                                    }
+                                } else { .None }
+                            }
+                            .None => .None,
+                        }
+                    }
+                }
+            }
+            .None => .None,
+        }
+        let host: Option<str> = match field_of(obj_val, "url") {
+            .Some(uv) => match as_str(uv) {
+                .Some(us) => url_host(us),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let declared: Option<str> = match field_of(obj_val, "type") {
+            .Some(tv) => match as_str(tv) {
+                .Some(ts) => .Some("${ts}"),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let transport: str = if declared is .Some(kind) && kind == "local" {
+            "stdio".clone()
+        } else if declared is .Some(kind2) && kind2 == "remote" {
+            "http".clone()
+        } else if command is .Some(_) {
+            "stdio".clone()
+        } else if host is .Some(_) {
+            "http".clone()
+        } else {
+            "unknown".clone()
+        }
+        let has_command = command is .Some(_)
+        let has_host = host is .Some(_)
+        if !has_command && !has_host && transport == "unknown" { continue(ni + 1) }
+        out.push(McpServerEntry {
+            client: "opencode".clone(),
+            name: take_chars(name, 128),
+            transport: transport,
+            command: command,
+            url_host: host,
+            source_path: "${source_path}",
+            managed_by_switchboard: is_managed_name(name),
+        })
+        continue(ni + 1)
+    }
+}
+
+priv fn first_quoted_value(line: str) -> Option<str> {
+    let n = line.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= n { break std.u64.MAX }
+        if line.byte(i) == 34u8 { break i }
+        continue(i + 1)
+    }
+    if start == std.u64.MAX { return .None }
+    let rest_start = start + 1
+    let end: u64 = loop (i: u64 = rest_start) {
+        if i >= n { break std.u64.MAX }
+        if line.byte(i) == 34u8 { break i }
+        continue(i + 1)
+    }
+    if end == std.u64.MAX { return .None }
+    .Some(line[rest_start..end].clone())
+}
+
+priv fn trim_matching_quotes(s: str) -> str {
+    let n = s.len()
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= n { break i }
+        let b = s.byte(i)
+        if b == 34u8 || b == 39u8 { continue(i + 1) }
+        break i
+    }
+    let end: u64 = loop (i: u64 = n) {
+        if i <= start { break start }
+        let b = s.byte(i - 1)
+        if b == 34u8 || b == 39u8 { continue(i - 1) }
+        break i
+    }
+    s[start..end].trim().clone()
+}
+
+pub fn parse_codex_mcp_servers(content: str) -> Vec<CodexServer> {
+    let servers: Vec<CodexServer> = Vec.new<CodexServer>()
+    let current: i64 = -1i64
+    let n = content.len()
+    let pos: u64 = 0
+    loop (li: u64 = 0) {
+        if pos > n { break }
+        // slice one line
+        let line_end: u64 = loop (i: u64 = pos) {
+            if i >= n { break n }
+            if content.byte(i) == 10u8 { break i }
+            continue(i + 1)
+        }
+        let has_nl = line_end < n
+        let raw = content[pos..line_end].clone()
+        pos = if has_nl { line_end + 1 } else { n + 1 }
+        // strip trailing \r
+        let raw2: str = if raw.len() > 0 && raw.byte(raw.len() - 1) == 13u8 {
+            raw[0..raw.len() - 1].clone()
+        } else { raw.clone() }
+        let line = raw2.trim().clone()
+        if line.len() == 0 || line.byte(0) == 35u8 {
+            if !has_nl { break }
+            continue(li + 1)
+        }
+        if line.byte(0) == 91u8 {
+            let s0: u64 = loop (i: u64 = 0) {
+                if i >= line.len() { break i }
+                if line.byte(i) == 91u8 { continue(i + 1) }
+                break i
+            }
+            let e0: u64 = loop (i: u64 = line.len()) {
+                if i <= s0 { break s0 }
+                if line.byte(i - 1) == 93u8 { continue(i - 1) }
+                break i
+            }
+            let section = line[s0..e0].trim().clone()
+            if section.starts_with("mcp_servers.") {
+                let rest = section[12..section.len()].clone()
+                let dot: u64 = loop (i: u64 = 0) {
+                    if i >= rest.len() { break rest.len() }
+                    if rest.byte(i) == 46u8 { break i }
+                    continue(i + 1)
+                }
+                let name_part = rest[0..dot].clone()
+                let name = trim_matching_quotes(name_part)
+                if name.len() > 0 && rest == name_part {
+                    servers.push(CodexServer { name: name, command: .None, host: .None })
+                    current = (servers.len() - 1).to_i64()
+                } else if rest.starts_with(name_part) && rest.len() > name_part.len() {
+                    let matches_current: bool = if current >= 0 {
+                        let idx = current.to_u64()
+                        idx < servers.len() && servers[idx].name == name
+                    } else { false }
+                    if !matches_current { current = -1i64 }
+                } else {
+                    current = -1i64
+                }
+            } else {
+                current = -1i64
+            }
+            if !has_nl { break }
+            continue(li + 1)
+        }
+        if current >= 0 {
+            let idx = current.to_u64()
+            if idx < servers.len() {
+                if line.starts_with("command") && line.contains("=") {
+                    match first_quoted_value(line) {
+                        .Some(value) => {
+                            match command_basename(value) {
+                                .Some(cb) => { servers[idx].command = .Some(cb) }
+                                .None => { servers[idx].command = .None }
+                            }
+                        }
+                        .None => ()
+                    }
+                } else if line.starts_with("url") && line.contains("=") {
+                    match first_quoted_value(line) {
+                        .Some(value) => {
+                            match url_host(value) {
+                                .Some(h) => { servers[idx].host = .Some(h) }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        if !has_nl { break }
+        continue(li + 1)
+    }
+    servers
+}
+
+pub fn clone_codex(c: CodexServer) -> CodexServer {
+    CodexServer {
+        name: "${c.name}",
+        command: if c.command is .Some(cmd) { .Some("${cmd}") } else { .None },
+        host: if c.host is .Some(h) { .Some("${h}") } else { .None },
+    }
+}
+
+pub fn json_error_message(text: str) -> str {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && ex_is_ascii_ws_byte(text.byte(i)) { i = i + 1 }
+    if i >= n { return "EOF while parsing a value at line 1 column 0" }
+    let top = text.byte(i)
+    if top == 123u8 {
+        let j = i + 1
+        while j < n && ex_is_ascii_ws_byte(text.byte(j)) { j = j + 1 }
+        if j < n && text.byte(j) != 34u8 && text.byte(j) != 125u8 {
+            let line: u64 = 1
+            let last_nl: u64 = 0
+            let k: u64 = 0
+            while k < j {
+                if text.byte(k) == 10u8 {
+                    line = line + 1
+                    last_nl = k + 1
+                }
+                k = k + 1
+            }
+            let col = j - last_nl + 1
+            return "key must be a string at line ${line} column ${col}"
+        }
+    }
+    let line: u64 = 1
+    let last_nl: u64 = 0
+    let k: u64 = 0
+    while k < i {
+        if text.byte(k) == 10u8 {
+            line = line + 1
+            last_nl = k + 1
+        }
+        k = k + 1
+    }
+    let col = i - last_nl + 1
+    "expected value at line ${line} column ${col}"
+}
+
+pub fn read_json_file(path: str, mut notes: Vec<str>) -> Option<J> needs { std.sys.Fs } {
+    let raw: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { e => .None }
+    if raw is .None { return .None }
+    let .Some(text) = raw else { return .None }
+    match parse(text) {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            notes.push("could not parse ${path}: ${json_error_message(text)}".clone())
+            .None
+        }
+    }
+}
+
+pub struct McpRegistrySnapshot {
+    pub scanned_at_ns: i64,
+    pub clients_scanned: Vec<str>,
+    pub servers: Vec<McpServerEntry>,
+    pub notes: Vec<str>,
+}
+
+pub fn build_mcp_snapshot(home: str, scanned_at_ns: i64) -> McpRegistrySnapshot needs { std.sys.Fs } {
+    let servers: Vec<McpServerEntry> = Vec.new<McpServerEntry>()
+    let clients: Vec<str> = Vec.new<str>()
+    let notes: Vec<str> = Vec.new<str>()
+
+    let claude_json = "${home}/.claude.json"
+    if path_exists(claude_json) {
+        let source = claude_json.clone()
+        match read_json_file(claude_json, mut notes) {
+            .Some(value) => {
+                parse_mcp_servers_object(value, "mcpServers", "claude_code", source, mut servers)
+                match field_of(value, "projects") {
+                    .Some(pv) => {
+                        match as_members(pv) {
+                            .Some(projects) => {
+                                let keys: Vec<str> = Vec.new<str>()
+                                loop (i: u64 = 0) {
+                                    if i >= projects.len() { break }
+                                    keys.push("${projects[i].key}")
+                                    continue(i + 1)
+                                }
+                                keys.sort_by(|a: str, b: str| -> Ordering { std.text.cmp(a, b) })
+                                loop (ki: u64 = 0) {
+                                    if ki >= keys.len() { break }
+                                    match field_of(value, "projects") {
+                                        .Some(pv2) => {
+                                            match field_of(pv2, keys[ki]) {
+                                                .Some(project) => {
+                                                    parse_mcp_servers_object(project, "mcpServers", "claude_code", source, mut servers)
+                                                }
+                                                .None => ()
+                                            }
+                                        }
+                                        .None => ()
+                                    }
+                                    continue(ki + 1)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        clients.push("claude_code".clone())
+    }
+
+    let claude_settings = "${home}/.claude/settings.json"
+    if path_exists(claude_settings) {
+        let source = claude_settings.clone()
+        match read_json_file(claude_settings, mut notes) {
+            .Some(value) => {
+                parse_mcp_servers_object(value, "mcpServers", "claude_code", source, mut servers)
+            }
+            .None => ()
+        }
+        if !clients.contains("claude_code") {
+            clients.push("claude_code".clone())
+        }
+    }
+
+    let codex_config = "${home}/.codex/config.toml"
+    if path_exists(codex_config) {
+        let source = codex_config.clone()
+        let raw: Option<str> = try { .Some(std.sys.Fs.read_text(codex_config)?) } catch { e => .None }
+        if raw is .Some(content) {
+            let parsed = parse_codex_mcp_servers(content)
+            loop (i: u64 = 0) {
+                if i >= parsed.len() { break }
+                let srv = clone_codex(parsed[i])
+                let has_command = srv.command is .Some(_)
+                let has_host = srv.host is .Some(_)
+                let transport: str = if has_command { "stdio".clone() }
+                    else if has_host { "http".clone() }
+                    else { "unknown".clone() }
+                servers.push(McpServerEntry {
+                    client: "codex".clone(),
+                    name: take_chars(srv.name, 128),
+                    transport: transport,
+                    command: srv.command,
+                    url_host: srv.host,
+                    source_path: "${source}",
+                    managed_by_switchboard: is_managed_name(srv.name),
+                })
+                continue(i + 1)
+            }
+        } else {
+            notes.push("could not read ${codex_config}: io error".clone())
+        }
+        clients.push("codex".clone())
+    }
+
+    let opencode_config = "${home}/.config/opencode/opencode.json"
+    if path_exists(opencode_config) {
+        let source = opencode_config.clone()
+        match read_json_file(opencode_config, mut notes) {
+            .Some(value) => {
+                parse_opencode(value, source, mut servers)
+            }
+            .None => ()
+        }
+        clients.push("opencode".clone())
+    }
+
+    // dedupe by (client, name), keeping first
+    let seen: Vec<(str, str)> = Vec.new<(str, str)>()
+    let deduped: Vec<McpServerEntry> = Vec.new<McpServerEntry>()
+    loop (i: u64 = 0) {
+        if i >= servers.len() { break }
+        let c = "${servers[i].client}"
+        let nm = "${servers[i].name}"
+        let dup: bool = loop (k: u64 = 0) {
+            if k >= seen.len() { break false }
+            if seen[k].0 == c && seen[k].1 == nm { break true }
+            continue(k + 1)
+        }
+        if !dup {
+            seen.push((c, nm))
+            deduped.push(clone_entry(servers[i]))
+        }
+        continue(i + 1)
+    }
+    deduped.sort_by(|a: McpServerEntry, b: McpServerEntry| -> Ordering {
+        let c = std.text.cmp(a.client, b.client)
+        if !matches(c, .Equal) { c } else { std.text.cmp(a.name, b.name) }
+    })
+    McpRegistrySnapshot {
+        scanned_at_ns: scanned_at_ns,
+        clients_scanned: clients,
+        servers: deduped,
+        notes: notes,
+    }
+}
+
+priv fn matches(o: Ordering, want: Ordering) -> bool {
+    match o {
+        .Equal => match want { .Equal => true, _ => false }
+        .Less => match want { .Less => true, _ => false }
+        .Greater => match want { .Greater => true, _ => false }
+    }
+}
+
+pub fn clone_entry(e: McpServerEntry) -> McpServerEntry {
+    McpServerEntry {
+        client: "${e.client}",
+        name: "${e.name}",
+        transport: "${e.transport}",
+        command: if e.command is .Some(c) { .Some("${c}") } else { .None },
+        url_host: if e.url_host is .Some(h) { .Some("${h}") } else { .None },
+        source_path: "${e.source_path}",
+        managed_by_switchboard: e.managed_by_switchboard,
+    }
+}
+
+pub fn entry_to_j(e: McpServerEntry) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("client", jstr(e.client)))
+    f.push(fld("name", jstr(e.name)))
+    f.push(fld("transport", jstr(e.transport)))
+    if e.command is .Some(c) {
+        f.push(fld("command", jstr(c)))
+    } else {
+        f.push(fld("command", .Null))
+    }
+    if e.url_host is .Some(h) {
+        f.push(fld("urlHost", jstr(h)))
+    } else {
+        f.push(fld("urlHost", .Null))
+    }
+    f.push(fld("sourcePath", jstr(e.source_path)))
+    f.push(fld("managedBySwitchboard", jbool(e.managed_by_switchboard)))
+    .Obj(f)
+}
+
+pub fn mcp_snapshot_json(s: McpRegistrySnapshot) -> str {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("scannedAt", jstr(rfc3339_utc_z(std.time.Timestamp { ns: s.scanned_at_ns }))))
+    let cs: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= s.clients_scanned.len() { break }
+        cs.push(jstr(s.clients_scanned[i]))
+        continue(i + 1)
+    }
+    f.push(fld("clientsScanned", .Arr(cs)))
+    let ss: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= s.servers.len() { break }
+        ss.push(entry_to_j(s.servers[i]))
+        continue(i + 1)
+    }
+    f.push(fld("servers", .Arr(ss)))
+    let ns: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= s.notes.len() { break }
+        ns.push(jstr(s.notes[i]))
+        continue(i + 1)
+    }
+    f.push(fld("notes", .Arr(ns)))
+    pretty(.Obj(f))
+}

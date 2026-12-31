@@ -1,0 +1,61 @@
+namespace switchboard
+
+// Deterministic JSON writing helpers matching serde_json's compact encoding.
+
+pub fn push_hex_lower(mut b: std.bytes.Bytes, v: u8) {
+    let hi = v / 16
+    let lo = v % 16
+    if hi < 10 { b.push_byte(48 + hi) } else { b.push_byte(87 + hi) }
+    if lo < 10 { b.push_byte(48 + lo) } else { b.push_byte(87 + lo) }
+}
+
+pub fn push_json_string(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34)
+    let i = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34 { b.push_str("\\\"") }
+        else if c == 92 { b.push_str("\\\\") }
+        else if c == 8 { b.push_str("\\b") }
+        else if c == 9 { b.push_str("\\t") }
+        else if c == 10 { b.push_str("\\n") }
+        else if c == 12 { b.push_str("\\f") }
+        else if c == 13 { b.push_str("\\r") }
+        else if c < 32 {
+            b.push_str("\\u00")
+            push_hex_lower(mut b, c)
+        } else {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    b.push_byte(34)
+}
+
+pub fn push_json_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64(v)
+}
+
+pub fn push_json_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v { b.push_str("true") } else { b.push_str("false") }
+}
+
+pub fn push_json_opt_string(mut b: std.bytes.Bytes, v: Option<str>) {
+    if v is .Some(s) {
+        push_json_string(mut b, s)
+    } else {
+        b.push_str("null")
+    }
+}
+
+pub fn push_json_opt_u64(mut b: std.bytes.Bytes, v: Option<u64>) {
+    if v is .Some(n) {
+        b.push_u64(n)
+    } else {
+        b.push_str("null")
+    }
+}
+
+pub fn must_str(b: std.bytes.Bytes) -> str {
+    std.bytes.to_str(b.view_of()) ?? ""
+}

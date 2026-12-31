@@ -1,0 +1,10 @@
+namespace switchboard
+
+@derive(Copy)
+pub enum Fault {
+    Malformed
+    UnsupportedField
+    UnsupportedEnumValue
+    ValidationFailed
+    Internal
+}

@@ -1,0 +1,268 @@
+namespace switchboard
+
+pub struct RepoMap {
+    pub available: bool,
+    pub generated_at: Option<str>,
+    pub age_hours_hundredths: Option<u64>,
+    pub freshness: str,
+    pub freshness_warning: Option<str>,
+    pub compact_context_path: str,
+    pub map_path: str,
+    pub graphify_nodes: u64,
+    pub graphify_links: u64,
+    pub madge_modules: u64,
+    pub dependency_cruiser_modules: u64,
+    pub cargo_dependencies: u64,
+    pub compact_context_estimated_tokens: u64,
+    pub estimated_tokens_avoided: u64,
+    pub token_savings_evidence: str,
+    pub tool_runs: ri_J,
+    pub summary: str,
+}
+
+pub fn hundredths_to_js(h: u64) -> str {
+    let whole = h / 100
+    let rem = h % 100
+    if rem == 0 { return "${whole}" }
+    if rem % 10 == 0 { return "${whole}.${rem / 10}" }
+    let tens = rem / 10
+    let ones = rem % 10
+    "${whole}.${tens}${ones}"
+}
+
+pub fn repo_map_context_at(repo_root: str, now_ms: i64) -> RepoMap needs { std.sys.Fs } {
+    let map_path = "${repo_root}/docs/repo-map/repo-map.json"
+    let compact_path = "${repo_root}/docs/repo-map/COMPACT_CONTEXT.md"
+    let empty_tools = ri_J.Obj(Vec.new<ri_JM>())
+    let parsed = repo_text(repo_root, "docs/repo-map/repo-map.json")
+    if parsed is .None {
+        return RepoMap {
+            available: false, generated_at: .None, age_hours_hundredths: .None,
+            freshness: "missing".clone(),
+            freshness_warning: .Some("Generate a Repo Map before relying on token-compressed packs.".clone()),
+            compact_context_path: compact_path, map_path: map_path,
+            graphify_nodes: 0, graphify_links: 0, madge_modules: 0, dependency_cruiser_modules: 0,
+            cargo_dependencies: 0, compact_context_estimated_tokens: 0, estimated_tokens_avoided: 0,
+            token_savings_evidence: "Repo Map artifacts missing; no compact context savings evidence.".clone(),
+            tool_runs: empty_tools, summary: "".clone(),
+        }
+    }
+    let map = match ri_parse_json(match parsed { .Some(x) => x, .None => "" }) {
+        .Some(v) => v,
+        .None => ri_J.Null,
+    }
+    if map is .Null {
+        return RepoMap {
+            available: false, generated_at: .None, age_hours_hundredths: .None,
+            freshness: "missing".clone(),
+            freshness_warning: .Some("Generate a Repo Map before relying on token-compressed packs.".clone()),
+            compact_context_path: compact_path, map_path: map_path,
+            graphify_nodes: 0, graphify_links: 0, madge_modules: 0, dependency_cruiser_modules: 0,
+            cargo_dependencies: 0, compact_context_estimated_tokens: 0, estimated_tokens_avoided: 0,
+            token_savings_evidence: "Repo Map artifacts missing; no compact context savings evidence.".clone(),
+            tool_runs: empty_tools, summary: "".clone(),
+        }
+    }
+    let compact = repo_text(repo_root, "docs/repo-map/COMPACT_CONTEXT.md") ?? ""
+    let gen_opt: Option<str> = match ri_j_field(map.clone(), "generatedAt") {
+        .Some(ri_J.Str(s)) => .Some(s.clone()),
+        _ => .None,
+    }
+    let age_val: Option<u64> = .None
+    if gen_opt is .Some(gs) {
+        let ts_opt: Option<i64> = try {
+            .Some(std.time.parse_rfc3339(gs)?.ns / 1000000)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if ts_opt is .Some(gen_ms) {
+            let diff = now_ms - gen_ms
+            if diff >= 0 {
+                let h100 = (diff * 200 + 3600000) / 7200000
+                age_val = .Some(h100.to_u64())
+            } else {
+                age_val = .Some(0u64)
+            }
+        }
+    }
+    let freshness: str = if age_val is .None { "unknown".clone() }
+        else {
+            let a = match age_val { .Some(x) => x, .None => 0 }
+            if a <= 2400 { "fresh".clone() } else if a <= 16800 { "stale".clone() } else { "expired".clone() }
+        }
+    let warning: Option<str> = if freshness == "fresh" { .None }
+        else if freshness == "unknown" { .Some("Repo Map generation time is missing; regenerate before relying on token-compressed packs.".clone()) }
+        else {
+            let a = match age_val { .Some(x) => x, .None => 0 }
+            .Some("Repo Map is ${hundredths_to_js(a)} hours old; regenerate before release or large refactors.")
+        }
+    let tools = ri_j_field(map.clone(), "tools")
+    let graphify_nodes = num_field(opt_jfield(tools, "graphify"), "nodeCount")
+    let graphify_links = num_field(opt_jfield(tools, "graphify"), "linkCount")
+    let madge_modules = num_field(opt_jfield(tools, "madge"), "moduleCount")
+    let dependency_cruiser_modules = num_field(opt_jfield(tools, "dependencyCruiser"), "moduleCount")
+    let cargo_dependencies = num_field(opt_jfield(tools, "cargoMetadata"), "dependencyCount")
+    let ts = ri_j_field(map.clone(), "tokenSavings")
+    let compact_bytes = compact.len()
+    let default_tokens = ri_estimate_tokens(compact_bytes)
+    let compact_tokens = num_or(opt_jfield(ts, "compactContextEstimatedTokens"), default_tokens)
+    let avoided = num_or(opt_jfield(ts, "estimatedTokensAvoided"), 0)
+    let evidence = str_or(opt_jfield(ts, "method"), "Repo Map estimated savings unavailable.")
+    let tool_runs: ri_J = match ri_j_field(map, "toolRuns") {
+        .Some(v) => v.clone(),
+        .None => ri_J.Obj(Vec.new<ri_JM>()),
+    }
+    let summary = summary_excerpt(compact)
+    RepoMap {
+        available: true,
+        generated_at: gen_opt,
+        age_hours_hundredths: age_val,
+        freshness: freshness,
+        freshness_warning: warning,
+        compact_context_path: compact_path,
+        map_path: map_path,
+        graphify_nodes: graphify_nodes,
+        graphify_links: graphify_links,
+        madge_modules: madge_modules,
+        dependency_cruiser_modules: dependency_cruiser_modules,
+        cargo_dependencies: cargo_dependencies,
+        compact_context_estimated_tokens: compact_tokens,
+        estimated_tokens_avoided: avoided,
+        token_savings_evidence: evidence,
+        tool_runs: tool_runs,
+        summary: summary,
+    }
+}
+
+pub fn unavailable_repo_map(compact_path: str, map_path: str) -> RepoMap {
+    RepoMap {
+        available: false, generated_at: .None, age_hours_hundredths: .None,
+        freshness: "missing".clone(),
+        freshness_warning: .Some("Generate a Repo Map before relying on token-compressed packs.".clone()),
+        compact_context_path: compact_path.clone(), map_path: map_path.clone(),
+        graphify_nodes: 0, graphify_links: 0, madge_modules: 0, dependency_cruiser_modules: 0,
+        cargo_dependencies: 0, compact_context_estimated_tokens: 0, estimated_tokens_avoided: 0,
+        token_savings_evidence: "Repo Map artifacts missing; no compact context savings evidence.".clone(),
+        tool_runs: ri_J.Obj(Vec.new<ri_JM>()), summary: "".clone(),
+    }
+}
+
+pub fn field_child(v: Option<ri_J>, key: str) -> Option<ri_J> {
+    if v is .Some(obj) {
+        return ri_j_field(obj.clone(), key)
+    }
+    .None
+}
+
+pub fn opt_jfield(v: Option<ri_J>, key: str) -> Option<ri_J> {
+    field_child(v, key)
+}
+
+pub fn num_field(v: Option<ri_J>, key: str) -> u64 {
+    if field_child(v, key) is .Some(x) {
+        return ri_j_as_u64(x) ?? 0
+    }
+    0
+}
+
+pub fn num_or(v: Option<ri_J>, fallback: u64) -> u64 {
+    if v is .Some(x) {
+        return ri_j_as_u64(x) ?? fallback
+    }
+    fallback
+}
+
+pub fn str_or(v: Option<ri_J>, fallback: str) -> str {
+    if v is .Some(x) {
+        if x is .Str(s) { return s.clone() }
+    }
+    fallback.clone()
+}
+
+pub fn summary_excerpt(compact: str) -> str {
+    let parts = split_char(compact, 10u8)
+    let out = std.bytes.Bytes.new()
+    let n = if parts.len() < 18 { parts.len() } else { 18 }
+    let i: u64 = 0
+    while i < n {
+        if i > 0 { out.push_byte(10u8) }
+        out.push_str(parts[i])
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+pub fn read_repo_map_context(repo_root: str) -> RepoMap needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1000000
+    repo_map_context_at(repo_root, now_ms)
+}
+
+pub fn format_repo_map_context_markdown(repo_root: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let c = read_repo_map_context(repo_root)
+    if !c.available { return "" }
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("## Repo Map Compact Context".clone())
+    lines.push("- Compact context: ${c.compact_context_path}")
+    lines.push("- Structured map: ${c.map_path}")
+    let gen = match c.generated_at { .Some(g) => g.clone(), .None => "unknown".clone() }
+    lines.push("- Generated: ${gen}")
+    lines.push("- Graphify: ${fmt_commas(c.graphify_nodes)} nodes, ${fmt_commas(c.graphify_links)} links")
+    lines.push("- Madge modules: ${fmt_commas(c.madge_modules)}")
+    lines.push("- dependency-cruiser modules: ${fmt_commas(c.dependency_cruiser_modules)}")
+    lines.push("- Cargo direct dependencies: ${fmt_commas(c.cargo_dependencies)}")
+    lines.push("- Estimated compact-context tokens: ${fmt_commas(c.compact_context_estimated_tokens)}")
+    lines.push("- Estimated tokens avoided: ${fmt_commas(c.estimated_tokens_avoided)}")
+    if c.summary.len() > 0 {
+        lines.push("")
+        lines.push("### Compact Context Excerpt".clone())
+        lines.push(c.summary.clone())
+    }
+    join_strs(lines.view_of(), "\n")
+}
+
+pub fn repo_map_json(c: RepoMap) -> ri_J {
+    let tool_runs = c.tool_runs.clone()
+    if !c.available {
+        return ri_J.Obj(vec_jm([
+            ("available", ri_J.Bool(false)),
+            ("generatedAt", ri_J.Null),
+            ("compactContextPath", ri_J.Str(c.compact_context_path.clone())),
+            ("mapPath", ri_J.Str(c.map_path.clone())),
+            ("graphifyNodes", ri_J.Num("0".clone())),
+            ("graphifyLinks", ri_J.Num("0".clone())),
+            ("madgeModules", ri_J.Num("0".clone())),
+            ("dependencyCruiserModules", ri_J.Num("0".clone())),
+            ("cargoDependencies", ri_J.Num("0".clone())),
+            ("compactContextEstimatedTokens", ri_J.Num("0".clone())),
+            ("estimatedTokensAvoided", ri_J.Num("0".clone())),
+            ("tokenSavingsEvidence", ri_J.Str(c.token_savings_evidence.clone())),
+            ("ageHours", ri_J.Null),
+            ("freshness", ri_J.Str(c.freshness.clone())),
+            ("freshnessWarning", ri_J.Str(match c.freshness_warning { .Some(w) => w.clone(), .None => "".clone() })),
+            ("toolRuns", tool_runs),
+            ("summary", ri_J.Str(c.summary.clone())),
+        ]))
+    }
+    let gen_j: ri_J = match c.generated_at { .Some(g) => ri_J.Str(g.clone()), .None => ri_J.Null }
+    let age_j: ri_J = match c.age_hours_hundredths { .Some(a) => ri_J.Num(hundredths_to_js(a)), .None => ri_J.Null }
+    let warn_j: ri_J = match c.freshness_warning { .Some(w) => ri_J.Str(w.clone()), .None => ri_J.Null }
+    ri_J.Obj(vec_jm([
+        ("available", ri_J.Bool(true)),
+        ("generatedAt", gen_j),
+        ("ageHours", age_j),
+        ("freshness", ri_J.Str(c.freshness.clone())),
+        ("freshnessWarning", warn_j),
+        ("compactContextPath", ri_J.Str(c.compact_context_path.clone())),
+        ("mapPath", ri_J.Str(c.map_path.clone())),
+        ("graphifyNodes", ri_J.Num("${c.graphify_nodes}")),
+        ("graphifyLinks", ri_J.Num("${c.graphify_links}")),
+        ("madgeModules", ri_J.Num("${c.madge_modules}")),
+        ("dependencyCruiserModules", ri_J.Num("${c.dependency_cruiser_modules}")),
+        ("cargoDependencies", ri_J.Num("${c.cargo_dependencies}")),
+        ("compactContextEstimatedTokens", ri_J.Num("${c.compact_context_estimated_tokens}")),
+        ("estimatedTokensAvoided", ri_J.Num("${c.estimated_tokens_avoided}")),
+        ("tokenSavingsEvidence", ri_J.Str(c.token_savings_evidence.clone())),
+        ("toolRuns", tool_runs),
+        ("summary", ri_J.Str(c.summary.clone())),
+    ]))
+}

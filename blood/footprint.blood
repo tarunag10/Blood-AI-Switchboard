@@ -1,0 +1,442 @@
+namespace switchboard
+
+// Managed footprint report and uninstall dry-run (port of client_footprint.rs
+// for the Linux target layout).
+
+pub struct PathsCtx {
+    pub home: str,
+    pub data_home: str,
+    pub config_home: str,
+    pub cache_home: str,
+    pub app_dir: str,
+    pub now_ns: i64,
+}
+
+pub struct SidecarSpec {
+    pub id: str,
+    pub name: str,
+}
+
+pub const SHELL_FILES_6: [str; 6] = [".zprofile", ".zshrc", ".bash_profile", ".bash_login", ".profile", ".bashrc"]
+
+pub fn sidecar_specs() -> Vec<SidecarSpec> {
+    let v: Vec<SidecarSpec> = Vec.new<SidecarSpec>()
+    v.push(SidecarSpec { id: "gemini_cli".clone(), name: "Gemini CLI".clone() })
+    v.push(SidecarSpec { id: "opencode".clone(), name: "OpenCode".clone() })
+    v.push(SidecarSpec { id: "cursor".clone(), name: "Cursor".clone() })
+    v.push(SidecarSpec { id: "grok_cli".clone(), name: "Grok / xAI CLI".clone() })
+    v.push(SidecarSpec { id: "aider".clone(), name: "Aider".clone() })
+    v.push(SidecarSpec { id: "continue".clone(), name: "Continue".clone() })
+    v.push(SidecarSpec { id: "goose".clone(), name: "Goose".clone() })
+    v.push(SidecarSpec { id: "qwen_code".clone(), name: "Qwen Code".clone() })
+    v.push(SidecarSpec { id: "amazon_q".clone(), name: "Amazon Q Developer CLI".clone() })
+    v.push(SidecarSpec { id: "windsurf".clone(), name: "Windsurf".clone() })
+    v.push(SidecarSpec { id: "zed_ai".clone(), name: "Zed AI".clone() })
+    v
+}
+
+// Linux config_dir parts per sidecar id (macOS Library/Application Support
+// entries map to ~/.config/<App>).
+pub fn sidecar_dir(id: str) -> str {
+    if id == "gemini_cli" { "/.gemini" }
+    else if id == "opencode" { "/.config/opencode" }
+    else if id == "cursor" { "/.config/Cursor" }
+    else if id == "grok_cli" { "/.config/xai" }
+    else if id == "aider" { "/.config/aider" }
+    else if id == "continue" { "/.continue" }
+    else if id == "goose" { "/.config/goose" }
+    else if id == "qwen_code" { "/.qwen" }
+    else if id == "amazon_q" { "/.aws/amazonq" }
+    else if id == "windsurf" { "/.config/Windsurf" }
+    else { "/.config/zed" }
+}
+
+pub fn str_list(items: Vec<str>) -> Vec<J> {
+    let out: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        out.push(jstr(items[i]))
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn empty_strs() -> Vec<str> {
+    Vec.new<str>()
+}
+
+priv fn one_str(s: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(s.clone())
+    v
+}
+
+priv fn strings_n(pairs: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= pairs.len() { break }
+        v.push("${pairs[i]}")
+        continue(i + 1)
+    }
+    v
+}
+
+priv fn footprint_item(
+    id: str,
+    category: str,
+    path: str,
+    exists: bool,
+    managed: bool,
+    action: str,
+    reversible: bool,
+    backup: Vec<str>,
+    notes: Vec<str>,
+) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("id", jstr(id)))
+    f.push(fld("category", jstr(category)))
+    f.push(fld("path", jstr(path)))
+    f.push(fld("exists", jbool(exists)))
+    f.push(fld("managed", jbool(managed)))
+    f.push(fld("action", jstr(action)))
+    f.push(fld("reversible", jbool(reversible)))
+    f.push(fld("backupPaths", .Arr(str_list(backup))))
+    f.push(fld("notes", .Arr(str_list(notes))))
+    .Obj(f)
+}
+
+pub fn build_footprint_json(ctx: PathsCtx) -> str needs { std.sys.Fs } {
+    let items: Vec<J> = Vec.new<J>()
+    let app_dir = ctx.app_dir.clone()
+    let legacy_dir = joinp(ctx.data_home, "Headroom")
+    items.push(footprint_item(
+        "app-storage",
+        "storage",
+        app_dir.clone(),
+        path_exists(app_dir),
+        true,
+        "Primary app support storage for runtimes, receipts, logs, backups, and indexes.",
+        true,
+        empty_strs(),
+        one_str("Contains local state, not secrets values in this report."),
+    ))
+    items.push(footprint_item(
+        "legacy-storage",
+        "storage",
+        legacy_dir.clone(),
+        path_exists(legacy_dir),
+        true,
+        "Preserved legacy Headroom storage copied forward during migration.",
+        true,
+        empty_strs(),
+        one_str("Left intact for compatibility; not deleted by migration."),
+    ))
+    let claude_settings = joinp(joinp(ctx.home, ".claude"), "settings.json")
+    items.push(footprint_item(
+        "claude-settings",
+        "client_config",
+        claude_settings.clone(),
+        path_exists(claude_settings),
+        false,
+        "Claude Code settings may contain managed env and hook references.",
+        true,
+        one_str("*.headroom-backup-* next to edited config"),
+        one_str("Report does not read or include setting values."),
+    ))
+    let rtk_hook = joinp(joinp(joinp(ctx.home, ".claude"), "hooks"), "headroom-rtk-rewrite.sh")
+    items.push(footprint_item(
+        "claude-rtk-hook",
+        "client_config",
+        rtk_hook.clone(),
+        path_exists(rtk_hook),
+        true,
+        "Managed Claude Code RTK PreToolUse hook.",
+        true,
+        one_str("*.headroom-backup-* next to edited hook"),
+        empty_strs(),
+    ))
+    let markitdown_hook = joinp(joinp(joinp(ctx.home, ".claude"), "hooks"), "headroom-markitdown-read.sh")
+    items.push(footprint_item(
+        "claude-markitdown-hook",
+        "client_config",
+        markitdown_hook.clone(),
+        path_exists(markitdown_hook),
+        true,
+        "Managed Claude Code MarkItDown PreToolUse hook.",
+        true,
+        one_str("*.headroom-backup-* next to edited hook"),
+        empty_strs(),
+    ))
+    let codex_config = joinp(joinp(ctx.home, ".codex"), "config.toml")
+    items.push(footprint_item(
+        "codex-config",
+        "client_config",
+        codex_config.clone(),
+        path_exists(codex_config),
+        false,
+        "Codex config may contain managed provider and routing blocks.",
+        true,
+        one_str("*.headroom-backup-* next to edited config"),
+        one_str("Report does not read or include provider values."),
+    ))
+    loop (i: u64 = 0) {
+        if i >= 6 { break }
+        let sh = SHELL_FILES_6[i]
+        let p = joinp(ctx.home, sh)
+        items.push(footprint_item(
+            "shell-${sh}",
+            "shell_profile",
+            p.clone(),
+            path_exists(p),
+            false,
+            "Shell profile may contain Switchboard-managed routing or RTK blocks.",
+            true,
+            one_str("*.headroom-backup-* next to edited shell profile"),
+            empty_strs(),
+        ))
+        continue(i + 1)
+    }
+    let specs = sidecar_specs()
+    loop (i: u64 = 0) {
+        if i >= specs.len() { break }
+        let spec = specs[i]
+        let dir = "${ctx.home}${sidecar_dir(spec.id)}"
+        let p = joinp(dir, "ai-switchboard-routing.md")
+        items.push(footprint_item(
+            "${spec.id}-sidecar",
+            "connector_sidecar",
+            p.clone(),
+            path_exists(p),
+            true,
+            "Managed ${spec.name} routing-intent sidecar.",
+            true,
+            one_str("*.headroom-backup-* next to edited sidecar"),
+            one_str("Sidecar contains no account secrets by design."),
+        ))
+        continue(i + 1)
+    }
+    let log_dir = joinp(ctx.data_home, "headroom")
+    let log_path = joinp(log_dir, "mac-ai-switchboard.log")
+    items.push(footprint_item(
+        "app-log",
+        "logs",
+        log_path.clone(),
+        path_exists(log_path),
+        true,
+        "Desktop app log file.",
+        true,
+        empty_strs(),
+        one_str("Logs may include local paths; copy report excludes log contents."),
+    ))
+    let memory_db = joinp(ctx.app_dir, "memory.db")
+    items.push(footprint_item(
+        "memory-db",
+        "local_database",
+        memory_db.clone(),
+        path_exists(memory_db),
+        true,
+        "Local memory database.",
+        true,
+        empty_strs(),
+        one_str("Database contents are not included in this report."),
+    ))
+    let launch = joinp(joinp(ctx.config_home, "autostart"), "ai-switchboard.desktop")
+    items.push(footprint_item(
+        "launch-agent",
+        "launch_agent",
+        launch.clone(),
+        path_exists(launch),
+        false,
+        "Launch at login entry if enabled (LaunchAgent plist on macOS, XDG autostart entry on Linux).",
+        true,
+        empty_strs(),
+        empty_strs(),
+    ))
+    let kc1 = "mac-ai-switchboard"
+    let kc2 = "headroom-desktop"
+    let kc3 = "headroom"
+    let kcs: Vec<str> = Vec.new<str>()
+    kcs.push(kc1)
+    kcs.push(kc2)
+    kcs.push(kc3)
+    loop (i: u64 = 0) {
+        if i >= kcs.len() { break }
+        let svc = kcs[i]
+        items.push(footprint_item(
+            "keychain-${svc}",
+            "keychain",
+            "Keychain service: ${svc}",
+            false,
+            true,
+            "May store app/session secrets under this service name; values are never reported.",
+            true,
+            empty_strs(),
+            one_str("Existence is not probed to avoid touching secret material."),
+        ))
+        continue(i + 1)
+    }
+    let root: Vec<JField> = Vec.new<JField>()
+    root.push(fld("generatedAt", jstr(rfc3339_utc_z(std.time.Timestamp { ns: ctx.now_ns }))))
+    root.push(fld("items", .Arr(items)))
+    pretty(.Obj(root))
+}
+
+// ---------- uninstall dry-run ----------
+
+struct TargetSpec {
+    id: str,
+    category: str,
+    path: str,
+    action: str,
+    requires_confirmation: bool,
+    notes: Vec<str>,
+}
+
+priv fn push_target(
+    mut targets: Vec<TargetSpec>,
+    id: str,
+    category: str,
+    path: str,
+    action: str,
+    requires_confirmation: bool,
+    notes: Vec<str>,
+) {
+    targets.push(TargetSpec {
+        id: id.clone(),
+        category: category.clone(),
+        path: path.clone(),
+        action: action.clone(),
+        requires_confirmation: requires_confirmation,
+        notes: strings_n(notes),
+    })
+}
+
+priv fn uninstall_target_to_j(t: TargetSpec) -> J needs { std.sys.Fs } {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("id", jstr(t.id)))
+    f.push(fld("category", jstr(t.category)))
+    f.push(fld("path", jstr(t.path)))
+    f.push(fld("exists", jbool(path_exists(t.path))))
+    f.push(fld("managed", jbool(true)))
+    f.push(fld("action", jstr(t.action)))
+    f.push(fld("requiresConfirmation", jbool(t.requires_confirmation)))
+    f.push(fld("notes", .Arr(str_list(t.notes))))
+    .Obj(f)
+}
+
+pub fn build_uninstall_json(ctx: PathsCtx) -> str needs { std.sys.Fs } {
+    let targets: Vec<TargetSpec> = Vec.new<TargetSpec>()
+    let claude_dir = joinp(ctx.home, ".claude")
+    let s1 = joinp(claude_dir, "settings.json")
+    let s2 = joinp(claude_dir, "settings.local.json")
+    push_target(mut targets, "claude-settings-hooks", "client-config", s1, "Strip managed Claude Code hook entries and routing keys only.", false, one_str("User-owned Claude settings remain in place."))
+    push_target(mut targets, "claude-settings-hooks", "client-config", s2, "Strip managed Claude Code hook entries and routing keys only.", false, one_str("User-owned Claude settings remain in place."))
+    let codex_config = joinp(joinp(ctx.home, ".codex"), "config.toml")
+    push_target(mut targets, "codex-config", "client-config", codex_config, "Remove managed Codex provider/routing blocks only.", false, one_str("User-owned Codex config remains in place."))
+    let grok_config = joinp(joinp(ctx.home, ".grok"), "config.toml")
+    push_target(mut targets, "grok-config", "client-config", grok_config, "Remove only the Switchboard-managed Grok endpoint block; preserve user-owned Grok settings and credentials.", false, one_str("XAI_API_KEY, auth.json, account state, and model selection are never read or deleted."))
+    let agents = joinp(joinp(ctx.home, ".codex"), "AGENTS.md")
+    push_target(mut targets, "codex-agents-rules", "client-config", agents, "Remove managed RTK/Caveman instruction blocks only.", false, one_str("ai-switchboard:, mac-ai-switchboard:, and headroom: marker blocks are recognized."))
+    loop (i: u64 = 0) {
+        if i >= 6 { break }
+        let sh = SHELL_FILES_6[i]
+        let p = joinp(ctx.home, sh)
+        push_target(mut targets, "shell-routing-blocks", "shell-profile", p, "Remove managed shell export blocks only.", false, one_str("Unmanaged shell profile content is preserved."))
+        continue(i + 1)
+    }
+    let hooks = joinp(claude_dir, "hooks")
+    push_target(mut targets, "rtk-hook", "managed-hook", joinp(hooks, "headroom-rtk-rewrite.sh"), "Delete the managed RTK hook script.", false, empty_strs())
+    push_target(mut targets, "markitdown-hook", "managed-hook", joinp(hooks, "headroom-markitdown-read.sh"), "Delete the managed MarkItDown hook script.", false, empty_strs())
+    push_target(mut targets, "app-support-current", "app-storage", ctx.app_dir.clone(), "Delete AI Switchboard app support storage after explicit uninstall confirmation.", true, one_str("Contains local runtime state, logs, memory DB, and Repo Intelligence cache."))
+    push_target(mut targets, "app-support-legacy", "app-storage", joinp(ctx.data_home, "Headroom"), "Delete legacy Headroom app support storage after explicit uninstall confirmation.", true, one_str("Migration keeps this folder intact until uninstall."))
+    push_target(mut targets, "dot-headroom-runtime", "runtime", joinp(ctx.home, ".headroom"), "Delete managed local runtime files.", true, empty_strs())
+
+    // Linux platform targets: credential labels
+    push_target(mut targets, "keychain", "credential-store", "keychain://com.tarunagarwal.mac-ai-switchboard.account/session-token", "Delete known app-owned keyring entries.", false, one_str("Secret values are never read or exported."))
+    push_target(mut targets, "keychain", "credential-store", "keychain://com.tarunagarwal.mac-ai-switchboard.device/machine-id-digest", "Delete known app-owned keyring entries.", false, one_str("Secret values are never read or exported."))
+    let autostart = joinp(ctx.config_home, "autostart")
+    let state_paths: Vec<str> = Vec.new<str>()
+    state_paths.push(joinp(autostart, "ai-switchboard.desktop"))
+    state_paths.push(joinp(autostart, "AI Switchboard.desktop"))
+    state_paths.push(joinp(ctx.data_home, "com.tarunagarwal.mac-ai-switchboard"))
+    state_paths.push(joinp(ctx.cache_home, "com.tarunagarwal.mac-ai-switchboard"))
+    state_paths.push(joinp(ctx.data_home, "headroom"))
+    loop (i: u64 = 0) {
+        if i >= state_paths.len() { break }
+        let p = state_paths[i]
+        let is_log = i == 4
+        let id = if is_log { "logs".clone() } else { "app-state".clone() }
+        push_target(mut targets, id, "linux-app-data", p, "Delete managed XDG app state (autostart entry, WebKitGTK data/cache, logs).", false, one_str("Managed runtime storage is removed by its own uninstall target."))
+        continue(i + 1)
+    }
+
+    // managed backup wildcard siblings
+    let backup_bases: Vec<str> = Vec.new<str>()
+    backup_bases.push(s1)
+    backup_bases.push(s2)
+    backup_bases.push(joinp(hooks, "headroom-rtk-rewrite.sh"))
+    backup_bases.push(joinp(hooks, "headroom-markitdown-read.sh"))
+    backup_bases.push(joinp(joinp(ctx.home, ".codex"), "config.toml"))
+    backup_bases.push(joinp(joinp(ctx.home, ".grok"), "config.toml"))
+    backup_bases.push(joinp(joinp(joinp(ctx.home, ".config"), "Code"), "User/settings.json"))
+    loop (i: u64 = 0) {
+        if i >= 6 { break }
+        backup_bases.push(joinp(ctx.home, SHELL_FILES_6[i]))
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= backup_bases.len() { break }
+        let base = backup_bases[i]
+        let parent = parent_of(base)
+        let fname = base_name(base)
+        push_target(mut targets, "managed-backups", "backup", "${parent}/${fname}.headroom-backup-*", "Delete managed backup siblings created by Switchboard/Headroom.", false, one_str("Only matching backup file names are removed."))
+        push_target(mut targets, "managed-backups", "backup", "${parent}/${fname}.nommer-backup-*", "Delete managed backup siblings created by Switchboard/Headroom.", false, one_str("Only matching backup file names are removed."))
+        continue(i + 1)
+    }
+
+    let tarr: Vec<J> = Vec.new<J>()
+    let removed: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        tarr.push(uninstall_target_to_j(targets[i]))
+        removed.push("${targets[i].path}")
+        continue(i + 1)
+    }
+    let preserved: Vec<str> = Vec.new<str>()
+    preserved.push("User repositories and source files are never deleted.")
+    preserved.push("Provider credentials, AWS credentials, SSO cache, and user profiles are not modified.")
+    preserved.push("Unmanaged shell/profile content outside Switchboard marker blocks is preserved.")
+    preserved.push("Legacy Headroom storage is preserved during migration, but removed during explicit uninstall.")
+
+    let root: Vec<JField> = Vec.new<JField>()
+    root.push(fld("generatedAt", jstr(rfc3339_utc_z(std.time.Timestamp { ns: ctx.now_ns }))))
+    root.push(fld("targets", .Arr(tarr)))
+    root.push(fld("removedOnUninstall", .Arr(str_list(removed))))
+    root.push(fld("preserved", .Arr(str_list(preserved))))
+    pretty(.Obj(root))
+}
+
+priv fn parent_of(p: str) -> str {
+    let n = p.len()
+    let idx: i64 = loop (i: u64 = n) {
+        if i == 0 { break -1i64 }
+        if p.byte(i - 1) == 47u8 { break (i - 1).to_i64() }
+        continue(i - 1)
+    }
+    if idx < 0 { return "".clone() }
+    let d = idx.to_u64()
+    if d == 0 { return "/".clone() }
+    p[0..d].clone()
+}
+
+priv fn base_name(p: str) -> str {
+    let n = p.len()
+    let idx: i64 = loop (i: u64 = n) {
+        if i == 0 { break -1i64 }
+        if p.byte(i - 1) == 47u8 { break (i - 1).to_i64() }
+        continue(i - 1)
+    }
+    if idx < 0 { return p.clone() }
+    let d = idx.to_u64()
+    p[d + 1..n].clone()
+}

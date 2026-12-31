@@ -1,0 +1,175 @@
+namespace switchboard
+
+pub fn top_directory(file_path: str) -> str {
+    let parts = split_char(file_path, 47u8)
+    if parts.len() > 1 && parts[1].len() > 0 { parts[0].clone() } else { ".".clone() }
+}
+
+pub fn summarize_nodes(files: [FileSig], included: [u64], by_dir: bool, limit: u64) -> Vec<GraphNode> {
+    let nodes: Vec<GraphNode> = Vec.new<GraphNode>()
+    let i: u64 = 0
+    while i < included.len() {
+        let file = files[included[i]]
+        let skip = false
+        let label = ""
+        if by_dir {
+            label = top_directory(file.path)
+        } else {
+            if file.language == "Unknown" { skip = true }
+            label = file.language.clone()
+        }
+        if !skip {
+            let found: i64 = -1i64
+            let k: u64 = 0
+            while k < nodes.len() {
+                if nodes[k].label == label { found = k.to_i64() }
+                k = k + 1
+            }
+            if found >= 0 {
+                let n = found.to_u64()
+                nodes[n].count = nodes[n].count + 1
+                nodes[n].estimated_tokens = nodes[n].estimated_tokens + file.estimated_tokens
+                if nodes[n].examples.len() < 4 { nodes[n].examples.push(file.path.clone()) }
+            } else {
+                let ex: Vec<str> = Vec.new<str>()
+                ex.push(file.path.clone())
+                nodes.push(GraphNode {
+                    label: label.clone(), count: 1, estimated_tokens: file.estimated_tokens, examples: ex,
+                })
+            }
+        }
+        i = i + 1
+    }
+    nodes.sort_by(|a: GraphNode, b: GraphNode| -> Ordering {
+        if b.count > a.count { .Greater }
+        else if b.count < a.count { .Less }
+        else if b.estimated_tokens > a.estimated_tokens { .Greater }
+        else if b.estimated_tokens < a.estimated_tokens { .Less }
+        else {
+            let c = collate_cmp(a.label, b.label)
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
+    })
+    let out: Vec<GraphNode> = Vec.new<GraphNode>()
+    let lim = if nodes.len() < limit { nodes.len() } else { limit }
+    let j: u64 = 0
+    while j < lim {
+        out.push(move nodes[j].clone())
+        j = j + 1
+    }
+    out
+}
+
+pub fn build_reverse_dependency_hubs(files: [FileSig], included: [u64], edges: [Edge]) -> Vec<RevHub> {
+    let hubs: Vec<RevHub> = Vec.new<RevHub>()
+    let ei: u64 = 0
+    while ei < edges.len() {
+        let edge = edges[ei]
+        let found: i64 = -1i64
+        let k: u64 = 0
+        while k < hubs.len() {
+            if hubs[k].label == edge.to { found = k.to_i64() }
+            k = k + 1
+        }
+        // estimatedTokens of target if it is an included file
+        let target_tokens: u64 = 0
+        let fi: u64 = 0
+        while fi < included.len() {
+            if files[included[fi]].path == edge.to { target_tokens = files[included[fi]].estimated_tokens }
+            fi = fi + 1
+        }
+        if found >= 0 {
+            let n = found.to_u64()
+            hubs[n].count = hubs[n].count + 1
+            if hubs[n].examples.len() < 4 { hubs[n].examples.push(edge.from.clone()) }
+        } else {
+            let ex: Vec<str> = Vec.new<str>()
+            ex.push(edge.from.clone())
+            hubs.push(RevHub { label: edge.to.clone(), count: 1, estimated_tokens: target_tokens, examples: ex })
+        }
+        ei = ei + 1
+    }
+    hubs.sort_by(|a: RevHub, b: RevHub| -> Ordering {
+        if b.count > a.count { .Greater }
+        else if b.count < a.count { .Less }
+        else if b.estimated_tokens > a.estimated_tokens { .Greater }
+        else if b.estimated_tokens < a.estimated_tokens { .Less }
+        else {
+            let c = collate_cmp(a.label, b.label)
+            if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+        }
+    })
+    let out: Vec<RevHub> = Vec.new<RevHub>()
+    let lim = if hubs.len() < 12 { hubs.len() } else { 12 }
+    let j: u64 = 0
+    while j < lim {
+        out.push(move hubs[j].clone())
+        j = j + 1
+    }
+    out
+}
+
+pub fn build_test_relationships(edges: [Edge]) -> Vec<TestRel> {
+    let out: Vec<TestRel> = Vec.new<TestRel>()
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges[i].kind == "test_to_source" && out.len() < 12 {
+            out.push(TestRel {
+                test_path: edges[i].from.clone(),
+                source_path: edges[i].to.clone(),
+                reason: edges[i].reason.clone(),
+            })
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn build_graph_summary(repo_root: str, files: [FileSig], included: [u64]) -> Graph needs { std.sys.Fs } {
+    let by_path = build_by_path(files, included)
+    let import_edges: Vec<Edge> = Vec.new<Edge>()
+    append_edges(mut import_edges, move build_graph_edges(files, included, by_path))
+    append_edges(mut import_edges, move build_import_reference_edges(repo_root, files, included, by_path))
+    append_edges(mut import_edges, move build_package_dependency_edges(repo_root, files, included))
+    append_edges(mut import_edges, move build_package_script_edges(repo_root, files, included, by_path))
+    let symbols = build_repo_symbols(repo_root, files, included)
+    let symbol_edges: Vec<Edge> = Vec.new<Edge>()
+    append_edges(mut symbol_edges, move build_symbol_edges(repo_root, files, included, symbols.view_of()))
+    append_edges(mut symbol_edges, move build_call_reference_edges(repo_root, files, included, symbols.view_of()))
+    append_edges(mut symbol_edges, move build_semantic_call_reference_edges(repo_root, files, included, symbols.view_of(), by_path))
+
+    let top_dirs = summarize_nodes(files, included, true, 6)
+    let top_langs = summarize_nodes(files, included, false, 6)
+
+    let entrypoints: Vec<u64> = Vec.new<u64>()
+    let likely_tests: Vec<u64> = Vec.new<u64>()
+    let config_hubs: Vec<u64> = Vec.new<u64>()
+    let dependency_hubs: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0
+    while i < included.len() {
+        let idx = included[i]
+        let file = files[idx]
+        if (file.role == "source" || file.role == "config") && is_likely_entrypoint(file) && entrypoints.len() < 12 {
+            entrypoints.push(idx)
+        }
+        if file.role == "test" && likely_tests.len() < 12 { likely_tests.push(idx) }
+        if file.role == "config" && config_hubs.len() < 12 { config_hubs.push(idx) }
+        if is_dependency_hub(file) && dependency_hubs.len() < 12 { dependency_hubs.push(idx) }
+        i = i + 1
+    }
+    let test_rels = build_test_relationships(import_edges.view_of())
+    let reverse_hubs = build_reverse_dependency_hubs(files, included, import_edges.view_of())
+    Graph {
+        top_directories: top_dirs,
+        top_languages: top_langs,
+        entrypoints: entrypoints,
+        likely_tests: likely_tests,
+        test_relationships: test_rels,
+        config_hubs: config_hubs,
+        dependency_hubs: dependency_hubs,
+        import_edges: import_edges,
+        reverse_hubs: reverse_hubs,
+        symbols: symbols,
+        symbol_edges: symbol_edges,
+    }
+}

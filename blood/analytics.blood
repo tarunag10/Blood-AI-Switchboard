@@ -1,0 +1,659 @@
+namespace switchboard
+
+// Normalized analytics events, savings ledger exports, usage alert settings
+// and rolling 5-hour usage blocks (port of analytics_store.rs,
+// analytics_models.rs, usage_export.rs and usage_blocks.rs).
+
+pub const EVENT_CSV_HEADER: str = "id,occurredAt,kind,label,confidence,inputTokens,outputTokens,savedTokens,avoidedTokens,requestCount,latencyMs,outcome,source"
+pub const MAX_PERSISTED_EVENTS: u64 = 20000
+pub const BLOCK_WINDOW_NS: i64 = 18000000000000
+pub const DEFAULT_THRESHOLD_PERCENT: u8 = 80
+pub const RECENT_BLOCK_LIMIT: u64 = 6
+
+pub struct AnalyticsEvent {
+    pub schema_version: u8,
+    pub id: str,
+    pub occurred_at_ns: i64,
+    pub kind: str,
+    pub label: str,
+    pub confidence: str,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub saved_tokens: u64,
+    pub avoided_tokens: u64,
+    pub request_count: u64,
+    pub latency_ms: Option<u64>,
+    pub outcome: Option<str>,
+    pub source: str,
+}
+
+pub fn safe_day_key(k: str) -> bool {
+    if k.len() != 10 { return false }
+    if k.byte(4) != 45u8 || k.byte(7) != 45u8 { return false }
+    loop (i: u64 = 0) {
+        if i >= 10 { break true }
+        if i == 4 || i == 7 { continue(i + 1) }
+        let b = k.byte(i)
+        if b < 48u8 || b > 57u8 { break false }
+        continue(i + 1)
+    }
+}
+
+pub fn safe_event_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0 || n > 128 { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        let b = id.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn valid_kind(k: str) -> bool {
+    k == "usage" || k == "savings" || k == "failure" || k == "anomaly"
+}
+
+priv fn valid_confidence(c: str) -> bool {
+    c == "measured" || c == "estimated" || c == "inferred" || c == "unavailable"
+}
+
+priv fn opt_str_field(members: Vec<JField>, key: str) -> Result<Option<str>, str> {
+    loop (i: u64 = 0) {
+        if i >= members.len() { break .Err("missing field `${key}`".clone()) }
+        if members[i].key == key {
+            let is_null = match members[i].val {
+                .Null => true,
+                _ => false,
+            }
+            if is_null { break .Ok(.None) }
+            match as_str(members[i].val) {
+                .Some(s) => { break .Ok(.Some(s)) }
+                .None => { break .Err("invalid type for `${key}`, expected string".clone()) }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn req_str_field(members: Vec<JField>, key: str) -> Result<str, str> {
+    match opt_str_field(members, key) {
+        .Ok(a) => {
+            if a is .Some(s) { .Ok(s) } else { .Err("invalid type for `${key}`, expected string".clone()) }
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn req_u64_field(members: Vec<JField>, key: str) -> Result<u64, str> {
+    loop (i: u64 = 0) {
+        if i >= members.len() { break .Err("missing field `${key}`".clone()) }
+        if members[i].key == key {
+            match as_u64(members[i].val) {
+                .Some(n) => { break .Ok(n) }
+                .None => { break .Err("invalid type for `${key}`, expected u64".clone()) }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn opt_u64_field(members: Vec<JField>, key: str) -> Result<Option<u64>, str> {
+    loop (i: u64 = 0) {
+        if i >= members.len() { break .Err("missing field `${key}`".clone()) }
+        if members[i].key == key {
+            let is_null = match members[i].val {
+                .Null => true,
+                _ => false,
+            }
+            if is_null { break .Ok(.None) }
+            match as_u64(members[i].val) {
+                .Some(n) => { break .Ok(.Some(n)) }
+                .None => { break .Err("invalid type for `${key}`, expected u64".clone()) }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn parse_event(text: str) -> Result<AnalyticsEvent, str> {
+    let parsed = parse(text)
+    let v = match parsed {
+        .Ok(x) => x,
+        .Err(_) => return .Err("expected value".clone()),
+    }
+    let members = match as_members(v) {
+        .Some(m) => m,
+        .None => return .Err("invalid type: expected struct NormalizedAnalyticsEventV1".clone()),
+    }
+    let schema_version = match req_u64_field(members, "schemaVersion") {
+        .Ok(n) => {
+            if n > 255u64 { return .Err("schemaVersion: value out of range".clone()) }
+            n.to_u8()
+        }
+        .Err(e) => return .Err(e),
+    }
+    let id = match req_str_field(members, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let occurred_at_text = match req_str_field(members, "occurredAt") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let occurred_at_ns = match parse_rfc3339_ns(occurred_at_text) {
+        .Some(ns) => ns,
+        .None => return .Err("invalid occurredAt timestamp".clone()),
+    }
+    let kind = match req_str_field(members, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if !valid_kind(kind) { return .Err("unknown variant for kind".clone()) }
+    let label = match req_str_field(members, "label") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let confidence = match req_str_field(members, "confidence") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if !valid_confidence(confidence) { return .Err("unknown variant for confidence".clone()) }
+    let input_tokens = match req_u64_field(members, "inputTokens") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let output_tokens = match req_u64_field(members, "outputTokens") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let saved_tokens = match req_u64_field(members, "savedTokens") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let avoided_tokens = match req_u64_field(members, "avoidedTokens") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let request_count = match req_u64_field(members, "requestCount") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let latency_ms = match opt_u64_field(members, "latencyMs") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let outcome = match opt_str_field(members, "outcome") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let source = match req_str_field(members, "source") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(AnalyticsEvent {
+        schema_version: schema_version,
+        id: id,
+        occurred_at_ns: occurred_at_ns,
+        kind: kind,
+        label: label,
+        confidence: confidence,
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+        saved_tokens: saved_tokens,
+        avoided_tokens: avoided_tokens,
+        request_count: request_count,
+        latency_ms: latency_ms,
+        outcome: outcome,
+        source: source,
+    })
+}
+
+priv fn file_ext(name: str) -> Option<str> {
+    let n = name.len()
+    if n == 0 { return .None }
+    let last_dot: i64 = loop (i: u64 = n) {
+        if i == 0 { break -1i64 }
+        let k = i - 1
+        if name.byte(k) == 46u8 {
+            if k == 0 { break -1i64 }
+            break k.to_i64()
+        }
+        continue(k)
+    }
+    if last_dot < 0 { return .None }
+    let d = last_dot.to_u64()
+    if d + 1 >= n { return .None }
+    .Some(name[d + 1..n].clone())
+}
+
+pub fn load_events(root: str) -> Result<Vec<AnalyticsEvent>, str> needs { std.sys.Fs } {
+    let dir = "${root}/analytics/events"
+    let dir_exists = try { std.sys.Fs.exists(dir)? } catch { e => false }
+    if !dir_exists { return .Ok(Vec.new<AnalyticsEvent>()) }
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        e => .None
+    }
+    let days = match listed {
+        .Some(x) => x,
+        .None => return .Err("reading analytics event directory ${dir}: io error".clone()),
+    }
+    let events: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    loop (di: u64 = 0) {
+        if di >= days.len() { break }
+        let day_key = days[di].name
+        let is_dir = match days[di].kind {
+            .Dir => true,
+            _ => false,
+        }
+        if !is_dir || !safe_day_key(day_key) { continue(di + 1) }
+        let day_path = "${dir}/${day_key}"
+        let day_listed: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(day_path)?)
+        } catch {
+            e => .None
+        }
+        let day_entries = match day_listed {
+            .Some(x) => x,
+            .None => return .Err("reading analytics event day ${day_path}: io error".clone()),
+        }
+        loop (fi: u64 = 0) {
+            if fi >= day_entries.len() { break }
+            let fname = day_entries[fi].name
+            let ext = file_ext(fname)
+            let is_json = match ext {
+                .Some(e) => e == "json",
+                .None => false,
+            }
+            if !is_json { continue(fi + 1) }
+            let path = "${day_path}/${fname}"
+            let raw: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { e => .None }
+            if raw is .Some(text) {
+                let parsed = parse_event(text)
+                if parsed is .Ok(ev) {
+                    if ev.schema_version == 1u8 && safe_event_id(ev.id) && utc_day_key(ev.occurred_at_ns) == day_key {
+                        events.push(move ev)
+                    }
+                }
+            }
+            continue(fi + 1)
+        }
+        continue(di + 1)
+    }
+    events.sort_by(|a: AnalyticsEvent, b: AnalyticsEvent| -> Ordering {
+        if a.occurred_at_ns != b.occurred_at_ns {
+            if a.occurred_at_ns > b.occurred_at_ns { .Less } else { .Greater }
+        } else {
+            std.text.cmp(b.id, a.id)
+        }
+    })
+    if events.len() > MAX_PERSISTED_EVENTS {
+        let kept: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+        loop (i: u64 = 0) {
+            if i >= MAX_PERSISTED_EVENTS { break }
+            kept.push(clone_event(events[i]))
+            continue(i + 1)
+        }
+        return .Ok(kept)
+    }
+    .Ok(events)
+}
+
+pub fn clone_event(e: AnalyticsEvent) -> AnalyticsEvent {
+    AnalyticsEvent {
+        schema_version: e.schema_version,
+        id: "${e.id}",
+        occurred_at_ns: e.occurred_at_ns,
+        kind: "${e.kind}",
+        label: "${e.label}",
+        confidence: "${e.confidence}",
+        input_tokens: e.input_tokens,
+        output_tokens: e.output_tokens,
+        saved_tokens: e.saved_tokens,
+        avoided_tokens: e.avoided_tokens,
+        request_count: e.request_count,
+        latency_ms: e.latency_ms,
+        outcome: if e.outcome is .Some(o) { .Some("${o}") } else { .None },
+        source: "${e.source}",
+    }
+}
+
+pub fn event_to_j(e: AnalyticsEvent) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("schemaVersion", jnum(e.schema_version.to_u64())))
+    f.push(fld("id", jstr(e.id)))
+    f.push(fld("occurredAt", jstr(rfc3339_utc_z(std.time.Timestamp { ns: e.occurred_at_ns }))))
+    f.push(fld("kind", jstr(e.kind)))
+    f.push(fld("label", jstr(e.label)))
+    f.push(fld("confidence", jstr(e.confidence)))
+    f.push(fld("inputTokens", jnum(e.input_tokens)))
+    f.push(fld("outputTokens", jnum(e.output_tokens)))
+    f.push(fld("savedTokens", jnum(e.saved_tokens)))
+    f.push(fld("avoidedTokens", jnum(e.avoided_tokens)))
+    f.push(fld("requestCount", jnum(e.request_count)))
+    if e.latency_ms is .Some(lat) {
+        f.push(fld("latencyMs", jnum(lat)))
+    } else {
+        f.push(fld("latencyMs", .Null))
+    }
+    if e.outcome is .Some(o) {
+        f.push(fld("outcome", jstr(o)))
+    } else {
+        f.push(fld("outcome", .Null))
+    }
+    f.push(fld("source", jstr(e.source)))
+    .Obj(f)
+}
+
+pub fn events_json(events: Vec<AnalyticsEvent>) -> str {
+    let arr: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= events.len() { break }
+        arr.push(event_to_j(events[i]))
+        continue(i + 1)
+    }
+    pretty(.Arr(arr))
+}
+
+pub fn events_csv(events: Vec<AnalyticsEvent>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(EVENT_CSV_HEADER)
+    out.push_byte(10u8)
+    loop (i: u64 = 0) {
+        if i >= events.len() { break }
+        let e = events[i]
+        out.push_str(csv_escape(e.id))
+        out.push_byte(44u8)
+        out.push_str(rfc3339_plus_offset(std.time.Timestamp { ns: e.occurred_at_ns }))
+        out.push_byte(44u8)
+        out.push_str(e.kind)
+        out.push_byte(44u8)
+        out.push_str(csv_escape(e.label))
+        out.push_byte(44u8)
+        out.push_str(e.confidence)
+        out.push_byte(44u8)
+        out.push_str("${e.input_tokens}")
+        out.push_byte(44u8)
+        out.push_str("${e.output_tokens}")
+        out.push_byte(44u8)
+        out.push_str("${e.saved_tokens}")
+        out.push_byte(44u8)
+        out.push_str("${e.avoided_tokens}")
+        out.push_byte(44u8)
+        out.push_str("${e.request_count}")
+        out.push_byte(44u8)
+        if e.latency_ms is .Some(lat) { out.push_str("${lat}") }
+        out.push_byte(44u8)
+        if e.outcome is .Some(o) { out.push_str(csv_escape(o)) }
+        out.push_byte(44u8)
+        out.push_str(csv_escape(e.source))
+        out.push_byte(10u8)
+        continue(i + 1)
+    }
+    ex_bt(out)
+}
+
+// ---------- usage alert settings ----------
+
+pub struct UsageAlertSettings {
+    pub plan_limit_tokens: Option<u64>,
+    pub threshold_percent: u8,
+}
+
+pub fn default_settings() -> UsageAlertSettings {
+    UsageAlertSettings { plan_limit_tokens: .None, threshold_percent: DEFAULT_THRESHOLD_PERCENT }
+}
+
+pub fn parse_settings(text: str) -> Result<UsageAlertSettings, str> {
+    let parsed = parse(text)
+    let v = match parsed {
+        .Ok(x) => x,
+        .Err(_) => return .Err("expected value".clone()),
+    }
+    let members = match as_members(v) {
+        .Some(m) => m,
+        .None => return .Err("invalid type: expected struct UsageAlertSettings".clone()),
+    }
+    let plan_limit: Option<u64> = .None
+    let threshold: u8 = DEFAULT_THRESHOLD_PERCENT
+    loop (i: u64 = 0) {
+        if i >= members.len() { break }
+        if members[i].key == "planLimitTokens" {
+            let is_null = match members[i].val {
+                .Null => true,
+                _ => false,
+            }
+            if is_null {
+                plan_limit = .None
+            } else {
+                match as_u64(members[i].val) {
+                    .Some(n) => { plan_limit = .Some(n) }
+                    .None => return .Err("planLimitTokens: invalid type, expected u64".clone()),
+                }
+            }
+        } else if members[i].key == "thresholdPercent" {
+            match as_u64(members[i].val) {
+                .Some(n) => {
+                    if n > 255u64 { return .Err("thresholdPercent: value out of range".clone()) }
+                    threshold = n.to_u8()
+                }
+                .None => return .Err("thresholdPercent: invalid type, expected u8".clone()),
+            }
+        }
+        continue(i + 1)
+    }
+    .Ok(UsageAlertSettings { plan_limit_tokens: plan_limit, threshold_percent: threshold })
+}
+
+pub fn validate_settings(s: UsageAlertSettings) -> Result<(), str> {
+    let errors: Vec<str> = Vec.new<str>()
+    if s.threshold_percent == 0u8 || s.threshold_percent > 100u8 {
+        errors.push("thresholdPercent must be between 1 and 100".clone())
+    }
+    if s.plan_limit_tokens is .Some(limit) {
+        if limit == 0u64 {
+            errors.push("planLimitTokens must be greater than zero when set".clone())
+        }
+    }
+    if errors.len() == 0 { .Ok(()) } else { .Err(std.text.join(errors, "; ")) }
+}
+
+// ---------- usage blocks ----------
+
+pub struct UsageBlock {
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub saved_tokens: u64,
+    pub request_count: u64,
+    pub event_count: u64,
+    pub active: bool,
+}
+
+priv fn ex_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub struct BlockAccum {
+    pub start_ns: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub saved_tokens: u64,
+    pub request_count: u64,
+    pub event_count: u64,
+}
+
+pub struct UsageBlockSnapshot {
+    pub generated_at_ns: i64,
+    pub plan_limit_tokens: Option<u64>,
+    pub threshold_percent: u8,
+    pub has_percent: bool,
+    pub percent_of_limit: f64,
+    pub alert: Option<str>,
+    pub has_active: bool,
+    pub active: UsageBlock,
+    pub recent_blocks: Vec<UsageBlock>,
+}
+
+pub fn empty_block() -> UsageBlock {
+    UsageBlock {
+        start_ns: 0i64,
+        end_ns: 0i64,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        total_tokens: 0u64,
+        saved_tokens: 0u64,
+        request_count: 0u64,
+        event_count: 0u64,
+        active: false,
+    }
+}
+
+pub fn build_snapshot(events_in: Vec<AnalyticsEvent>, now_ns: i64, settings: UsageAlertSettings) -> UsageBlockSnapshot {
+    let events: Vec<AnalyticsEvent> = Vec.new<AnalyticsEvent>()
+    loop (i: u64 = 0) {
+        if i >= events_in.len() { break }
+        events.push(clone_event(events_in[i]))
+        continue(i + 1)
+    }
+    events.sort_by(|a: AnalyticsEvent, b: AnalyticsEvent| -> Ordering {
+        if a.occurred_at_ns < b.occurred_at_ns { .Less }
+        else if a.occurred_at_ns > b.occurred_at_ns { .Greater }
+        else { .Equal }
+    })
+    let accums: Vec<BlockAccum> = Vec.new<BlockAccum>()
+    loop (i: u64 = 0) {
+        if i >= events.len() { break }
+        let ev = events[i]
+        let needs_new: bool = if accums.len() == 0 {
+            true
+        } else {
+            let last_start = accums[accums.len() - 1].start_ns
+            ev.occurred_at_ns >= last_start + BLOCK_WINDOW_NS
+        }
+        if needs_new {
+            accums.push(BlockAccum {
+                start_ns: ev.occurred_at_ns,
+                input_tokens: 0u64,
+                output_tokens: 0u64,
+                saved_tokens: 0u64,
+                request_count: 0u64,
+                event_count: 0u64,
+            })
+        }
+        let idx = accums.len() - 1
+        accums[idx].input_tokens = ex_sat_add(accums[idx].input_tokens, ev.input_tokens)
+        accums[idx].output_tokens = ex_sat_add(accums[idx].output_tokens, ev.output_tokens)
+        accums[idx].saved_tokens = ex_sat_add(accums[idx].saved_tokens, ev.saved_tokens)
+        let reqs = if ev.request_count < 1u64 { 1u64 } else { ev.request_count }
+        accums[idx].request_count = ex_sat_add(accums[idx].request_count, reqs)
+        accums[idx].event_count = accums[idx].event_count + 1u64
+        continue(i + 1)
+    }
+    let built: Vec<UsageBlock> = Vec.new<UsageBlock>()
+    loop (i: u64 = 0) {
+        if i >= accums.len() { break }
+        let a = accums[i]
+        let end_ns = a.start_ns + BLOCK_WINDOW_NS
+        let active = a.start_ns <= now_ns && now_ns < end_ns
+        built.push(UsageBlock {
+            start_ns: a.start_ns,
+            end_ns: end_ns,
+            input_tokens: a.input_tokens,
+            output_tokens: a.output_tokens,
+            total_tokens: ex_sat_add(a.input_tokens, a.output_tokens),
+            saved_tokens: a.saved_tokens,
+            request_count: a.request_count,
+            event_count: a.event_count,
+            active: active,
+        })
+        continue(i + 1)
+    }
+    let has_active: bool = loop (i: u64 = 0) {
+        if i >= built.len() { break false }
+        if built[i].active { break true }
+        continue(i + 1)
+    }
+    let active_block = empty_block()
+    if has_active {
+        loop (i: u64 = 0) {
+            if i >= built.len() { break }
+            if built[i].active {
+                active_block.start_ns = built[i].start_ns
+                active_block.end_ns = built[i].end_ns
+                active_block.input_tokens = built[i].input_tokens
+                active_block.output_tokens = built[i].output_tokens
+                active_block.total_tokens = built[i].total_tokens
+                active_block.saved_tokens = built[i].saved_tokens
+                active_block.request_count = built[i].request_count
+                active_block.event_count = built[i].event_count
+                active_block.active = true
+                break
+            }
+            continue(i + 1)
+        }
+    }
+    let has_percent: bool = false
+    let percent: f64 = 0.0
+    if has_active {
+        if settings.plan_limit_tokens is .Some(limit) {
+            if limit > 0u64 {
+                has_percent = true
+                percent = (active_block.total_tokens.to_f64() / limit.to_f64()) * 100.0
+            }
+        }
+    }
+    let alert: Option<str> = if has_percent && percent >= settings.threshold_percent.to_f64() {
+        .Some("usage_threshold_reached".clone())
+    } else { .None }
+    let skip = if built.len() > RECENT_BLOCK_LIMIT { built.len() - RECENT_BLOCK_LIMIT } else { 0u64 }
+    let recent: Vec<UsageBlock> = Vec.new<UsageBlock>()
+    loop (i: u64 = skip) {
+        if i >= built.len() { break }
+        recent.push(clone_block(built[i]))
+        continue(i + 1)
+    }
+    UsageBlockSnapshot {
+        generated_at_ns: now_ns,
+        plan_limit_tokens: settings.plan_limit_tokens,
+        threshold_percent: settings.threshold_percent,
+        has_percent: has_percent,
+        percent_of_limit: percent,
+        alert: alert,
+        has_active: has_active,
+        active: active_block,
+        recent_blocks: recent,
+    }
+}
+
+pub fn clone_block(b: UsageBlock) -> UsageBlock {
+    UsageBlock {
+        start_ns: b.start_ns,
+        end_ns: b.end_ns,
+        input_tokens: b.input_tokens,
+        output_tokens: b.output_tokens,
+        total_tokens: b.total_tokens,
+        saved_tokens: b.saved_tokens,
+        request_count: b.request_count,
+        event_count: b.event_count,
+        active: b.active,
+    }
+}
+
+pub fn block_to_j(b: UsageBlock) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("start", jstr(rfc3339_utc_z(std.time.Timestamp { ns: b.start_ns }))))
+    f.push(fld("end", jstr(rfc3339_utc_z(std.time.Timestamp { ns: b.end_ns }))))
+    f.push(fld("inputTokens", jnum(b.input_tokens)))
+    f.push(fld("outputTokens", jnum(b.output_tokens)))
+    f.push(fld("totalTokens", jnum(b.total_tokens)))
+    f.push(fld("savedTokens", jnum(b.saved_tokens)))
+    f.push(fld("requestCount", jnum(b.request_count)))
+    f.push(fld("eventCount", jnum(b.event_count)))
+    f.push(fld("active", jbool(b.active)))
+    .Obj(f)
+}
+
+pub fn snapshot_to_j(s: UsageBlockSnapshot) -> J {
+    let f: Vec<JField> = Vec.new<JField>()
+    f.push(fld("generatedAt", jstr(rfc3339_utc_z(std.time.Timestamp { ns: s.generated_at_ns }))))
+    if s.plan_limit_tokens is .Some(limit) {
+        f.push(fld("planLimitTokens", jnum(limit)))
+    } else {
+        f.push(fld("planLimitTokens", .Null))
+    }
+    f.push(fld("thresholdPercent", jnum(s.threshold_percent.to_u64())))
+    if s.has_percent {
+        f.push(fld("percentOfLimit", .Num(ex_format_f64(s.percent_of_limit))))
+    } else {
+        f.push(fld("percentOfLimit", .Null))
+    }
+    if s.alert is .Some(a) {
+        f.push(fld("alert", jstr(a)))
+    } else {
+        f.push(fld("alert", .Null))
+    }
+    if s.has_active {
+        f.push(fld("active", block_to_j(s.active)))
+    } else {
+        f.push(fld("active", .Null))
+    }
+    let recent: Vec<J> = Vec.new<J>()
+    loop (i: u64 = 0) {
+        if i >= s.recent_blocks.len() { break }
+        recent.push(block_to_j(s.recent_blocks[i]))
+        continue(i + 1)
+    }
+    f.push(fld("recentBlocks", .Arr(recent)))
+    .Obj(f)
+}
+
+pub fn snapshot_json(s: UsageBlockSnapshot) -> str {
+    pretty(snapshot_to_j(s))
+}

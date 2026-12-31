@@ -1,0 +1,583 @@
+namespace switchboard
+
+// SB-Compress pipeline (port of prompt_compression/mod.rs).
+
+@derive(Copy)
+pub enum Mode {
+    Lossless,
+    Balanced,
+    Aggressive,
+}
+
+pub struct Options {
+    pub mode: Mode,
+    pub token_budget: Option<u64>,
+    pub keep_phrases: Vec<str>,
+}
+
+pub struct Verification {
+    pub anchors_preserved: bool,
+    pub json_valid: Option<bool>,
+    pub numbers_preserved: bool,
+    pub identifiers_preserved: bool,
+    pub checks: Vec<str>,
+}
+
+pub struct CompressionResult {
+    pub mode: Mode,
+    pub compressed_text: str,
+    pub original_chars: u64,
+    pub compressed_chars: u64,
+    pub original_bytes: u64,
+    pub compressed_bytes: u64,
+    pub estimated_tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    pub estimated_token_savings_percent: Option<f64>,
+    pub passes_applied: Vec<str>,
+    pub omitted_sentences: u64,
+    pub verification: Verification,
+    pub legend: Option<str>,
+    pub confidence: str,
+}
+
+pub enum Block {
+    Prose(str),
+    Code(str),
+}
+
+pub struct PassBlocks {
+    pub blocks: Vec<Block>,
+    pub changed: bool,
+}
+
+pub struct SelectPass {
+    pub blocks: Vec<Block>,
+    pub used: bool,
+    pub omitted: u64,
+}
+
+pub struct ProtectResult {
+    pub protected: str,
+    pub sentinels: Vec<str>,
+    pub codes: Vec<str>,
+}
+
+priv fn savings_percent(before: u64, after: u64) -> Option<f64> {
+    if before == 0 { return .None }
+    let diff = if before > after { before - after } else { 0u64 }
+    let pct = (diff.to_f64() / before.to_f64()) * 100.0
+    let clamped = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    let rounded = ((clamped * 10.0).round()) / 10.0
+    .Some(rounded)
+}
+
+priv fn prose_ratio(mode: Mode) -> f64 {
+    match mode {
+        .Lossless => 1.0
+        .Balanced => 0.72
+        .Aggressive => 0.45
+    }
+}
+
+priv fn is_lossless(mode: Mode) -> bool {
+    match mode {
+        .Lossless => true
+        .Balanced => false
+        .Aggressive => false
+    }
+}
+
+priv fn is_aggressive(mode: Mode) -> bool {
+    match mode {
+        .Lossless => false
+        .Balanced => false
+        .Aggressive => true
+    }
+}
+
+pub fn split_blocks(text: str) -> Vec<Block> {
+    let blocks: Vec<Block> = Vec.new<Block>()
+    let ranges = fenced_ranges(text)
+    let cursor: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= ranges.len() { break }
+        let r = ranges[i]
+        if r.start > cursor {
+            blocks.push(move Block.Prose(text[cursor..r.start].clone()))
+        }
+        blocks.push(move Block.Code(text[r.start..r.end].clone()))
+        cursor = r.end
+        continue(i + 1)
+    }
+    if cursor < text.len() {
+        blocks.push(move Block.Prose(text[cursor..text.len()].clone()))
+    }
+    blocks
+}
+
+priv fn pass_whitespace(blocks: Vec<Block>, collapse: bool) -> PassBlocks {
+    let out: Vec<Block> = Vec.new<Block>()
+    let changed: bool = false
+    loop (i: u64 = 0) {
+        if i >= blocks.len() { break }
+        match blocks[i] {
+            .Prose(p) => {
+                let norm = normalize_whitespace(p, collapse)
+                if norm != p { changed = true }
+                out.push(move Block.Prose(norm))
+            }
+            .Code(c) => out.push(move Block.Code(c.clone())),
+        }
+        continue(i + 1)
+    }
+    PassBlocks { blocks: out, changed: changed }
+}
+
+priv fn pass_fold(blocks: Vec<Block>) -> PassBlocks {
+    let out: Vec<Block> = Vec.new<Block>()
+    let any: bool = false
+    loop (i: u64 = 0) {
+        if i >= blocks.len() { break }
+        match blocks[i] {
+            .Prose(p) => {
+                let fr = fold_repeated_lines(p)
+                if fr.removed > 0 {
+                    any = true
+                    out.push(move Block.Prose(fr.text))
+                } else {
+                    out.push(move Block.Prose(p.clone()))
+                }
+            }
+            .Code(c) => out.push(move Block.Code(c.clone())),
+        }
+        continue(i + 1)
+    }
+    PassBlocks { blocks: out, changed: any }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn pass_select(blocks: Vec<Block>, keep_lower: Vec<str>, ratio: f64, explicit: bool, target_total: u64) -> SelectPass {
+    let out: Vec<Block> = Vec.new<Block>()
+    let used: bool = false
+    let omitted_total: u64 = 0
+    let remaining_budget: u64 = target_total
+    loop (i: u64 = 0) {
+        if i >= blocks.len() { break }
+        match blocks[i] {
+            .Code(c) => out.push(move Block.Code(c.clone())),
+            .Prose(p) => {
+                if utrim(p).len() == 0 {
+                    out.push(move Block.Prose(p.clone()))
+                } else {
+                    let block_tokens = estimate_tokens(p)
+                    let block_budget = if explicit {
+                        remaining_budget
+                    } else {
+                        (block_tokens.to_f64() * ratio).round().to_u64()
+                    }
+                    let sents = build_sentences(p, keep_lower)
+                    let mand: u64 = sum_mandatory(sents)
+                    let budget = if explicit {
+                        block_budget
+                    } else if block_budget > mand { block_budget } else { mand }
+                    let res = select_sentences(sents, budget)
+                    if res.omitted > 0 && budget < block_tokens {
+                        used = true
+                        omitted_total += res.omitted
+                    }
+                    if explicit {
+                        let clipped = if block_tokens < remaining_budget { block_tokens } else { remaining_budget }
+                        remaining_budget = sat_sub(remaining_budget, clipped)
+                    }
+                    if res.text.len() > 0 {
+                        out.push(move Block.Prose(res.text))
+                    } else {
+                        out.push(move Block.Prose(p.clone()))
+                    }
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    SelectPass { blocks: out, used: used, omitted: omitted_total }
+}
+
+priv fn sum_mandatory(sents: Vec<Sentence>) -> u64 {
+    let t: u64 = 0
+    loop (j: u64 = 0) {
+        if j >= sents.len() { break }
+        if sents[j].mandatory { t += sents[j].tokens }
+        continue(j + 1)
+    }
+    t
+}
+
+pub fn rebuild(blocks: Vec<Block>) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_code: bool = false
+    loop (i: u64 = 0) {
+        if i >= blocks.len() { break }
+        match blocks[i] {
+            .Prose(p) => {
+                if p.len() > 0 {
+                    if prev_code && out.len() > 0 && out.view_of()[out.len() - 1] != 10u8 {
+                        out.push_byte(10u8)
+                    }
+                    out.push_str(p)
+                    prev_code = false
+                }
+            }
+            .Code(c) => {
+                let trimmed = utrim_start(c)
+                let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~")
+                if is_fence && out.len() > 0 && out.view_of()[out.len() - 1] != 10u8 {
+                    out.push_byte(10u8)
+                }
+                out.push_str(c)
+                prev_code = true
+            }
+        }
+        continue(i + 1)
+    }
+    bt(out)
+}
+
+pub fn protect_code_blocks(text: str) -> ProtectResult {
+    let ranges = fenced_ranges(text)
+    let sentinels: Vec<str> = Vec.new<str>()
+    let codes: Vec<str> = Vec.new<str>()
+    if ranges.len() == 0 {
+        return ProtectResult { protected: text.clone(), sentinels: sentinels, codes: codes }
+    }
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= ranges.len() { break }
+        let r = ranges[i]
+        out.push_str(text[cursor..r.start])
+        let sb = std.bytes.Bytes.new()
+        sb.push_str("\u{E000}C")
+        sb.push_u64(i)
+        sb.push_str("\u{E001}")
+        let sen = bt(sb)
+        sentinels.push(move sen.clone())
+        codes.push(move text[r.start..r.end].clone())
+        out.push_str(sen)
+        cursor = r.end
+        continue(i + 1)
+    }
+    out.push_str(text[cursor..text.len()])
+    ProtectResult { protected: bt(out), sentinels: sentinels, codes: codes }
+}
+
+pub fn restore_code_blocks(text: str, sentinels: Vec<str>, codes: Vec<str>) -> str {
+    let res = text.clone()
+    loop (i: u64 = 0) {
+        if i >= sentinels.len() { break }
+        res = res.replace(sentinels[i].clone(), codes[i].clone())
+        continue(i + 1)
+    }
+    res
+}
+
+priv fn all_in(items: Vec<str>, hay: str) -> bool {
+    let ok: bool = true
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if !hay.contains(items[i]) {
+            ok = false
+            break
+        }
+        continue(i + 1)
+    }
+    ok
+}
+
+pub fn verify(original: str, compressed: str, legend: Vec<AliasEntry>, keep: Vec<str>, json_valid: Option<bool>) -> Verification {
+    let anchors = extract_anchors(original)
+    let restored = expand_aliases(compressed, legend)
+    let code_ok = all_in(anchors.code_blocks, compressed)
+    let urls_ok = all_in(anchors.urls, compressed)
+    let quoted_ok = all_in(anchors.quoted, compressed)
+    let numbers_ok = all_in(anchors.numbers, compressed)
+    let identifiers_ok = all_in(anchors.identifiers, restored)
+    let orig_lower = ascii_lower(original)
+    let res_lower = ascii_lower(restored)
+    let keep_ok: bool = loop (i: u64 = 0) {
+        if i >= keep.len() { break true }
+        let phrase = ascii_lower(utrim(keep[i]))
+        if phrase.len() == 0 { continue(i + 1) }
+        if !orig_lower.contains(phrase) { continue(i + 1) }
+        if !res_lower.contains(phrase) { break false }
+        continue(i + 1)
+    }
+    let anchors_preserved = code_ok && urls_ok && quoted_ok && keep_ok
+    let checks: Vec<str> = Vec.new<str>()
+    if code_ok { checks.push(move "code_blocks:preserved") } else { checks.push(move "code_blocks:missing") }
+    if urls_ok { checks.push(move "urls:preserved") } else { checks.push(move "urls:missing") }
+    if quoted_ok { checks.push(move "quoted_literals:preserved") } else { checks.push(move "quoted_literals:missing") }
+    if keep_ok { checks.push(move "keep_phrases:preserved") } else { checks.push(move "keep_phrases:missing") }
+    if numbers_ok { checks.push(move "numbers:preserved") } else { checks.push(move "numbers:missing") }
+    if identifiers_ok { checks.push(move "identifiers:preserved") } else { checks.push(move "identifiers:missing") }
+    match json_valid {
+        .Some(v) => {
+            if v { checks.push(move "json:valid") } else { checks.push(move "json:invalid") }
+        }
+        .None => checks.push(move "json:not_checked")
+    }
+    if legend.len() == 0 {
+        checks.push(move "alias_table:not_applied")
+    } else {
+        checks.push(move "alias_table:reversible")
+    }
+    Verification {
+        anchors_preserved: anchors_preserved,
+        json_valid: json_valid,
+        numbers_preserved: numbers_ok,
+        identifiers_preserved: identifiers_ok,
+        checks: checks,
+    }
+}
+
+priv fn empty_result(text: str, mode: Mode) -> CompressionResult {
+    let checks: Vec<str> = Vec.new<str>()
+    checks.push(move "input:empty")
+    CompressionResult {
+        mode: mode,
+        compressed_text: "",
+        original_chars: char_count(text),
+        compressed_chars: 0,
+        original_bytes: text.len(),
+        compressed_bytes: 0,
+        estimated_tokens_before: 0,
+        estimated_tokens_after: 0,
+        estimated_token_savings_percent: .None,
+        passes_applied: Vec.new<str>(),
+        omitted_sentences: 0,
+        verification: Verification {
+            anchors_preserved: true,
+            json_valid: .None,
+            numbers_preserved: true,
+            identifiers_preserved: true,
+            checks: checks,
+        },
+        legend: .None,
+        confidence: "estimated",
+    }
+}
+
+pub fn compress_prompt(text: str, opts: Options) -> CompressionResult {
+    let mode = opts.mode
+    if utrim(text).len() == 0 {
+        return empty_result(text, mode)
+    }
+    let original_tokens = estimate_tokens(text)
+    let passes: Vec<str> = Vec.new<str>()
+    let minified = try_minify_json(text)
+    if minified is .Some(mcomp) {
+        let comp = mcomp.clone()
+        passes.push(move "json_minify")
+        let empty_legend: Vec<AliasEntry> = Vec.new<AliasEntry>()
+        let ver = verify(text, comp, empty_legend, opts.keep_phrases, .Some(true))
+        let after_tokens = estimate_tokens(comp)
+        return CompressionResult {
+            mode: mode,
+            compressed_text: comp.clone(),
+            original_chars: char_count(text),
+            compressed_chars: char_count(comp),
+            original_bytes: text.len(),
+            compressed_bytes: comp.len(),
+            estimated_tokens_before: original_tokens,
+            estimated_tokens_after: after_tokens,
+            estimated_token_savings_percent: savings_percent(original_tokens, after_tokens),
+            passes_applied: passes,
+            omitted_sentences: 0,
+            verification: ver,
+            legend: .None,
+            confidence: "estimated",
+        }
+    }
+    let blocks = split_blocks(text)
+    let keep_lower: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= opts.keep_phrases.len() { break }
+        let ph = ascii_lower(utrim(opts.keep_phrases[i]))
+        if ph.len() > 0 { keep_lower.push(move ph) }
+        continue(i + 1)
+    }
+    let lossless = is_lossless(mode)
+    let p1 = pass_whitespace(blocks, !lossless)
+    let blocks1 = p1.blocks
+    if p1.changed {
+        passes.push(move "whitespace_normalize")
+    }
+    let blocks2: Vec<Block> = Vec.new<Block>()
+    if !lossless {
+        let p2 = pass_fold(blocks1)
+        blocks2 = p2.blocks
+        if p2.changed {
+            passes.push(move "log_fold")
+        }
+    } else {
+        blocks2 = blocks1
+    }
+    let blocks3: Vec<Block> = Vec.new<Block>()
+    let mut_omitted: u64 = 0
+    if !lossless {
+        let ptoks = sum_prose_tokens(blocks2)
+        let target_total: u64 = match opts.token_budget {
+            .Some(b) => b,
+            .None => ((original_tokens.to_f64()) * prose_ratio(mode)).round().to_u64(),
+        }
+        let ratio: f64 = if ptoks == 0 { 1.0 } else {
+            let r = target_total.to_f64() / ptoks.to_f64()
+            if r < 1.0 { r } else { 1.0 }
+        }
+        let explicit = opts.token_budget is .Some(_)
+        let p3 = pass_select(blocks2, keep_lower, ratio, explicit, target_total)
+        blocks3 = p3.blocks
+        mut_omitted = p3.omitted
+        if p3.used {
+            passes.push(move "extractive_anchor_guard")
+        }
+    } else {
+        blocks3 = blocks2
+    }
+    let blocks_final = blocks3
+    let compressed0 = rebuild(blocks_final)
+    let compressed: str = compressed0.clone()
+    let legend: Vec<AliasEntry> = Vec.new<AliasEntry>()
+    if is_aggressive(mode) {
+        let prot = protect_code_blocks(compressed)
+        let ar = alias_repeated_identifiers(prot.protected, 10, 3)
+        if ar.legend.len() > 0 {
+            let lt = legend_line(ar.legend)
+            let restored = restore_code_blocks(ar.text, prot.sentinels, prot.codes)
+            let candidate = if lt.len() == 0 { restored.clone() } else { "${lt}\n\n${restored}" }
+            if estimate_tokens(candidate) < estimate_tokens(compressed) {
+                compressed = candidate
+                legend = ar.legend
+                passes.push(move "alias_table")
+            }
+        }
+    }
+    if estimate_tokens(compressed) > original_tokens {
+        compressed = text.clone()
+        legend = Vec.new<AliasEntry>()
+        mut_omitted = 0
+        passes = Vec.new<str>()
+    }
+    let lt_final: Option<str> = if legend.len() == 0 { .None } else { .Some(legend_line(legend)) }
+    let after_tokens = estimate_tokens(compressed)
+    let ver = verify(text, compressed, legend, opts.keep_phrases, .None)
+    CompressionResult {
+        mode: mode,
+        compressed_text: compressed.clone(),
+        original_chars: char_count(text),
+        compressed_chars: char_count(compressed),
+        original_bytes: text.len(),
+        compressed_bytes: compressed.len(),
+        estimated_tokens_before: original_tokens,
+        estimated_tokens_after: after_tokens,
+        estimated_token_savings_percent: savings_percent(original_tokens, after_tokens),
+        passes_applied: passes,
+        omitted_sentences: mut_omitted,
+        verification: ver,
+        legend: lt_final,
+        confidence: "estimated",
+    }
+}
+
+priv fn sum_prose_tokens(blocks: Vec<Block>) -> u64 {
+    let total: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= blocks.len() { break }
+        match blocks[i] {
+            .Prose(p) => { total += estimate_tokens(p) }
+            .Code(c) => { }
+        }
+        continue(i + 1)
+    }
+    total
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_no_str(mut out: std.bytes.Bytes, n: u64) {
+    let s = "${n}"
+    out.push_str(s)
+}
+
+pub fn mode_str(mode: Mode) -> str {
+    match mode {
+        .Lossless => "lossless"
+        .Balanced => "balanced"
+        .Aggressive => "aggressive"
+    }
+}
+
+pub fn result_json(r: CompressionResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"mode\":\"")
+    out.push_str(mode_str(r.mode))
+    out.push_str("\",\"compressedText\":")
+    push_json_str(mut out, r.compressed_text)
+    out.push_str(",\"originalChars\":")
+    push_no_str(mut out, r.original_chars)
+    out.push_str(",\"compressedChars\":")
+    push_no_str(mut out, r.compressed_chars)
+    out.push_str(",\"originalBytes\":")
+    push_no_str(mut out, r.original_bytes)
+    out.push_str(",\"compressedBytes\":")
+    push_no_str(mut out, r.compressed_bytes)
+    out.push_str(",\"estimatedTokensBefore\":")
+    push_no_str(mut out, r.estimated_tokens_before)
+    out.push_str(",\"estimatedTokensAfter\":")
+    push_no_str(mut out, r.estimated_tokens_after)
+    out.push_str(",\"estimatedTokenSavingsPercent\":")
+    match r.estimated_token_savings_percent {
+        .Some(v) => out.push_str(format_f64(v))
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"passesApplied\":[")
+    loop (i: u64 = 0) {
+        if i >= r.passes_applied.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        push_json_str(mut out, r.passes_applied[i])
+        continue(i + 1)
+    }
+    out.push_str("],\"omittedSentences\":")
+    push_no_str(mut out, r.omitted_sentences)
+    out.push_str(",\"verification\":{\"anchorsPreserved\":")
+    push_bool(mut out, r.verification.anchors_preserved)
+    out.push_str(",\"jsonValid\":")
+    match r.verification.json_valid {
+        .Some(v) => push_bool(mut out, v)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"numbersPreserved\":")
+    push_bool(mut out, r.verification.numbers_preserved)
+    out.push_str(",\"identifiersPreserved\":")
+    push_bool(mut out, r.verification.identifiers_preserved)
+    out.push_str(",\"checks\":[")
+    loop (i: u64 = 0) {
+        if i >= r.verification.checks.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        push_json_str(mut out, r.verification.checks[i])
+        continue(i + 1)
+    }
+    out.push_str("]},\"legend\":")
+    match r.legend {
+        .Some(l) => push_json_str(mut out, l)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\"confidence\":")
+    push_json_str(mut out, r.confidence)
+    out.push_byte(125u8)
+    bt(out)
+}
