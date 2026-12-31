@@ -189,21 +189,39 @@ pub fn repo_session_args(args: Vec<str>, start: u64) -> Vec<str> {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, terminal.HostSys, std.os.ExitCleanup } {
         let raw = std.os.args()
-        if has_export_flag(raw) { return run_exports_cli(raw) }
         let args: Vec<str> = Vec.new<str>()
         let ri: u64 = 0
         while ri < raw.len() {
             if raw[ri] != "--native" { args.push(raw[ri].clone()) }
             ri = ri + 1
         }
+        // Desktop headless engine flags, in cli_entry.rs dispatch order.
+        if has_arg(args, "--purge-logs") { return cmd_purge_logs() }
+        if has_arg(args, "--doctor-reset") { return cmd_purge_logs() }
+        if has_arg(args, "--restore-codex-thread-db-backup") { return cmd_restore_backup(args) }
+        if has_arg(args, "--print-compression-engine-info") { return cmd_engine_info() }
+        if has_arg(args, "--compress-text") { return cmd_compress_text(args) }
+        if has_export_flag(raw) { return run_exports_cli(raw) }
         let n = args.len()
         if n == 0 { return emit_outcome(.Usage("a command is required")) }
         let first = args[0].clone()
         if first == "--version" || first == "-v" || first == "version" {
             if write_stdout_line("Switchboard CLI 0.0.2") { return EXIT_SUCCESS }
             return EXIT_INTERNAL
+        }
+        if first == "sbz1" {
+            return z1_main(args.slice(1, n))
+        }
+        if first == "bench" {
+            return bench_main(args.slice(1, n))
+        }
+        if first == "selfcheck" {
+            return selfcheck_main(args.slice(1, n))
+        }
+        if first == "tui" {
+            return tui_main(args.slice(1, n))
         }
         if first == "repo-intelligence" || first == "repo" || first == "intelligence" {
             return ri_main(args.slice(1, n))

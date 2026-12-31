@@ -68,6 +68,9 @@ pub struct Pack {
     pub files: Vec<u64>,
     pub compressed: bool,
     pub compression: Option<ri_J>,
+    pub budget_tokens: Option<u64>,
+    pub budget_task: Option<str>,
+    pub omitted_file_count: u64,
 }
 
 pub struct Rank {

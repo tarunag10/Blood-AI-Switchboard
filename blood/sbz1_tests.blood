@@ -1,0 +1,491 @@
+namespace switchboard
+
+// Port of switchboard-core compression/tests.rs plus pinned encoded-byte
+// vectors produced by the Rust implementation (byte-exact parity oracle).
+
+@overflow(wrap)
+priv fn lcg_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let state: u64 = seed * 6364136223846793005u64 + 1u64
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < len {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        out.push_byte((state >> 33).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        buf.push_str(s)
+        i += 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+priv fn assert_roundtrip(input: [u8]) {
+    let stream = compress(input)
+    assert is_valid_stream(stream)
+    let decoded = dec_ok(stream)
+    assert bytes_eq(decoded.view_of(), input)
+    assert stream.len() >= HEADER_LEN
+}
+
+priv fn assert_text_roundtrip(text: str) {
+    let stream = compress_text(text)
+    assert is_valid_stream(stream)
+    let d = dec_text_ok(stream)
+    assert d == text
+    let d2 = match decompress_utf8(stream) { .Ok(t) => t, .Err(e) => "?" }
+    assert d2 == text
+}
+
+
+priv fn dec_ok(stream: [u8]) -> Vec<u8> {
+    match decompress(stream) {
+        .Ok(v) => v,
+        .Err(e) => Vec.new<u8>(),
+    }
+}
+
+priv fn dec_text_ok(stream: [u8]) -> str {
+    match decompress_text(stream) {
+        .Ok(t) => t,
+        .Err(e) => "?",
+    }
+}
+
+priv fn method_byte_or(stream: [u8], fallback: u8) -> u8 {
+    match stream_method(stream) {
+        .Ok(m) => method_to_byte(m),
+        .Err(e) => fallback,
+    }
+}
+
+priv fn orig_len_or(stream: [u8], fallback: u64) -> u64 {
+    match stream_original_len(stream) {
+        .Ok(v) => v,
+        .Err(e) => fallback,
+    }
+}
+
+priv fn fp_or_empty(stream: [u8]) -> Vec<u8> {
+    match stream_fingerprint(stream) {
+        .Ok(v) => v,
+        .Err(e) => Vec.new<u8>(),
+    }
+}
+
+priv fn codec_dec_ok(codec: Codec, stream: [u8]) -> Vec<u8> {
+    match codec_decode(codec, stream) {
+        .Ok(v) => v,
+        .Err(e) => Vec.new<u8>(),
+    }
+}
+
+priv fn decompress_err_name(stream: [u8]) -> str {
+    match decompress(stream) {
+        .Ok(_) => "ok",
+        .Err(e) => error_name(e),
+    }
+}
+
+priv fn method_err_name(stream: [u8]) -> str {
+    match stream_method(stream) {
+        .Ok(_) => "ok",
+        .Err(e) => error_name(e),
+    }
+}
+
+test "roundtrip empty and tiny inputs" {
+    assert_roundtrip(Vec.new<u8>())
+    assert_roundtrip(b"a")
+    assert_roundtrip(b"ab")
+    assert_roundtrip(b"abc")
+    assert_roundtrip(b"aaaa")
+    assert_roundtrip(b"hello world")
+    assert_roundtrip(b"\x00\xff\x01\xfe")
+}
+
+test "roundtrip all byte values" {
+    let all = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 256 {
+        all.push_byte(i.to_u8())
+        i += 1
+    }
+    assert_roundtrip(all)
+
+    let repeated = Vec.new<u8>()
+    let k: u64 = 0
+    while k < 4096 {
+        repeated.push_byte(all[k % 256])
+        k += 1
+    }
+    assert_roundtrip(repeated)
+
+    let zeros: Vec<u8> = Vec.filled(8192, 0u8)
+    assert_roundtrip(zeros)
+}
+
+test "roundtrip repetitive payloads compress" {
+    let json_like = repeat_str("{\"provider\":\"openai\",\"endpoint\":\"https://api.example.com/v1\",\"headers\":{\"authorization\":\"redacted\"},\"retries\":3}\n", 80)
+    let json_bytes = std.bytes.of_str(json_like)
+    let compressed = compress_with(json_bytes, options_default())
+    assert method_to_byte(compressed.method) == 1u8
+    assert compressed.bytes.len() < json_bytes.len() / 4
+    assert_roundtrip(json_bytes)
+
+    let logs_buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 400 {
+        let sec = i % 60
+        let id = i % 17
+        let sec_s = if sec < 10 { "0${sec}" } else { "${sec}" }
+        logs_buf.push_str("2026-01-01T00:00:${sec_s}Z INFO request id=${id} status=ok\n")
+        i += 1
+    }
+    let logs = logs_buf.to_str() ?? ""
+    let stream = compress_text(logs)
+    assert stream.len() < logs.len()
+    let d = dec_text_ok(stream)
+    assert d == logs
+}
+
+test "roundtrip utf8 samples" {
+    assert_text_roundtrip("plain ascii")
+    assert_text_roundtrip("héllo wörld — naïve café")
+    assert_text_roundtrip("日本語のテキストと中文混合")
+    assert_text_roundtrip("emoji: 🚀🧪📦 and combining e\u{0301}")
+    assert_text_roundtrip("line1\nline2\r\nline3\ttabbed")
+    assert_text_roundtrip("")
+}
+
+test "roundtrip pseudorandom inputs" {
+    let lens = Vec.new<u64>()
+    lens.push(0)
+    lens.push(1)
+    lens.push(7)
+    lens.push(64)
+    lens.push(300)
+    lens.push(2048)
+    lens.push(5000)
+    let li: u64 = 0
+    while li < lens.len() {
+        let len = lens[li]
+        let input = lcg_bytes(len, len + 19)
+        assert_roundtrip(input)
+        let repeated = Vec.new<u8>()
+        let n = len * 3 + 5
+        let k: u64 = 0
+        while k < n {
+            if input.len() > 0 {
+                repeated.push_byte(input[k % input.len()])
+            }
+            k += 1
+        }
+        assert_roundtrip(repeated)
+        li += 1
+    }
+}
+
+test "deterministic across repeated calls" {
+    let input = lcg_bytes(3000, 99)
+    let a = compress(input)
+    let b = compress(input)
+    assert bytes_eq(a.view_of(), b.view_of())
+    let c = compress_with(input, options_default()).bytes
+    assert bytes_eq(a.view_of(), c.view_of())
+}
+
+test "all levels roundtrip and are monotonic stable" {
+    let input = std.bytes.of_str(repeat_str("switchboard ", 500))
+    let lvls = Vec.new<CompressionLevel>()
+    lvls.push(CompressionLevel.Fast)
+    lvls.push(CompressionLevel.Default)
+    lvls.push(CompressionLevel.Best)
+    let sizes = Vec.new<u64>()
+    let i: u64 = 0
+    while i < lvls.len() {
+        let lvl = lvls[i]
+        let stream = compress_level(input, lvl)
+        let d = dec_ok(stream)
+        assert bytes_eq(d.view_of(), input.view_of())
+        sizes.push(stream.len())
+        let again = compress_level(input, lvl)
+        assert bytes_eq(stream.view_of(), again.view_of())
+        i += 1
+    }
+    let si: u64 = 0
+    while si < sizes.len() {
+        assert sizes[si] < input.len()
+        si += 1
+    }
+}
+
+test "options clamp out of range values" {
+    let input = b"abcabcabcabcabcabc"
+    let wild = CompressionOptions { min_match_len: 0, max_chain: 0 }
+    let stream = compress_with(input, wild).bytes
+    let d = dec_ok(stream)
+    assert bytes_eq(d.view_of(), input)
+
+    let huge = CompressionOptions { min_match_len: 100000, max_chain: 18446744073709551615u64 }
+    let stream2 = compress_with(input, huge).bytes
+    let d2 = dec_ok(stream2)
+    assert bytes_eq(d2.view_of(), input)
+}
+
+test "incompressible input uses stored method" {
+    let input = Vec.new<u8>()
+    input.push_byte(7u8)
+    input.push_byte(1u8)
+    input.push_byte(9u8)
+    input.push_byte(4u8)
+    input.push_byte(200u8)
+    let out = compress_with(input, options_default())
+    assert method_to_byte(out.method) == 0u8
+    assert method_err_name(out.bytes) == "ok"
+    assert method_byte_or(out.bytes, 9u8) == 0u8
+    assert out.bytes.len() == HEADER_LEN + input.len()
+    let d = dec_ok(out.bytes)
+    assert bytes_eq(d.view_of(), input.view_of())
+}
+
+test "inspect and header helpers" {
+    let input = std.bytes.of_str("inspection payload in inspection payload")
+    let stream = compress(input)
+    match inspect(stream) {
+        .Ok(info) => {
+            assert info.original_len == input.len()
+            assert info.stream_len == stream.len()
+            assert info.payload_len == stream.len() - HEADER_LEN
+            assert method_to_byte(info.method) == method_byte_or(stream, 9u8)
+            assert orig_len_or(stream, 0) == input.len()
+            assert is_valid_stream(stream)
+        }
+        .Err(e) => assert false,
+    }
+    let fp = fp_or_empty(stream)
+    assert fp.len() == 16
+    match analyze(stream) {
+        .Ok(stats) => {
+            assert stats.original_len == input.len()
+            assert stats.compressed_len == stream.len()
+            assert stats.ratio > 0.0
+        }
+        .Err(e) => assert false,
+    }
+}
+
+test "error cases are structural" {
+    assert decompress_err_name(Vec.new<u8>()) == "truncated_header"
+    let tiny = Vec.new<u8>()
+    tiny.push_byte(1u8)
+    tiny.push_byte(2u8)
+    assert method_err_name(tiny) == "truncated_header"
+
+    let base = std.bytes.of_str("some data some data")
+    let s1 = compress(base)
+    s1[0] = s1[0] ^ 0xffu8
+    assert decompress_err_name(s1) == "bad_magic"
+
+    let s2 = compress(base)
+    s2[4] = 99u8
+    assert decompress_err_name(s2) == "unknown_method"
+
+    let s3 = compress(base)
+    let cut = s3.slice(0, s3.len() - 1)
+    assert decompress_err_name(cut) != "ok"
+
+    assert error_message(CompressionError.BadMagic).len() > 0
+    assert error_message(CompressionError.TruncatedHeader).len() > 0
+    assert error_message(CompressionError.UnknownMethod).len() > 0
+    assert error_message(CompressionError.LengthMismatch).len() > 0
+    assert error_message(CompressionError.UnexpectedEof).len() > 0
+    assert error_message(CompressionError.InvalidDistance).len() > 0
+    assert error_message(CompressionError.InvalidMatchLength).len() > 0
+    assert error_message(CompressionError.InvalidCodeTable).len() > 0
+    assert error_message(CompressionError.Malformed).len() > 0
+    assert error_name(CompressionError.BadMagic) == "bad_magic"
+    assert error_name(CompressionError.LengthMismatch) == "length_mismatch"
+}
+
+test "corrupted streams never panic" {
+    let base = compress(std.bytes.of_str(repeat_str("the quick brown fox jumps over the lazy dog ", 40)))
+    let cut_lim = min_u64(base.len(), 40)
+    let cut: u64 = 0
+    while cut < cut_lim {
+        let part = base.slice(0, cut)
+        let _d = decompress(part)
+        cut += 1
+    }
+    let idx: u64 = 0
+    while idx < base.len() {
+        let copy = base.slice(0, base.len())
+        copy[idx] = copy[idx] ^ 0x5au8
+        let _d = decompress(copy)
+        let _i = inspect(copy)
+        idx += 1
+    }
+    let lens = Vec.new<u64>()
+    lens.push(0)
+    lens.push(1)
+    lens.push(2)
+    lens.push(5)
+    lens.push(9)
+    lens.push(10)
+    lens.push(64)
+    lens.push(257)
+    let li: u64 = 0
+    while li < lens.len() {
+        let len = lens[li]
+        let seed: u64 = 0
+        while seed < 8 {
+            let garbage = lcg_bytes(len, seed)
+            let _d = decompress(garbage)
+            let _i = inspect(garbage)
+            seed += 1
+        }
+        li += 1
+    }
+}
+
+test "codec wrapper matches free functions" {
+    let input = std.bytes.of_str("codec wrapper payload codec wrapper payload")
+    let codec = codec_from_level(CompressionLevel.Best)
+    let encoded = codec_encode(codec, input)
+    let direct = compress_with(input, codec_options(codec))
+    assert bytes_eq(encoded.view_of(), direct.bytes.view_of())
+    let dec = codec_dec_ok(codec, encoded)
+    assert bytes_eq(dec.view_of(), input.view_of())
+    let dc = codec_default()
+    let dopts = codec_options(dc)
+    assert dopts.min_match_len == 4
+    assert dopts.max_chain == 64
+}
+
+test "text and lines helpers" {
+    let lines = Vec.new<str>()
+    lines.push("alpha")
+    lines.push("beta")
+    lines.push("gamma")
+    lines.push("alpha")
+    lines.push("beta")
+    let stream = compress_lines(lines)
+    let txt = dec_text_ok(stream)
+    assert txt == "alpha\nbeta\ngamma\nalpha\nbeta"
+
+    let empty_lines = Vec.new<str>()
+    let empty_stream = compress_lines(empty_lines)
+    let et = dec_text_ok(empty_stream)
+    assert et == ""
+
+    let custom = compress_text_with("repeat repeat repeat repeat", level_options(CompressionLevel.Fast))
+    let ct = dec_text_ok(custom)
+    assert ct == "repeat repeat repeat repeat"
+
+    let inv = Vec.new<u8>()
+    inv.push_byte(0xffu8)
+    inv.push_byte(0xfeu8)
+    inv.push_byte(0xfdu8)
+    let stream2 = compress(inv)
+    match decompress_text(stream2) {
+        .Ok(_) => assert false,
+        .Err(e) => assert error_name(e) == "malformed",
+    }
+}
+
+test "stats are consistent" {
+    let input = std.bytes.of_str("statistics statistics statistics statistics statistics statistics")
+    let res = compress_with_stats(input, options_default())
+    let (stream, stats) = res
+    assert stats.original_len == input.len()
+    assert stats.compressed_len == stream.len()
+    assert stats.match_coverage > 0.0 && stats.match_coverage <= 1.0
+    assert stats.ratio <= 1.0
+
+    let res2 = compress_with_stats(Vec.new<u8>(), options_default())
+    let (empty_stream, empty_stats) = res2
+    assert empty_stats.ratio == 1.0
+    assert empty_stats.match_coverage == 0.0
+    let d = dec_ok(empty_stream)
+    assert d.len() == 0
+}
+
+test "lz tokens replay and window safety" {
+    let input = std.bytes.of_str("abcabcabcabc-abcabcabcabc")
+    let window = window_new(32)
+    let tokens = tokenize(input, mut window, 3)
+    match replay(tokens, input.len()) {
+        .Some(v) => assert bytes_eq(v.view_of(), input.view_of()),
+        .None => assert false,
+    }
+    match replay(tokens, input.len() + 1) {
+        .None => assert true,
+        .Some(v) => assert false,
+    }
+    let m1 = Vec.new<Token>()
+    m1.push(token_match(1, 3))
+    match replay(m1, 3) {
+        .None => assert true,
+        .Some(v) => assert false,
+    }
+    let m2 = Vec.new<Token>()
+    m2.push(token_literal(97u8))
+    m2.push(token_match(2, 1))
+    match replay(m2, 2) {
+        .None => assert true,
+        .Some(v) => assert false,
+    }
+
+    let long: Vec<u8> = Vec.filled(70000, 120u8)
+    let window2 = window_new(16)
+    let tokens2 = tokenize(long, mut window2, 4)
+    let ti: u64 = 0
+    while ti < tokens2.len() {
+        let t = tokens2[ti]
+        if t.kind == 1u8 {
+            assert t.distance >= 1 && t.distance <= WINDOW_SIZE
+            assert t.len <= MAX_MATCH_LEN
+        }
+        ti += 1
+    }
+    match replay(tokens2, long.len()) {
+        .Some(v) => assert bytes_eq(v.view_of(), long.view_of()),
+        .None => assert false,
+    }
+}
+
+test "repeatable compression of unicode heavy text" {
+    let text = repeat_str("日本語テキスト repeated 日本語テキスト repeated ", 50)
+    let a = compress_text(text)
+    let b = compress_text_with(text, options_default())
+    assert bytes_eq(a.view_of(), b.view_of())
+    assert a.len() < text.len() / 2
+    let d = dec_text_ok(a)
+    assert d == text
+}
+
+test "pinned encoded byte vectors match rust" {
+    let hello = std.bytes.of_str("hello world")
+    let h = compress(hello)
+    assert z1_hex_encode(h) == "53425a31000b00000068656c6c6f20776f726c64"
+
+    let abc = std.bytes.of_str("abcabcabcabcabcabcabcabcabcabc")
+    let a = compress(abc)
+    assert z1_hex_encode(a) == "53425a31011e0000000500610003620003630002180102000202dc4000e0"
+
+    let empty = compress(Vec.new<u8>())
+    assert z1_hex_encode(empty) == "53425a310000000000"
+
+    let tiny = std.bytes.of_str("abcabcabcabc")
+    assert z1_hex_encode(compress(tiny)) == "53425a31000c000000616263616263616263616263"
+}

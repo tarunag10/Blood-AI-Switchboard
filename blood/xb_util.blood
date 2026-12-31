@@ -1,0 +1,180 @@
+namespace switchboard
+
+// Shared string/number/JSON helpers for the extras commands. Everything here is
+// deterministic and allocation-only; no host state is read.
+
+pub const EXTRAS_VERSION: str = "0.1.0"
+
+/// Writes `s` to stdout; true when the write succeeded.
+pub fn xb_emit(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch {
+        e => false
+    }
+}
+
+/// Writes `s` to stderr.
+pub fn xb_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Fixed-point formatting with 0..=3 decimals (rounded half up, ASCII digits).
+pub fn xb_fixed(v: f64, decimals: u64) -> str {
+    let neg: bool = v < 0.0
+    let a: f64 = if neg { 0.0 - v } else { v }
+    let scale: u64 = if decimals == 0 { 1u64 } else if decimals == 1 { 10u64 } else if decimals == 2 { 100u64 } else { 1000u64 }
+    let scaled: f64 = a * scale.to_f64()
+    let rounded: u64 = (scaled + 0.5).to_u64()
+    let ip: u64 = rounded / scale
+    let fp: u64 = rounded % scale
+    let out = std.bytes.Bytes.new()
+    if neg && rounded > 0 { out.push_byte(45u8) }
+    out.push_str("${ip}")
+    if decimals > 0 {
+        out.push_byte(46u8)
+        let digits = "0123456789"
+        let padded: u64 = if decimals == 1 { fp } else if decimals == 2 { fp } else { fp }
+        if decimals == 3 {
+            out.push_byte(digits.byte((padded / 100) % 10))
+        }
+        if decimals >= 2 {
+            out.push_byte(digits.byte((padded / 10) % 10))
+        }
+        out.push_byte(digits.byte(padded % 10))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn xb_pad_right(s: str, w: u64) -> str {
+    if s.len() >= w { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    loop (i: u64 = s.len()) {
+        if i >= w { break }
+        out.push_byte(32u8)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn xb_pad_left(s: str, w: u64) -> str {
+    if s.len() >= w { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = s.len()) {
+        if i >= w { break }
+        out.push_byte(32u8)
+        continue(i + 1)
+    }
+    out.push_str(s)
+    out.to_str() ?? ""
+}
+
+/// Human-readable byte size using binary units.
+pub fn xb_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let kb: f64 = bytes.to_f64() / 1024.0
+    if kb < 1024.0 { return "${xb_fixed(kb, 1)} KB" }
+    let mb: f64 = kb / 1024.0
+    if mb < 1024.0 { return "${xb_fixed(mb, 1)} MB" }
+    "${xb_fixed(mb / 1024.0, 1)} GB"
+}
+
+/// Ratio in percent: out / in * 100, 0.0 when input is empty.
+pub fn xb_ratio_percent(in_bytes: u64, out_bytes: u64) -> f64 {
+    if in_bytes == 0 { return 0.0 }
+    out_bytes.to_f64() * 100.0 / in_bytes.to_f64()
+}
+
+/// Throughput in MB/s (1e6 bytes per second) from bytes and elapsed nanoseconds.
+pub fn xb_mbps(bytes: u64, ns: u64) -> f64 {
+    if ns == 0 { return 0.0 }
+    bytes.to_f64() * 1_000_000_000.0 / ns.to_f64() / 1_000_000.0
+}
+
+pub fn xb_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+/// Repeats `s` `n` times.
+pub fn xb_repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_str(s)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Repeats `s` `n` times joined by `sep`.
+pub fn xb_repeat_join(s: str, sep: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if i > 0 { out.push_str(sep) }
+        out.push_str(s)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// Appends `s` to `out` as a JSON string literal (quotes included).
+pub fn xb_push_jstr(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let n = s.len()
+    let hex = "0123456789abcdef"
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            let v = b.to_u64()
+            out.push_byte(hex.byte((v >> 4) & 15))
+            out.push_byte(hex.byte(v & 15))
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.push_byte(34u8)
+}
+
+pub fn xb_jstr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xb_push_jstr(mut out, s)
+    out.to_str() ?? ""
+}
+
+pub fn xb_push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn xb_push_num(mut out: std.bytes.Bytes, n: u64) {
+    out.push_str("${n}")
+}
+
+pub fn xb_push_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    out.push_str(xb_fixed(v, decimals))
+}
+
+/// Appends a JSON string array: `"a","b"` (no brackets).
+pub fn xb_push_str_items(mut out: std.bytes.Bytes, items: Vec<str>) {
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        xb_push_jstr(mut out, items[i])
+        continue(i + 1)
+    }
+}

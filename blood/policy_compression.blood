@@ -1,0 +1,216 @@
+namespace switchboard
+
+// Pure-logic port of src-tauri/src/cache_compression_policy.rs.
+// Recommends a compression profile from four-variant benchmark evidence; never
+// applies one. Unknown evidence and incomplete benchmarks fall back to
+// no_compression.
+
+@derive(Copy)
+pub enum CcpVariant {
+    NoCompression,
+    Normal,
+    CacheSafe,
+    Aggressive,
+}
+
+pub fn ccp_variant_snake(v: CcpVariant) -> str {
+    match v {
+        .NoCompression => "no_compression"
+        .Normal => "normal"
+        .CacheSafe => "cache_safe"
+        .Aggressive => "aggressive"
+    }
+}
+
+pub fn ccp_variant_debug(v: CcpVariant) -> str {
+    match v {
+        .NoCompression => "NoCompression"
+        .Normal => "Normal"
+        .CacheSafe => "CacheSafe"
+        .Aggressive => "Aggressive"
+    }
+}
+
+pub struct CcpResult {
+    pub variant: CcpVariant,
+    pub measured: bool,
+    pub sample_count: u64,
+    pub agent_success_rate_basis_points: u64,
+    pub relevant_fact_retention_basis_points: u64,
+    pub wrong_omission_rate_basis_points: u64,
+    pub input_tokens_saved_basis_points: u64,
+    pub prompt_cache_hit_rate_basis_points: u64,
+}
+
+pub struct CcpEvidence {
+    pub evidence_version: str,
+    pub deterministic_fixture_id: str,
+    pub results: Vec<CcpResult>,
+}
+
+pub struct CcpGate {
+    pub minimum_samples: u64,
+    pub minimum_agent_success_rate_basis_points: u64,
+    pub minimum_relevant_fact_retention_basis_points: u64,
+    pub maximum_wrong_omission_rate_basis_points: u64,
+}
+
+pub fn ccp_default_gate() -> CcpGate {
+    CcpGate {
+        minimum_samples: 30u64,
+        minimum_agent_success_rate_basis_points: 9_800u64,
+        minimum_relevant_fact_retention_basis_points: 9_900u64,
+        maximum_wrong_omission_rate_basis_points: 100u64,
+    }
+}
+
+pub struct CcpGateResult {
+    pub variant: CcpVariant,
+    pub eligible: bool,
+    pub reasons: Vec<str>,
+}
+
+pub struct CcpEvalOutcome {
+    pub ok: bool,
+    pub error: str,
+    pub results: Vec<CcpGateResult>,
+}
+
+pub fn ccp_evaluate_gate(evidence: CcpEvidence, gate: CcpGate) -> CcpEvalOutcome {
+    let seen_no = false
+    let seen_normal = false
+    let seen_safe = false
+    let seen_aggr = false
+    let bad_count = false
+    let i: u64 = 0
+    loop {
+        if i >= evidence.results.len() { break }
+        match evidence.results[i].variant {
+            .NoCompression => { seen_no = true }
+            .Normal => { seen_normal = true }
+            .CacheSafe => { seen_safe = true }
+            .Aggressive => { seen_aggr = true }
+        }
+        i += 1
+    }
+    if evidence.results.len() != 4u64 { bad_count = true }
+    if !(seen_no && seen_normal && seen_safe && seen_aggr) { bad_count = true }
+    if bad_count {
+        return CcpEvalOutcome {
+            ok: false,
+            error: "benchmark evidence must contain each of the four variants exactly once".clone(),
+            results: Vec.new<CcpGateResult>(),
+        }
+    }
+    if utrim(evidence.evidence_version).len() == 0 || utrim(evidence.deterministic_fixture_id).len() == 0 {
+        return CcpEvalOutcome {
+            ok: false,
+            error: "benchmark evidence requires version and deterministic fixture id".clone(),
+            results: Vec.new<CcpGateResult>(),
+        }
+    }
+    let out: Vec<CcpGateResult> = Vec.new<CcpGateResult>()
+    loop (j: u64 = 0) {
+        if j >= evidence.results.len() { break }
+        let r = evidence.results[j]
+        let reasons: Vec<str> = Vec.new<str>()
+        if !r.measured { reasons.push("success_not_measured".clone()) }
+        if r.sample_count < gate.minimum_samples { reasons.push("insufficient_samples".clone()) }
+        if r.agent_success_rate_basis_points < gate.minimum_agent_success_rate_basis_points {
+            reasons.push("agent_success_below_gate".clone())
+        }
+        if r.relevant_fact_retention_basis_points < gate.minimum_relevant_fact_retention_basis_points {
+            reasons.push("fact_retention_below_gate".clone())
+        }
+        if r.wrong_omission_rate_basis_points > gate.maximum_wrong_omission_rate_basis_points {
+            reasons.push("wrong_omission_above_gate".clone())
+        }
+        let eligible = reasons.len() == 0
+        out.push(CcpGateResult { variant: r.variant, eligible: eligible, reasons: reasons })
+        continue(j + 1)
+    }
+    CcpEvalOutcome { ok: true, error: "", results: out }
+}
+
+pub struct CcpInput {
+    pub cache_evidence_kind: str,
+    pub measured_sample_count: u64,
+    pub measured_hit_rate_basis_points: u64,
+    pub aggressive_user_opt_in: bool,
+}
+
+pub struct CcpRecommendation {
+    pub selected: CcpVariant,
+    pub reasons: Vec<str>,
+    pub gate_results: Vec<CcpGateResult>,
+}
+
+fn ccp_fallback(move gate_results: Vec<CcpGateResult>, reason: str) -> CcpRecommendation {
+    let reasons: Vec<str> = Vec.new<str>()
+    reasons.push(reason.clone())
+    reasons.push("conservative_no_compression_fallback".clone())
+    CcpRecommendation {
+        selected: CcpVariant.NoCompression,
+        reasons: reasons,
+        gate_results: gate_results,
+    }
+}
+
+pub fn ccp_recommend(input: CcpInput, evidence: CcpEvidence, gate: CcpGate) -> CcpRecommendation {
+    let outcome = ccp_evaluate_gate(evidence, gate)
+    if !outcome.ok {
+        let reasons: Vec<str> = Vec.new<str>()
+        reasons.push("invalid_benchmark_evidence".clone())
+        reasons.push(outcome.error.clone())
+        return CcpRecommendation {
+            selected: CcpVariant.NoCompression,
+            reasons: reasons,
+            gate_results: Vec.new<CcpGateResult>(),
+        }
+    }
+    let gate_results = outcome.results
+    let candidate = CcpVariant.Normal
+    let evidence_reason = ""
+    if input.cache_evidence_kind == "unknown" {
+        candidate = CcpVariant.Normal
+        evidence_reason = "prompt_cache_evidence_unknown_use_normal"
+    } else if input.cache_evidence_kind == "provider_declared" {
+        candidate = CcpVariant.CacheSafe
+        evidence_reason = "provider_declares_prompt_cache_preserve_prefix"
+    } else {
+        if input.measured_sample_count >= gate.minimum_samples && input.measured_hit_rate_basis_points >= 1_000u64 {
+            candidate = CcpVariant.CacheSafe
+            evidence_reason = "measured_prompt_cache_hits_preserve_prefix"
+        } else if input.aggressive_user_opt_in {
+            candidate = CcpVariant.Aggressive
+            evidence_reason = "low_measured_cache_value_with_aggressive_opt_in"
+        } else {
+            candidate = CcpVariant.Normal
+            evidence_reason = "low_or_insufficient_cache_evidence_use_normal"
+        }
+    }
+    let cand_debug = ccp_variant_debug(candidate)
+    let cand_snake = ccp_variant_snake(candidate)
+    if cand_snake == "aggressive" && !input.aggressive_user_opt_in {
+        return ccp_fallback(move gate_results, "aggressive_requires_explicit_user_opt_in")
+    }
+    let passes = false
+    loop (k: u64 = 0) {
+        if k >= gate_results.len() { break }
+        if ccp_variant_snake(gate_results[k].variant) == cand_snake {
+            passes = gate_results[k].eligible
+        }
+        continue(k + 1)
+    }
+    if !passes {
+        return ccp_fallback(move gate_results, "recommended_variant_failed_measured_gate:${cand_debug}")
+    }
+    let reasons: Vec<str> = Vec.new<str>()
+    reasons.push(evidence_reason.clone())
+    reasons.push("measured_success_gate_passed".clone())
+    CcpRecommendation {
+        selected: candidate,
+        reasons: reasons,
+        gate_results: gate_results,
+    }
+}

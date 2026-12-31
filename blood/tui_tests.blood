@@ -1,0 +1,142 @@
+namespace switchboard
+
+// Headless tests for dashboard snapshot text rendering and JSON structure.
+// No terminal host is opened: render_snapshot/dashboard_json are pure.
+
+fn t_tui_repo_with(n_langs: u64, n_dirs: u64) -> RepoSnapshot {
+    let langs: Vec<LangCount> = Vec.new<LangCount>()
+    loop (i: u64 = 0) {
+        if i >= n_langs { break }
+        langs.push(LangCount { name: "Lang${i}".clone(), files: i + 1u64, bytes: (n_langs - i) * 1024u64 })
+        continue(i + 1)
+    }
+    let dirs: Vec<DirCount> = Vec.new<DirCount>()
+    loop (i: u64 = 0) {
+        if i >= n_dirs { break }
+        dirs.push(DirCount { name: "dir${i}".clone(), files: i + 1u64, bytes: (n_dirs - i) * 1024u64 })
+        continue(i + 1)
+    }
+    RepoSnapshot {
+        path: "/tmp/project".clone(),
+        files: n_langs + n_dirs,
+        bytes: 4096u64,
+        languages: langs,
+        top_dirs: dirs,
+        estimated_tokens: 500u64,
+        token_text_bytes: 1000u64,
+        sample_bytes: 200u64,
+        sample_tokens_before: 100u64,
+        sample_tokens_after: 75u64,
+        savings_percent: 25.0,
+        estimated_tokens_saved: 125u64,
+        truncated: false,
+        ok: true,
+        detail: "scanned".clone(),
+    }
+}
+
+fn t_tui_case(engine: str, ok: bool) -> BenchCase {
+    let checks: Vec<str> = Vec.new<str>()
+    checks.push("synthetic".clone())
+    BenchCase {
+        engine: engine.clone(), fixture: "fixture".clone(), input_bytes: 1000u64, output_bytes: 500u64, ratio: 50.0,
+        ms: 0.5, mbps: 1.5, ns: 500_000u64, ok: ok, tokens_before: 100u64, tokens_after: 80u64, checks: checks,
+    }
+}
+
+fn t_tui_bench(ok: bool) -> BenchReport {
+    let cases: Vec<BenchCase> = Vec.new<BenchCase>()
+    cases.push(t_tui_case("sb_compress".clone(), ok))
+    cases.push(t_tui_case("sbz1".clone(), ok))
+    cases.push(t_tui_case("token_estimator".clone(), true))
+    let aggs: Vec<BenchAgg> = Vec.new<BenchAgg>()
+    aggs.push(BenchAgg { engine: "sb_compress".clone(), input_bytes: 2000u64, output_bytes: 1000u64, ratio: 50.0, ms: 1.0, mbps: 2.0, ns: 1_000_000u64, ok: ok })
+    aggs.push(BenchAgg { engine: "sbz1".clone(), input_bytes: 2000u64, output_bytes: 900u64, ratio: 45.0, ms: 0.5, mbps: 4.0, ns: 500_000u64, ok: ok })
+    aggs.push(BenchAgg { engine: "token_estimator".clone(), input_bytes: 2000u64, output_bytes: 700u64, ratio: 35.0, ms: 0.1, mbps: 20.0, ns: 100_000u64, ok: true })
+    BenchReport { iterations: 1u64, cases: cases, aggs: aggs, passed: if ok { 3u64 } else { 2u64 }, failed: if ok { 0u64 } else { 1u64 }, pass: ok }
+}
+
+fn t_tui_dash() -> Dashboard {
+    Dashboard { repo: t_tui_repo_with(10u64, 10u64), bench: t_tui_bench(true), version: EXTRAS_VERSION.clone() }
+}
+
+fn t_tui_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+fn t_tui_at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+test "snapshot headless top language and dir truncation" {
+    let s = render_snapshot(t_tui_dash())
+    assert s.contains("switchboard dashboard (extras 0.1.0)")
+    assert s.contains("repo: /tmp/project")
+    assert s.contains("languages (top 8):")
+    assert s.contains("Lang0")
+    assert s.contains("Lang7")
+    assert !s.contains("Lang8")
+    assert s.contains("... 2 more languages")
+    assert s.contains("top dirs (top 8):")
+    assert s.contains("dir0")
+    assert s.contains("dir7")
+    assert !s.contains("dir8")
+    assert s.contains("... 2 more directories")
+    assert s.contains("estimated token savings: 125 (25.0%)")
+}
+
+test "snapshot renders empty repo without sections crashing" {
+    let repo = RepoSnapshot {
+        path: "/tmp/empty".clone(), files: 0u64, bytes: 0u64, languages: Vec.new<LangCount>(), top_dirs: Vec.new<DirCount>(),
+        estimated_tokens: 0u64, token_text_bytes: 0u64, sample_bytes: 0u64, sample_tokens_before: 0u64, sample_tokens_after: 0u64,
+        savings_percent: 0.0, estimated_tokens_saved: 0u64, truncated: false, ok: true, detail: "empty directory".clone(),
+    }
+    let s = render_snapshot(Dashboard { repo: repo, bench: t_tui_bench(true), version: EXTRAS_VERSION.clone() })
+    assert s.contains("files: 0  bytes: 0 (0 B)  status: empty directory")
+    assert s.contains("languages (top 8):\n  (none)\n")
+    assert s.contains("top dirs (top 8):\n  (none)\n")
+    assert s.contains("sample: 0 bytes -> 0 -> 0 tokens (0.0% savings)")
+    assert s.contains("engines (quick bench, 1 iteration):")
+}
+
+test "snapshot footer keys and help are the final lines" {
+    let s = render_snapshot(t_tui_dash())
+    let lines: Vec<str> = s.lines()
+    assert lines.len() >= 3u64
+    let n = lines.len()
+    assert lines[n - 2u64].starts_with("keys: q quit  r refresh  j/k scroll  g/G top/bottom")
+    assert lines[n - 1u64].starts_with("help: extras bench --iterations N --json")
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        assert !lines[i].contains("\t")
+        assert lines[i].len() < 160u64
+        continue(i + 1)
+    }
+}
+
+test "snapshot shows failing engine and bench status" {
+    let d = Dashboard { repo: t_tui_repo_with(2u64, 2u64), bench: t_tui_bench(false), version: EXTRAS_VERSION.clone() }
+    let s = render_snapshot(d)
+    assert s.contains("FAIL")
+    assert s.contains("bench: FAIL (2/3 cases)")
+}
+
+test "dashboard json headless parse checks engines and repo counts" {
+    let js = dashboard_json(t_tui_dash())
+    let v: std.json.Value = std.json.decode<std.json.Value>(js)?
+    assert t_tui_get(v, "command").as_str() is .Some("tui")
+    assert t_tui_get(v, "schema").as_str() is .Some("extras.dashboard.v1")
+    assert t_tui_get(v, "version").as_str() is .Some("0.1.0")
+    let repo = t_tui_get(v, "repo")
+    assert t_tui_get(repo, "files").as_u64() == .Some(20u64)
+    assert t_tui_get(repo, "languages").is_array()
+    assert t_tui_get(t_tui_at(t_tui_get(repo, "languages"), 9u64), "name").as_str() is .Some("Lang9")
+    assert t_tui_get(repo, "topDirs").is_array()
+    let engines = t_tui_get(v, "engines")
+    assert engines.is_array()
+    assert t_tui_get(t_tui_at(engines, 0u64), "ratioPercent").as_f64() == .Some(50.0)
+    assert t_tui_get(t_tui_at(engines, 2u64), "engine").as_str() is .Some("token_estimator")
+    let bench = t_tui_get(v, "bench")
+    assert t_tui_get(bench, "pass").as_bool() == .Some(true)
+    assert t_tui_get(bench, "cases").as_u64() == .Some(3u64)
+}

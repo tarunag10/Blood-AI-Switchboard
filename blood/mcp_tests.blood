@@ -1,0 +1,380 @@
+namespace switchboard
+
+priv fn mcp_fsig(path: str, role: str, lang: str, tokens: u64, inc: bool) -> FileSig {
+    let reasons: Vec<str> = Vec.new<str>()
+    reasons.push("${role} extension")
+    FileSig { path: path.clone(), bytes: tokens * 4, role: role.clone(), language: lang.clone(), estimated_tokens: tokens, include_by_default: inc, reasons: reasons }
+}
+
+test "mcp json stringify matches JS pretty formatting and escapes" {
+    let s = match ri_parse_json("{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":\"e\\n\\\"\"}}") {
+        .Some(x) => ri_stringify_pretty(x),
+        .None => "PARSEFAIL",
+    }
+    assert s == "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null,\n    \"x\"\n  ],\n  \"c\": {\n    \"d\": \"e\\n\\\"\"\n  }\n}"
+    assert ri_stringify_pretty(ri_J.Obj(Vec.new<ri_JM>())) == "{}"
+    assert ri_stringify_pretty(ri_J.Arr(Vec.new<ri_J>())) == "[]"
+}
+
+test "mcp json parse preserves order, unicode and rejects trailing garbage" {
+    let s = match ri_parse_json("{\"z\":\"caf\\u00e9\",\"a\":[1,2],\"z\":\"last\"}") {
+        .Some(x) => ri_stringify_pretty(x),
+        .None => "FAIL",
+    }
+    assert s == "{\n  \"z\": \"last\",\n  \"a\": [\n    1,\n    2\n  ]\n}"
+    assert ri_parse_json("{\"a\":1} trailing") is .None
+    assert ri_parse_json("") is .None
+    assert ri_parse_json("[1,2") is .None
+    assert ri_json_quote("a\"b\n") == "\"a\\\"b\\n\""
+}
+
+test "mcp collate order follows ICU primary, diacritic and case rules" {
+    assert collate_cmp("a", "A") < 0
+    assert collate_cmp("a_b", "a-b") < 0
+    assert collate_cmp("a-b", "a.b") < 0
+    assert collate_cmp("a.b", "a1") < 0
+    assert collate_cmp("a1", "alpha") < 0
+    assert collate_cmp("Cargo.toml", "codex") < 0
+    assert collate_cmp("README.md", "package.json") > 0
+    assert collate_cmp("ab", "aB") < 0
+    assert collate_cmp("aB", "Ab") < 0
+    assert collate_cmp("ä.js", "apple.js") < 0
+    assert collate_cmp("a.js", "ä.js") < 0
+    assert collate_cmp("src/ünïcode.js", "Zebra.js") < 0
+    assert collate_cmp("文档.md", "a") > 0
+}
+
+test "mcp hash_string matches JS FNV over UTF-16 code units" {
+    assert hash_string("src/add.js:66") == "b6d99c0c"
+    assert hash_string("package.json:115") == "abcc0a36"
+    assert hash_string("ä.js:10") == "fdbb30bb"
+    assert hash_string("a") == "e40c292c"
+}
+
+test "mcp classify roles, languages and reasons" {
+    let a = classify("src/add.js", 66)
+    assert a.role == "source" && a.language == "JavaScript" && a.estimated_tokens == 17 && a.include_by_default
+    assert a.reasons.len() == 1 && a.reasons[0] == "source extension"
+    let b = classify("tests/add.test.js", 30)
+    assert b.role == "test" && b.language == "JavaScript" && b.reasons[0] == "test path"
+    let c = classify("package.json", 115)
+    assert c.role == "config" && c.language == "JSON"
+    let d = classify("README.md", 20)
+    assert d.role == "docs" && d.language == "Markdown"
+    let e = classify("docs/data.bin", 5)
+    assert e.role == "docs" && e.language == "Unknown" && e.reasons[0] == "documentation"
+    let f = classify("data/app.db", 10)
+    assert f.role == "generated" && f.include_by_default == false && f.reasons[0] == "secret-like path excluded"
+    let g = classify("Cargo.lock", 10)
+    assert g.role == "lockfile" && !g.include_by_default
+    let h = classify("assets/logo.png", 10)
+    assert h.role == "asset" && h.language == "Unknown" && !h.include_by_default
+    let i = classify("notes/unicode.txt", 10)
+    assert i.role == "unknown" && i.reasons.len() == 0
+    let j = classify("misc/thing.xyz", 10)
+    assert j.role == "unknown" && j.reasons.len() == 0
+    let k = classify(".env", 10)
+    assert k.role == "generated" && k.reasons[0] == "secret-like path excluded"
+    let l = classify("big.js", 1000001)
+    assert l.role == "generated" && l.reasons[0] == "large file skipped from default packs"
+}
+
+test "mcp secret-like path detection covers names and patterns" {
+    assert is_secret_like_path(".env")
+    assert is_secret_like_path(".env.local")
+    assert is_secret_like_path("config/.env.production")
+    assert is_secret_like_path(".env.example")
+    assert is_secret_like_path("secrets/key.txt")
+    assert is_secret_like_path("a/.aws/credentials")
+    assert is_secret_like_path(".cargo/credentials.toml")
+    assert is_secret_like_path("cert.pem")
+    assert is_secret_like_path("authkey_ABC.p8")
+    assert is_secret_like_path("logs/app.log")
+    assert !is_secret_like_path("src/app.js")
+    assert !is_secret_like_path("docs/.hidden/notes.md")
+}
+
+test "mcp path helpers" {
+    assert basename("a/b/c.js") == "c.js"
+    assert basename("single") == "single"
+    assert dirname_of("a/b/c.js") == "a/b"
+    assert dirname_of("single") == ""
+    assert extname("add.js") == ".js"
+    assert extname(".env") == ""
+    assert extname("noext") == ""
+    assert is_ignored_segment("node_modules")
+    assert is_ignored_segment("DIST")
+    assert !is_ignored_segment("src")
+}
+
+test "mcp numeric formatting helpers" {
+    assert fmt_commas(0) == "0"
+    assert fmt_commas(999) == "999"
+    assert fmt_commas(1000) == "1,000"
+    assert fmt_commas(1356614) == "1,356,614"
+    assert ri_estimate_tokens(0) == 1
+    assert ri_estimate_tokens(1) == 1
+    assert ri_estimate_tokens(5) == 2
+    assert savings_tenths(46, 68) == 324
+    assert savings_tenths(0, 0) == 0
+    assert savings_tenths(100, 100) == 0
+    assert tenths_to_js(324) == "32.4"
+    assert tenths_to_js(500) == "50"
+    assert tenths_fixed1(500) == "50.0"
+    assert tenths_fixed1(456) == "45.6"
+    assert hundredths_to_js(2400) == "24"
+    assert hundredths_to_js(2410) == "24.1"
+    assert hundredths_to_js(2415) == "24.15"
+}
+
+test "mcp symbol extraction across languages" {
+    assert extract_symbol_from_line("JavaScript", "export function add(a, b) {") is .Some(("add", "function"))
+    assert extract_symbol_from_line("TypeScript", "export default class Widget {") is .Some(("Widget", "class"))
+    assert extract_symbol_from_line("TypeScript", "interface User {") is .Some(("User", "trait"))
+    assert extract_symbol_from_line("React", "const onClick = (e) => {") is .Some(("onClick", "function"))
+    assert extract_symbol_from_line("JavaScript", "export const X = 1;") is .Some(("X", "const"))
+    assert extract_symbol_from_line("Rust", "pub fn start() -> u32 {") is .Some(("start", "function"))
+    assert extract_symbol_from_line("Rust", "pub struct Widget {") is .Some(("Widget", "struct"))
+    assert extract_symbol_from_line("Rust", "impl Widget {") is .None
+    assert extract_symbol_from_line("Python", "class Service:") is .Some(("Service", "class"))
+    assert extract_symbol_from_line("Python", "def main():") is .Some(("main", "function"))
+    assert extract_symbol_from_line("Swift", "protocol Runner {") is .Some(("Runner", "trait"))
+    assert extract_symbol_from_line("CSS", ".root { color: red; }") is .Some((".root", "const"))
+    assert extract_symbol_from_line("CSS", "#header { margin: 0; }") is .Some(("#header", "const"))
+    assert extract_symbol_from_line("HTML", "<div id=\"app\"></div>") is .Some(("app", "const"))
+    assert extract_symbol_from_line("HTML", "<div class=\"x\">") is .Some(("div", "const"))
+    assert extract_symbol_from_line("JavaScript", "  x = 1;") is .None
+}
+
+test "mcp file symbol extraction tracks parents and markdown headings" {
+    let js = "class App {\n  method() {\n    function inner() {}\n  }\n}\nexport function add() {}\n"
+    let syms = extract_file_symbols("src/app.js", "JavaScript", js, 10)
+    assert syms.len() == 3
+    assert syms[0].name == "App" && syms[0].kind == "class" && syms[0].line == 1 && syms[0].parent is .None
+    assert syms[1].name == "inner" && syms[1].line == 3 && syms[1].parent is .Some("App")
+    assert syms[2].name == "add" && syms[2].line == 6 && syms[2].parent is .None
+    let md = "# R2 Project\n\nIntro.\n\n## Usage\n\nRun.\n\n### Details\n\nMore.\n"
+    let ms = extract_file_symbols("README.md", "Markdown", md, 10)
+    assert ms.len() == 3
+    assert ms[0].name == "R2 Project" && ms[0].kind == "heading" && ms[0].parent is .None
+    assert ms[1].name == "Usage" && ms[1].parent is .Some("R2 Project")
+    assert ms[2].name == "Details" && ms[2].parent is .Some("Usage") && ms[2].line == 9
+}
+
+test "mcp import specifier extraction across languages" {
+    let js = "import { add } from \"./utils/math.js\";\nimport pad from 'left-pad';\nconst x = require(\"./x\");\nexport { y } from \"./y\";\n"
+    let specs = extract_import_specifiers(js, "JavaScript")
+    assert specs.len() == 4
+    assert specs[0] == "./utils/math.js"
+    assert specs[1] == "left-pad"
+    assert specs[2] == "./y"
+    assert specs[3] == "./x"
+    let py = "# comment\nimport os, sys.path\nfrom .utils.helper import greet\nfrom jobs.queue import run_job\n"
+    let ps = extract_import_specifiers(py, "Python")
+    assert ps.len() == 4
+    assert ps[0] == "py:os"
+    assert ps[1] == "py:sys/path"
+    assert ps[2] == "py:.utils/helper"
+    assert ps[3] == "py:jobs/queue"
+    let rs = "mod helper;\nuse crate::helper::run;\n"
+    let rs_specs = extract_import_specifiers(rs, "Rust")
+    assert rs_specs.len() == 2
+    assert rs_specs[0] == "./helper"
+    assert rs_specs[1] == "crate:helper::run"
+    let css = ".a { }\n@import \"./base.css\";\nbody { background: url(\"/img/bg.png\"); }\nbody { background: url(https://x/y.png); }\n"
+    let cs = extract_import_specifiers(css, "CSS")
+    assert cs.len() == 2
+    assert cs[0] == "./base.css"
+    assert cs[1] == "repo:img/bg.png"
+    let html = "<html><head><link rel=\"stylesheet\" href=\"/styles/main.css\"></head><body><img src=\"img/logo.png\"><script src=\"scripts/app.js\"></script></body></html>\n"
+    let hs = extract_import_specifiers(html, "HTML")
+    assert hs.len() == 3
+    assert hs[0] == "scripts/app.js"
+    assert hs[1] == "repo:styles/main.css"
+    assert hs[2] == "img/logo.png"
+    let sh = "#!/bin/sh\n./scripts/build.sh\nbash scripts/deploy.sh\n# ./scripts/ignored.sh\n"
+    let ss = extract_import_specifiers(sh, "Shell")
+    assert ss.len() == 2
+    assert ss[0] == "./scripts/build.sh"
+    assert ss[1] == "repo:scripts/deploy.sh"
+}
+
+test "mcp static import bindings for JS, Python and Rust" {
+    let js = "import pad from \"left-pad\";\nimport * as tools from \"./tools\";\nimport { add as plus, mul } from \"./utils/math.js\";\n"
+    let bs = extract_static_import_bindings(js, "JavaScript")
+    assert bs.len() == 4
+    assert bs[0].local == "pad" && bs[0].imported is .Some("default") && bs[0].specifier == "left-pad"
+    assert bs[1].local == "tools" && bs[1].imported is .None && bs[1].specifier == "./tools"
+    assert bs[2].local == "plus" && bs[2].imported is .Some("add") && bs[2].specifier == "./utils/math.js"
+    assert bs[3].local == "mul" && bs[3].imported is .Some("mul")
+    let py = "from utils.helper import greet as hello, bye\nfrom x import *\n"
+    let pbs = extract_static_import_bindings(py, "Python")
+    assert pbs.len() == 3
+    assert pbs[0].local == "hello" && pbs[0].imported is .Some("greet") && pbs[0].specifier == "py:utils.helper"
+    assert pbs[1].local == "bye" && pbs[1].imported is .Some("bye")
+    assert pbs[2].local == "*" && pbs[2].imported is .None
+    let rs = "use crate::helper::{run, other as alt};\nuse crate::utils::math;\n"
+    let rbs = extract_static_import_bindings(rs, "Rust")
+    assert rbs.len() == 3
+    assert rbs[0].local == "run" && rbs[0].imported is .Some("run") && rbs[0].specifier == "crate:helper"
+    assert rbs[1].local == "alt" && rbs[1].imported is .Some("other")
+    assert rbs[2].local == "math" && rbs[2].imported is .Some("math") && rbs[2].specifier == "crate:utils"
+}
+
+test "mcp resolve_import_specifier handles relative, crate, py and repo forms" {
+    let by = Map.new<str, u64>()
+    by.insert("src/utils/math.js".clone(), 0u64)
+    by.insert("src/tools/index.js".clone(), 1u64)
+    by.insert("src/helper.rs".clone(), 2u64)
+    by.insert("src/lib.rs".clone(), 3u64)
+    by.insert("jobs/queue.py".clone(), 4u64)
+    by.insert("scripts/deploy.sh".clone(), 5u64)
+    by.insert("styles/main.css".clone(), 6u64)
+    assert resolve_import_specifier("src/main.js", "./utils/math.js", by) is .Some("src/utils/math.js")
+    assert resolve_import_specifier("src/main.js", "./tools", by) is .Some("src/tools/index.js")
+    assert resolve_import_specifier("src/lib.rs", "crate:helper", by) is .Some("src/helper.rs")
+    assert resolve_import_specifier("server/worker.py", "py:jobs/queue", by) is .None
+    assert resolve_import_specifier("public/index.html", "repo:styles/main.css", by) is .Some("styles/main.css")
+    assert resolve_import_specifier("src/main.js", "./missing.js", by) is .None
+}
+
+test "mcp package metadata helpers" {
+    let pkg = "{\"scripts\":{\"test\":\"node tests/t.js\",\"build\":\"node scripts/build.js\",\"verify\":\"npm run test && npm run build\"},\"dependencies\":{\"left-pad\":\"1.0.0\"},\"devDependencies\":{\"jest\":\"29.0.0\"}}"
+    let deps = package_dependency_names(pkg)
+    assert deps.len() == 2
+    assert deps[0] == "left-pad"
+    assert deps[1] == "jest"
+    let scripts = package_scripts(pkg)
+    assert scripts.len() == 3
+    assert scripts[0].0 == "test" && scripts[0].1 == "node tests/t.js"
+    let runs = extract_package_run_specifiers("npm run test && npm run build && npx jest")
+    assert runs.len() == 2
+    assert runs[0] == "test"
+    assert runs[1] == "build"
+    assert package_name_from_specifier("@scope/pkg/sub") is .Some("@scope/pkg")
+    assert package_name_from_specifier("left-pad") is .Some("left-pad")
+    assert package_name_from_specifier("./x") is .None
+}
+
+test "mcp task ranking helpers" {
+    let terms = normalize_task_query_terms("implementation app feature UI state")
+    assert terms.len() == 4
+    assert terms[0] == "implementation"
+    assert terms[1] == "app"
+    assert terms[2] == "feature"
+    assert terms[3] == "state"
+    assert slugify_task_id("release_handoff") == "release_handoff"
+    assert slugify_task_id("Risk Review") == "risk_review"
+    assert slugify_task_id("!!!") == "context"
+    let cmds = task_commands_for_query("verification", ["test", "build", "smoke", "release"])
+    assert cmds.len() == 4
+    assert cmds[0] == "npm test"
+    assert cmds[1] == "npm run build"
+    assert cmds[2] == "npm run smoke:preflight"
+    assert cmds[3] == "npm run release:report:check"
+    let cmd2 = task_commands_for_query("implementation", ["feature"])
+    assert cmd2.len() == 1 && cmd2[0] == "npm test"
+    let hints = GraphHints { entrypoints: vec_with("src/main.js"), tests: Vec.new<str>(), config_hubs: vec_with("package.json"), dependency_hubs: vec_with("package.json"), reverse_hubs: Vec.new<str>() }
+    let r = rank_file_for_task(mcp_fsig("src/main.js", "source", "JavaScript", 10, true), ["main"], hints)
+    assert r.score == 18 + 18 + 16
+    assert r.reasons[0] == "source file"
+    assert r.reasons[1] == "likely entrypoint"
+    assert r.reasons[2] == "path matches \"main\""
+    let big = rank_file_for_task(mcp_fsig("src/main.js", "source", "JavaScript", 5000, true), [], hints)
+    assert big.score == 18 + 18 - 8
+    assert big.risks.len() == 1
+}
+
+test "mcp build_pack sorts, caps and computes savings" {
+    let files: Vec<FileSig> = Vec.new<FileSig>()
+    files.push(mcp_fsig("b.js", "source", "JavaScript", 20, true))
+    files.push(mcp_fsig("a.js", "source", "JavaScript", 10, true))
+    files.push(mcp_fsig("c.js", "test", "JavaScript", 5, true))
+    let included: Vec<u64> = Vec.new<u64>()
+    included.push(0u64)
+    included.push(1u64)
+    included.push(2u64)
+    let roles = ["source"]
+    let p = build_pack(files.view_of(), included.view_of(), "implementation", "Implementation Pack", "Purpose.", roles, 100)
+    assert p.files.len() == 2
+    assert p.files[0] == 1u64
+    assert p.files[1] == 0u64
+    assert p.estimated_tokens == 30
+    assert p.savings_tenths == 700
+    assert p.compressed == false
+}
+
+test "mcp repomap unavailable context and markdown fallback" {
+    let c = unavailable_repo_map("/r/docs/repo-map/COMPACT_CONTEXT.md".clone(), "/r/docs/repo-map/repo-map.json".clone())
+    assert !c.available
+    assert c.freshness == "missing"
+    assert c.summary.len() == 0
+    let j = repo_map_json(c)
+    assert ri_stringify_pretty(j).contains("\"freshness\": \"missing\"")
+}
+
+test "mcp manifest and agent templates" {
+    let ps = agent_profiles()
+    assert ps.len() == 13
+    assert ps[0].id == "claude" && ps[0].default_pack_id == "implementation"
+    assert ps[1].id == "codex" && ps[1].default_pack_id == "verification"
+    assert find_profile("goose") is .Some(_)
+    assert find_profile("nope") is .None
+    assert primary_agent_ids().contains("codex".clone())
+    assert !primary_agent_ids().contains("goose".clone())
+    let qs = api_query_templates()
+    assert qs.len() == 7
+    assert qs[0].command == "get_repo_manifest"
+    let d = dossier_for("goose")
+    assert d is .Some(_)
+    assert config_readiness_json("claude") is .None
+    assert config_readiness_json("gemini") is .Some(_)
+    assert dossier_for("gemini") is .Some(_)
+    assert dossier_for("zed") is .Some(_)
+    assert dossier_for("claude") is .None
+}
+
+test "mcp iso_now formats milliseconds" {
+    provide { std.sys.Clock.Test } {
+        let s = iso_now()
+        assert s.len() == 24
+        assert s.byte(10) == 84u8
+        assert s.byte(19) == 46u8
+        assert s.byte(23) == 90u8
+    }
+}
+
+test "mcp build_summary end to end on a small fixture repo" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("repo-intel-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.Fs.make_dir_all("${root}/tests")?
+        std.sys.Fs.make_dir_all("${root}/node_modules/pkg")?
+        std.sys.write_text("${root}/src/add.js", "export function add(a, b) {\n  return a + b;\n}\n")?
+        std.sys.write_text("${root}/tests/add.test.js", "import { add } from \"../src/add.js\";\nadd(1,2);\n")?
+        std.sys.write_text("${root}/package.json", "{\"name\":\"t\",\"scripts\":{\"test\":\"node tests/add.test.js\"}}\n")?
+        std.sys.write_text("${root}/README.md", "# Title\n\nBody\n")?
+        std.sys.write_text("${root}/.env", "SECRET=x\n")?
+        std.sys.write_text("${root}/node_modules/pkg/index.js", "export const x = 1;\n")?
+        let s = build_summary(root.clone())?
+        assert s.total_files == 5
+        assert s.indexed_files == 4
+        assert s.skipped_files == 1
+        assert s.packs.len() == 5
+        assert s.packs[0].id == "implementation"
+        assert s.packs[0].files.len() == 2
+        assert s.graph.symbols.len() >= 2
+        assert s.graph.likely_tests.len() == 1
+        let md = format_single_pack_markdown(s.clone(), s.packs[0].clone())
+        assert md.starts_with("# Implementation Pack: ${root}\n\nSource files likely needed feature work.\n")
+        assert md.contains("- src/add.js (source, JavaScript, ~12 tokens)")
+        assert md.contains("## Repo Graph Summary")
+        assert md.contains("Likely tests\n- tests/add.test.js")
+        let js = ri_stringify_pretty(summary_json(s))
+        assert js.contains("\"indexerVersion\": \"path-graph-v13\"")
+        assert js.contains("\"roleCounts\": {\n    \"source\": 1,\n    \"test\": 1,\n    \"config\": 1,\n    \"docs\": 1,\n    \"generated\": 1,\n    \"unknown\": 0\n  }") == false
+        assert js.contains("\"totalFiles\": 5")
+    }
+}

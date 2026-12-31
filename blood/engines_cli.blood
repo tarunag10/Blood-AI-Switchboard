@@ -1,0 +1,284 @@
+namespace switchboard
+
+// Headless CLI flags for the engines port: SB-Compress info/compression,
+// Codex thread DB backup restore, and log purge. Mirrors the flag order and
+// messages of src-tauri/src/cli_entry.rs for the flags implemented here.
+
+const ENG_USAGE: str = "Blood engines port (AI Switchboard deterministic engines)\n\nUsage:\n  engines --print-compression-engine-info\n  engines --compress-text TEXT [--compression-mode lossless|balanced|aggressive] [--token-budget N]\n  engines --restore-codex-thread-db-backup PATH\n  engines --purge-logs\n  engines --doctor-reset\n"
+
+priv fn eng_emit(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch {
+        e => false
+    }
+}
+
+priv fn eng_emit_line(s: str) -> bool needs { std.sys.Stdio } {
+    if eng_emit(s) {
+        return eng_emit("\n".clone())
+    }
+    false
+}
+
+// Strict Rust-compatible u64::from_str: optional '+', then ASCII digits only,
+// no overflow.
+pub fn parse_u64_rust(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0
+    if raw.byte(0) == 43u8 {
+        i = 1
+        if n == 1u64 { return .None }
+    }
+    let acc: u64 = 0
+    loop {
+        if i >= n { break }
+        let c = raw.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+// ---------------- --print-compression-engine-info ----------------
+
+pub fn engine_info_compact() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"engine\":")
+    push_json_str(mut out, "SB-Compress")
+    out.push_str(",\"version\":")
+    push_json_str(mut out, "1.0.0")
+    out.push_str(",\"modes\":[")
+    out.push_str("\"lossless\",\"balanced\",\"aggressive\"")
+    out.push_str("],\"passes\":[")
+    push_json_str(mut out, "json_minify")
+    out.push_byte(44u8)
+    push_json_str(mut out, "whitespace_normalize")
+    out.push_byte(44u8)
+    push_json_str(mut out, "log_fold")
+    out.push_byte(44u8)
+    push_json_str(mut out, "alias_table")
+    out.push_byte(44u8)
+    push_json_str(mut out, "extractive_anchor_guard")
+    out.push_str("]}")
+    bt(out)
+}
+
+pub fn engine_info_json() -> str {
+    pretty_json(engine_info_compact())
+}
+
+pub fn cmd_engine_info() -> u8 needs { std.sys.Stdio } {
+    if eng_emit_line(engine_info_json()) { return 0u8 }
+    1u8
+}
+
+// ---------------- --compress-text ----------------
+
+pub fn mode_from_label(label: str) -> Option<Mode> {
+    let l = ascii_lower(label)
+    if l == "lossless" { return .Some(Mode.Lossless) }
+    if l == "balanced" { return .Some(Mode.Balanced) }
+    if l == "aggressive" { return .Some(Mode.Aggressive) }
+    .None
+}
+
+pub fn compress_result_json(text: str, mode: Mode, token_budget: Option<u64>) -> str {
+    let opts = Options { mode: mode, token_budget: token_budget, keep_phrases: Vec.new<str>() }
+    pretty_json(result_json(compress_prompt(text, opts)))
+}
+
+pub fn cmd_compress_text(a: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let idx = arg_index(a, "--compress-text")
+    if idx == u64.MAX || idx + 1 >= a.len() {
+        std.sys.Stdio.eprintln("missing text for --compress-text")
+        return 2u8
+    }
+    let text = a[idx + 1]
+    let mode = Mode.Balanced
+    let mode_idx = arg_index(a, "--compression-mode")
+    if mode_idx != u64.MAX {
+        if mode_idx + 1 >= a.len() {
+            std.sys.Stdio.eprintln("missing mode for --compression-mode (lossless, balanced, aggressive)")
+            return 2u8
+        }
+        let raw_mode = a[mode_idx + 1]
+        match mode_from_label(raw_mode) {
+            .Some(m) => { mode = m }
+            .None => {
+                std.sys.Stdio.eprintln("unknown compression mode '${ascii_lower(raw_mode)}'")
+                return 2u8
+            }
+        }
+    }
+    let budget: Option<u64> = .None
+    let budget_idx = arg_index(a, "--token-budget")
+    if budget_idx != u64.MAX {
+        if budget_idx + 1 >= a.len() {
+            std.sys.Stdio.eprintln("missing value for --token-budget")
+            return 2u8
+        }
+        let raw_budget = a[budget_idx + 1]
+        match parse_u64_rust(raw_budget) {
+            .Some(v) => { budget = .Some(v) }
+            .None => {
+                std.sys.Stdio.eprintln("invalid token budget '${raw_budget}'")
+                return 2u8
+            }
+        }
+    }
+    if eng_emit_line(compress_result_json(text, mode, budget)) { return 0u8 }
+    1u8
+}
+
+// ---------------- --restore-codex-thread-db-backup ----------------
+
+// Rust Path::file_name semantics for the paths this flag receives: trailing
+// slashes are ignored; ".", "..", "/" and "" have no file name.
+pub fn path_file_name(path: str) -> Option<str> {
+    let n = path.len()
+    if n == 0u64 { return .None }
+    loop {
+        if n <= 1u64 { break }
+        if path.byte(n - 1) != 47u8 { break }
+        n -= 1
+    }
+    let trimmed = path[0..n]
+    if trimmed == "/" || trimmed == "." || trimmed == ".." { return .None }
+    // Last path component.
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if trimmed.byte(i) == 47u8 { start = i + 1 }
+        continue(i + 1)
+    }
+    let name = trimmed[start..n]
+    if name.len() == 0u64 { return .None }
+    .Some(name.clone())
+}
+
+pub fn path_parent_with_slash(path: str) -> str {
+    let n = path.len()
+    loop {
+        if n <= 1u64 { break }
+        if path.byte(n - 1) != 47u8 { break }
+        n -= 1
+    }
+    let trimmed = path[0..n]
+    let last: u64 = u64.MAX
+    loop (i: u64 = 0) {
+        if i >= trimmed.len() { break }
+        if trimmed.byte(i) == 47u8 { last = i }
+        continue(i + 1)
+    }
+    if last == u64.MAX { return "".clone() }
+    trimmed[0..last + 1].clone()
+}
+
+// Substring before the first occurrence of needle; None when absent.
+pub fn split_before_first(s: str, needle: str) -> Option<str> {
+    try {
+        let at = s.find(needle)?
+        .Some(s[0..at].clone())
+    } catch {
+        e => .None
+    }
+}
+
+fn codex_restore_json(restored: str, backup: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"restoredPath\":")
+    push_json_str(mut out, restored)
+    out.push_str(",\"backupPath\":")
+    push_json_str(mut out, backup)
+    out.push_byte(125u8)
+    pretty_json(bt(out))
+}
+
+pub fn cmd_restore_backup(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let idx = arg_index(a, "--restore-codex-thread-db-backup")
+    if idx == u64.MAX || idx + 1 >= a.len() {
+        std.sys.Stdio.eprintln("missing path for --restore-codex-thread-db-backup")
+        return 2u8
+    }
+    let path = a[idx + 1]
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => false }
+    if !exists {
+        std.sys.Stdio.eprintln("failed to restore Codex thread DB backup: Codex thread DB backup does not exist: ${path}")
+        return 1u8
+    }
+    let file_name = match path_file_name(path) {
+        .Some(v) => v
+        .None => {
+            std.sys.Stdio.eprintln("failed to restore Codex thread DB backup: Invalid Codex backup path: ${path}")
+            return 1u8
+        }
+    }
+    let original_name = match split_before_first(file_name, ".switchboard-backup-") {
+        .Some(v) => v
+        .None => {
+            std.sys.Stdio.eprintln("failed to restore Codex thread DB backup: Not a Switchboard Codex DB backup: ${file_name}")
+            return 1u8
+        }
+    }
+    let original = "${path_parent_with_slash(path)}${original_name}"
+    let copied = try {
+        std.sys.Fs.copy_file(path, original)?
+        true
+    } catch {
+        e => false
+    }
+    if !copied {
+        std.sys.Stdio.eprintln("failed to restore Codex thread DB backup: restoring Codex thread DB from ${path} to ${original}")
+        return 1u8
+    }
+    if eng_emit_line(codex_restore_json(original, path)) { return 0u8 }
+    1u8
+}
+
+// ---------------- --purge-logs / --doctor-reset ----------------
+
+fn purge_report_json(removed: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"purged\":true,\"removedPaths\":[")
+    loop (i: u64 = 0) {
+        if i >= removed.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, removed[i])
+        continue(i + 1)
+    }
+    out.push_str("],\"notes\":[")
+    push_json_str(mut out, "Persisted Activity feed facts were reset.")
+    out.push_byte(44u8)
+    push_json_str(mut out, "App-owned proxy logs were removed when a runtime log directory was provided.")
+    out.push_byte(44u8)
+    push_json_str(mut out, "Live proxy memory is not changed; restart the runtime after disabling full message logging.")
+    out.push_str("]}")
+    pretty_json(bt(out))
+}
+
+pub fn cmd_purge_logs() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let activity_facts = joinp(joinp(app_data_dir(), "config"), "activity-facts.json")
+    let exists = try { std.sys.Fs.exists(activity_facts)? } catch { e => false }
+    let removed: Vec<str> = Vec.new<str>()
+    if exists {
+        let ok = try {
+            std.os.unlink_bytes(std.bytes.of_str(activity_facts).view_of())?
+            true
+        } catch {
+            e => false
+        }
+        if ok {
+            removed.push(activity_facts)
+        }
+    }
+    if eng_emit_line(purge_report_json(removed)) { return 0u8 }
+    1u8
+}
+
+// ---------------- main ----------------

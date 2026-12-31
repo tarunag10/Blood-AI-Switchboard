@@ -336,17 +336,25 @@ parity against the Rust/Node reference implementations:
 - SB-Compress prompt-compression engine (`compress`)
 - harness status, router endpoint plan, workbench session serialize
 - repo-intelligence CLI (`repo-intelligence`, `harness session`, `router`, `optimize`)
-- desktop headless export flags (`--print-provider-presets`, `--print-provider-failover`,
-  `--print-request-log-summary`, `--export-request-log`, `--export-savings-ledger`,
-  `--print-usage-blocks`, `--print-mcp-registry`, `--print-skills-inventory`,
-  `--print-managed-footprint`, `--uninstall-dry-run`)
+  and the read-only Repo Memory MCP server (`--mcp-serve`)
+- SBZ1 framed byte codec (LZ77 + Huffman) and the remaining headless export flags
+  (`--print-provider-presets`, `--print-provider-failover`, `--print-compression-engine-info`,
+  `--compress-text`, `--print-request-log-summary`, `--export-request-log`,
+  `--export-savings-ledger`, `--print-usage-blocks`, `--print-mcp-registry`,
+  `--print-skills-inventory`, `--print-managed-footprint`, `--uninstall-dry-run`,
+  `--restore-codex-thread-db-backup`, `--purge-logs`, `--doctor-reset`)
+- policy engines (cache compression, LMcache promotion gate, semantic-cache
+  experiment, exact-cache gating, optimization engine lifecycle, token X-Ray)
+- Blood-native utilities: `bench` (engine benchmark/audit), `selfcheck`
+  (end-to-end engine self-verification) and `tui` (interactive/plain dashboard)
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$(command -v clang)   # Clang 16+ is required for native tests/builds
 cd blood
-blood test          # 98 tests
+blood test          # 206 tests
 blood build         # -> blood/switchboard
+./switchboard selfcheck && ./switchboard bench --iterations 2
 python3 parity/difftest.py && python3 parity/diff_test.py \
   && python3 parity/repo_intel_difftest.py && python3 parity/exports_diff_test.py
 ```

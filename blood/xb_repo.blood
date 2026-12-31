@@ -1,0 +1,401 @@
+namespace switchboard
+
+// Compact repository knowledge scan for the dashboard: file counts by top
+// directory and language, plus an SB-Compress sample-based token savings
+// estimate. Read-only; ignores build/VCS directories; bounded work.
+
+pub const XB_SCAN_MAX_FILES: u64 = 2500
+pub const XB_SCAN_MAX_DEPTH: u64 = 12
+pub const XB_SCAN_TOKEN_CAP: u64 = 2_000_000
+pub const XB_SCAN_SAMPLE_CAP: u64 = 262_144
+pub const XB_SCAN_FILE_MAX: u64 = 1_000_000
+
+pub struct LangCount {
+    pub name: str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+pub struct DirCount {
+    pub name: str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+pub struct RepoSnapshot {
+    pub path: str,
+    pub files: u64,
+    pub bytes: u64,
+    pub languages: Vec<LangCount>,
+    pub top_dirs: Vec<DirCount>,
+    pub estimated_tokens: u64,
+    pub token_text_bytes: u64,
+    pub sample_bytes: u64,
+    pub sample_tokens_before: u64,
+    pub sample_tokens_after: u64,
+    pub savings_percent: f64,
+    pub estimated_tokens_saved: u64,
+    pub truncated: bool,
+    pub ok: bool,
+    pub detail: str,
+}
+
+pub struct ScanState {
+    pub files: u64,
+    pub bytes: u64,
+    pub text_bytes: u64,
+    pub estimated_tokens: u64,
+    pub lang_names: Vec<str>,
+    pub lang_files: Vec<u64>,
+    pub lang_bytes: Vec<u64>,
+    pub dir_names: Vec<str>,
+    pub dir_files: Vec<u64>,
+    pub dir_bytes: Vec<u64>,
+    pub sample: std.bytes.Bytes,
+    pub sample_len: u64,
+    pub sample_partial: bool,
+    pub truncated: bool,
+    pub read_errors: u64,
+}
+
+fn xb_ignored_dir(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low == ".git" || low == "node_modules" || low == "dist" || low == "build" ||
+        low == "coverage" || low == "target" || low == ".next" || low == ".turbo" ||
+        low == "vendor" || low == ".venv" || low == "__pycache__" || low == ".pytest_cache" ||
+        low == ".cache" || low == ".idea"
+}
+
+fn xb_basename(path: str) -> str {
+    let n = path.len()
+    let last: u64 = 0
+    let found: bool = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if path.byte(i) == 47u8 {
+            last = i
+            found = true
+        }
+        continue(i + 1)
+    }
+    if found { path[last + 1..n].clone() } else { path.clone() }
+}
+
+fn xb_ext_lower(name: str) -> str {
+    let n = name.len()
+    let dot: u64 = 0
+    let has_dot: bool = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if name.byte(i) == 46u8 {
+            dot = i
+            has_dot = true
+        }
+        continue(i + 1)
+    }
+    if !has_dot || dot == 0 { return "".clone() }
+    let raw: str = name[dot..n].clone()
+    std.text.ascii_lower_str(raw)
+}
+
+fn xb_language_for(name: str) -> str {
+    let ext = xb_ext_lower(name)
+    if ext == ".blood" { return "Blood" }
+    if ext == ".rs" { return "Rust" }
+    if ext == ".md" || ext == ".mdx" { return "Markdown" }
+    if ext == ".json" { return "JSON" }
+    if ext == ".ts" { return "TypeScript" }
+    if ext == ".tsx" || ext == ".jsx" { return "React" }
+    if ext == ".js" || ext == ".mjs" || ext == ".cjs" { return "JavaScript" }
+    if ext == ".py" { return "Python" }
+    if ext == ".sh" || ext == ".bash" { return "Shell" }
+    if ext == ".swift" { return "Swift" }
+    if ext == ".toml" { return "TOML" }
+    if ext == ".yaml" || ext == ".yml" { return "YAML" }
+    if ext == ".css" { return "CSS" }
+    if ext == ".html" || ext == ".htm" { return "HTML" }
+    if ext == ".c" || ext == ".h" { return "C" }
+    if ext == ".cpp" || ext == ".cc" || ext == ".hpp" { return "C++" }
+    if ext == ".go" { return "Go" }
+    if ext == ".java" { return "Java" }
+    if ext == ".sql" { return "SQL" }
+    if ext == ".txt" { return "Text" }
+    if ext == ".lock" { return "Lock" }
+    if ext == ".xml" { return "XML" }
+    if ext == ".svg" { return "SVG" }
+    if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".webp" { return "Image" }
+    "Other".clone()
+}
+
+fn xb_first_seg(rel: str) -> str {
+    let n = rel.len()
+    loop (i: u64 = 0) {
+        if i >= n { break rel.clone() }
+        if rel.byte(i) == 47u8 { break rel[0..i].clone() }
+        continue(i + 1)
+    }
+}
+
+fn xb_find_name(names: Vec<str>, name: str) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= names.len() { break .None }
+        if names[i] == name { break .Some(i) }
+        continue(i + 1)
+    }
+}
+
+fn xb_bump_lang(mut st: ScanState, name: str, size: u64) {
+    let idx = xb_find_name(st.lang_names, name)
+    match idx {
+        .Some(i) => {
+            st.lang_files[i] += 1
+            st.lang_bytes[i] = st.lang_bytes[i].saturating_add(size)
+        }
+        .None => {
+            st.lang_names.push(name.clone())
+            st.lang_files.push(1u64)
+            st.lang_bytes.push(size)
+        }
+    }
+}
+
+fn xb_bump_dir(mut st: ScanState, name: str, size: u64) {
+    let idx = xb_find_name(st.dir_names, name)
+    match idx {
+        .Some(i) => {
+            st.dir_files[i] += 1
+            st.dir_bytes[i] = st.dir_bytes[i].saturating_add(size)
+        }
+        .None => {
+            st.dir_names.push(name.clone())
+            st.dir_files.push(1u64)
+            st.dir_bytes.push(size)
+        }
+    }
+}
+
+fn xb_scan_file(path: str, name: str, rel_prefix: str, mut st: ScanState) needs { std.sys.Fs } {
+    if st.files >= XB_SCAN_MAX_FILES {
+        st.truncated = true
+        return
+    }
+    let stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        e => .None
+    }
+    let size: u64 = match stat {
+        .Some(s) => s.len,
+        .None => 0u64,
+    }
+    st.files += 1
+    st.bytes = st.bytes.saturating_add(size)
+    let top: str = if rel_prefix.len() == 0 { "(root)".clone() } else { xb_first_seg(rel_prefix) }
+    xb_bump_dir(mut st, top, size)
+    xb_bump_lang(mut st, xb_language_for(name), size)
+
+    if size <= XB_SCAN_FILE_MAX && st.text_bytes < XB_SCAN_TOKEN_CAP {
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            e => .None
+        }
+        match text_opt {
+            .Some(text) => {
+                st.estimated_tokens = st.estimated_tokens.saturating_add(estimate_tokens(text))
+                st.text_bytes = st.text_bytes.saturating_add(text.len())
+                let remain = XB_SCAN_SAMPLE_CAP - st.sample_len
+                if remain > 0 {
+                    let take = if text.len() <= remain { text.len() } else { text.floor_char_boundary(remain) }
+                    let piece: str = text[0..take]
+                    st.sample.push_str(piece)
+                    st.sample_len += take
+                    if text.len() > take { st.sample_partial = true }
+                } else if text.len() > 0 {
+                    st.sample_partial = true
+                }
+            }
+            .None => {
+                st.read_errors += 1
+            }
+        }
+    } else if size > XB_SCAN_FILE_MAX {
+        st.read_errors += 1
+    }
+}
+
+fn xb_walk(dir_path: str, rel_prefix: str, depth: u64, mut st: ScanState) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir_path)?)
+    } catch {
+        e => .None
+    }
+    let .Some(entries) = entries_opt else { return }
+    loop (i: u64 = 0) {
+        if i >= entries.len() { break }
+        if st.files >= XB_SCAN_MAX_FILES {
+            st.truncated = true
+            break
+        }
+        let name = entries[i].name
+        let kind = entries[i].kind
+        let child = std.path.join(dir_path, name)
+        match kind {
+            std.sys.FileKind.Dir => {
+                if !xb_ignored_dir(name) && depth < XB_SCAN_MAX_DEPTH {
+                    let rel: str = if rel_prefix.len() == 0 { name.clone() } else { "${rel_prefix}/${name}" }
+                    xb_walk(child, rel, depth + 1, mut st)
+                }
+            },
+            std.sys.FileKind.File => {
+                xb_scan_file(child, name, rel_prefix, mut st)
+            },
+            _ => (),
+        }
+        continue(i + 1)
+    }
+}
+
+fn xb_sort_langs(names: Vec<str>, files: Vec<u64>, bytes: Vec<u64>) -> Vec<LangCount> {
+    let out: Vec<LangCount> = Vec.with_capacity<LangCount>(names.len())
+    let used: Vec<bool> = Vec.filled<bool>(names.len(), false)
+    loop (k: u64 = 0) {
+        if k >= names.len() { break }
+        let best: Option<u64> = .None
+        loop (i: u64 = 0) {
+            if i >= names.len() { break }
+            if used[i] { continue(i + 1) }
+            if best is .None {
+                best = .Some(i)
+            } else {
+                let .Some(b) = best else { break }
+                if bytes[i] > bytes[b] || (bytes[i] == bytes[b] && names[i] < names[b]) {
+                    best = .Some(i)
+                }
+            }
+            continue(i + 1)
+        }
+        let .Some(bi) = best else { break }
+        used[bi] = true
+        out.push(LangCount { name: names[bi].clone(), files: files[bi], bytes: bytes[bi] })
+        continue(k + 1)
+    }
+    out
+}
+
+fn xb_sort_dirs(names: Vec<str>, files: Vec<u64>, bytes: Vec<u64>) -> Vec<DirCount> {
+    let out: Vec<DirCount> = Vec.with_capacity<DirCount>(names.len())
+    let used: Vec<bool> = Vec.filled<bool>(names.len(), false)
+    loop (k: u64 = 0) {
+        if k >= names.len() { break }
+        let best: Option<u64> = .None
+        loop (i: u64 = 0) {
+            if i >= names.len() { break }
+            if used[i] { continue(i + 1) }
+            if best is .None {
+                best = .Some(i)
+            } else {
+                let .Some(b) = best else { break }
+                if bytes[i] > bytes[b] || (bytes[i] == bytes[b] && names[i] < names[b]) {
+                    best = .Some(i)
+                }
+            }
+            continue(i + 1)
+        }
+        let .Some(bi) = best else { break }
+        used[bi] = true
+        out.push(DirCount { name: names[bi].clone(), files: files[bi], bytes: bytes[bi] })
+        continue(k + 1)
+    }
+    out
+}
+
+/// Scans `path` and returns the compact repo knowledge snapshot.
+pub fn scan_repo(path: str) -> RepoSnapshot needs { std.sys.Fs } {
+    let first_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(path)?)
+    } catch {
+        e => .None
+    }
+    if first_opt is .None {
+        return RepoSnapshot {
+            path: path.clone(),
+            files: 0u64,
+            bytes: 0u64,
+            languages: Vec.new<LangCount>(),
+            top_dirs: Vec.new<DirCount>(),
+            estimated_tokens: 0u64,
+            token_text_bytes: 0u64,
+            sample_bytes: 0u64,
+            sample_tokens_before: 0u64,
+            sample_tokens_after: 0u64,
+            savings_percent: 0.0,
+            estimated_tokens_saved: 0u64,
+            truncated: false,
+            ok: false,
+            detail: "path is not a readable directory".clone(),
+        }
+    }
+    let st = ScanState {
+        files: 0u64,
+        bytes: 0u64,
+        text_bytes: 0u64,
+        estimated_tokens: 0u64,
+        lang_names: Vec.new<str>(),
+        lang_files: Vec.new<u64>(),
+        lang_bytes: Vec.new<u64>(),
+        dir_names: Vec.new<str>(),
+        dir_files: Vec.new<u64>(),
+        dir_bytes: Vec.new<u64>(),
+        sample: std.bytes.Bytes.with_capacity(XB_SCAN_SAMPLE_CAP),
+        sample_len: 0u64,
+        sample_partial: false,
+        truncated: false,
+        read_errors: 0u64,
+    }
+    xb_walk(path, "", 0u64, mut st)
+
+    let sample_text = st.sample.to_str() ?? ""
+    let sample_before: u64 = 0
+    let sample_after: u64 = 0
+    let savings: f64 = 0.0
+    if sample_text.len() > 0 {
+        let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+        let r = compress_prompt(sample_text, opts)
+        sample_before = r.estimated_tokens_before
+        sample_after = r.estimated_tokens_after
+        savings = match r.estimated_token_savings_percent {
+            .Some(v) => v,
+            .None => 0.0,
+        }
+    }
+    let est_saved: u64 = (st.estimated_tokens.to_f64() * savings / 100.0).round().to_u64()
+    let langs = xb_sort_langs(st.lang_names, st.lang_files, st.lang_bytes)
+    let dirs = xb_sort_dirs(st.dir_names, st.dir_files, st.dir_bytes)
+    let detail: str = if st.files == 0 {
+        "empty directory".clone()
+    } else if st.truncated {
+        "file cap reached".clone()
+    } else if st.sample_partial {
+        "sample capped".clone()
+    } else {
+        "scanned".clone()
+    }
+    RepoSnapshot {
+        path: path.clone(),
+        files: st.files,
+        bytes: st.bytes,
+        languages: langs,
+        top_dirs: dirs,
+        estimated_tokens: st.estimated_tokens,
+        token_text_bytes: st.text_bytes,
+        sample_bytes: sample_text.len(),
+        sample_tokens_before: sample_before,
+        sample_tokens_after: sample_after,
+        savings_percent: savings,
+        estimated_tokens_saved: est_saved,
+        truncated: st.truncated,
+        ok: true,
+        detail: detail,
+    }
+}

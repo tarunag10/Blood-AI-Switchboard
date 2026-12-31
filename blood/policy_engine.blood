@@ -1,0 +1,328 @@
+namespace switchboard
+
+// Pure-logic ports of:
+//  - src-tauri/src/optimization_engine.rs (lifecycle/health mapping + profiles)
+//  - src-tauri/src/tool_manager/compression_profiles.rs (preset registry)
+//  - src-tauri/src/token_xray.rs (model registry, pressure bands, labels,
+//    opacity ids, freshness, confidence ranks)
+
+pub const HEADROOM_ENGINE_ID: str = "headroom"
+
+// ---------------- compression profile presets ----------------
+
+pub struct OptAdvanced {
+    pub compress_user_messages: bool,
+    pub compress_tool_results: bool,
+    pub compress_history: bool,
+    pub output_shaper: bool,
+}
+
+pub struct OptPreset {
+    pub id: str,
+    pub label: str,
+    pub description: str,
+    pub headroom_mode: str,
+    pub verbosity_level: u64,
+    pub savings_mode: str,
+    pub advanced: OptAdvanced,
+}
+
+pub fn opt_default_advanced() -> OptAdvanced {
+    OptAdvanced {
+        compress_user_messages: true,
+        compress_tool_results: false,
+        compress_history: false,
+        output_shaper: true,
+    }
+}
+
+pub fn opt_preset(id: str) -> Option<OptPreset> {
+    if id == "balanced" {
+        return .Some(OptPreset {
+            id: "balanced".clone(),
+            label: "Balanced".clone(),
+            description: "Matches the shipped default: token mode, user-message compression, output shaper level 2, and balanced savings profile.".clone(),
+            headroom_mode: "token".clone(),
+            verbosity_level: 2u64,
+            savings_mode: "balanced".clone(),
+            advanced: OptAdvanced {
+                compress_user_messages: true,
+                compress_tool_results: false,
+                compress_history: false,
+                output_shaper: true,
+            },
+        })
+    }
+    if id == "aggressive" {
+        return .Some(OptPreset {
+            id: "aggressive".clone(),
+            label: "Aggressive".clone(),
+            description: "Higher savings with more tool-result interception and compaction-oriented savings env. Best when latency is acceptable.".clone(),
+            headroom_mode: "token".clone(),
+            verbosity_level: 3u64,
+            savings_mode: "aggressive".clone(),
+            advanced: OptAdvanced {
+                compress_user_messages: true,
+                compress_tool_results: true,
+                compress_history: true,
+                output_shaper: true,
+            },
+        })
+    }
+    if id == "codex-heavy" {
+        return .Some(OptPreset {
+            id: "codex-heavy".clone(),
+            label: "Codex-heavy".clone(),
+            description: "Optimizes for Codex/OpenAI sessions with aggressive tool-result interception and user-message compression.".clone(),
+            headroom_mode: "token".clone(),
+            verbosity_level: 2u64,
+            savings_mode: "aggressive".clone(),
+            advanced: OptAdvanced {
+                compress_user_messages: true,
+                compress_tool_results: true,
+                compress_history: false,
+                output_shaper: true,
+            },
+        })
+    }
+    if id == "claude-cache-safe" {
+        return .Some(OptPreset {
+            id: "claude-cache-safe".clone(),
+            label: "Claude cache-safe".clone(),
+            description: "Conservative profile that avoids user-message and output shaping changes that can disturb Claude prefix-cache stability.".clone(),
+            headroom_mode: "token".clone(),
+            verbosity_level: 1u64,
+            savings_mode: "balanced".clone(),
+            advanced: OptAdvanced {
+                compress_user_messages: false,
+                compress_tool_results: false,
+                compress_history: false,
+                output_shaper: false,
+            },
+        })
+    }
+    .None
+}
+
+pub fn opt_preset_exists(id: str) -> bool {
+    match opt_preset(id) {
+        .Some(p) => true
+        .None => false
+    }
+}
+
+pub fn opt_effective_savings_mode(advanced: OptAdvanced, preset_savings_mode: str) -> str {
+    if advanced.compress_tool_results || advanced.compress_history {
+        "aggressive".clone()
+    } else {
+        preset_savings_mode
+    }
+}
+
+pub struct OptProfileView {
+    pub version: u64,
+    pub preset_id: str,
+    pub effective_savings_mode: str,
+    pub advanced: OptAdvanced,
+}
+
+pub fn opt_profile_view(version: u64, preset_id: str, move advanced: OptAdvanced) -> Option<OptProfileView> {
+    match opt_preset(preset_id) {
+        .Some(preset) => .Some(OptProfileView {
+            version: version,
+            preset_id: preset.id,
+            effective_savings_mode: opt_effective_savings_mode(advanced, preset.savings_mode),
+            advanced: advanced,
+        })
+        .None => .None
+    }
+}
+
+// ---------------- lifecycle + health ----------------
+
+pub fn opt_lifecycle_state(installed: bool, starting: bool, running: bool, paused: bool) -> str {
+    if !installed {
+        return "not_installed".clone()
+    }
+    if starting {
+        return "starting".clone()
+    }
+    if running {
+        return "running".clone()
+    }
+    if paused {
+        return "paused".clone()
+    }
+    "stopped".clone()
+}
+
+pub struct OptHealth {
+    pub status: str,
+    pub detail: str,
+}
+
+pub fn opt_health(
+    installed: bool,
+    starting: bool,
+    running: bool,
+    paused: bool,
+    proxy_reachable: bool,
+    startup_error: Option<str>,
+) -> OptHealth {
+    if !installed {
+        return OptHealth {
+            status: "unavailable".clone(),
+            detail: "The managed Headroom runtime is not installed.".clone(),
+        }
+    }
+    let state = opt_lifecycle_state(installed, starting, running, paused)
+    let has_error = false
+    let error_text = ""
+    match startup_error {
+        .Some(e) => { has_error = true; error_text = e.clone() }
+        .None => ()
+    }
+    if has_error || (!paused && !starting && !proxy_reachable) {
+        let detail = if has_error {
+            error_text.clone()
+        } else {
+            "Headroom is expected to be active but its local proxy is unreachable.".clone()
+        }
+        return OptHealth { status: "degraded".clone(), detail: detail }
+    }
+    if state == "running" {
+        return OptHealth {
+            status: "healthy".clone(),
+            detail: "Headroom is running and its local proxy is reachable.".clone(),
+        }
+    }
+    if state == "starting" {
+        return OptHealth { status: "inactive".clone(), detail: "Headroom is starting.".clone() }
+    }
+    if state == "paused" {
+        return OptHealth { status: "inactive".clone(), detail: "Headroom is paused.".clone() }
+    }
+    OptHealth { status: "inactive".clone(), detail: "Headroom is stopped.".clone() }
+}
+
+// ---------------- token x-ray pure helpers ----------------
+
+pub struct XrayModel {
+    pub id: str,
+    pub context_limit: u64,
+}
+
+// Registry order matters: first entry whose id is a substring wins.
+pub fn xray_known_model(value: str) -> Option<XrayModel> {
+    let models: Vec<XrayModel> = xray_model_registry()
+    let lowered = ascii_lower(value)
+    let found: Option<XrayModel> = .None
+    loop (i: u64 = 0) {
+        if i >= models.len() { break }
+        if found is .None {
+            if lowered.contains(models[i].id) {
+                found = .Some(XrayModel { id: models[i].id.clone(), context_limit: models[i].context_limit })
+            }
+        }
+        continue(i + 1)
+    }
+    found
+}
+
+pub fn xray_model_registry() -> Vec<XrayModel> {
+    let v: Vec<XrayModel> = Vec.new<XrayModel>()
+    v.push(XrayModel { id: "gemini-2.5-flash-lite".clone(), context_limit: 1_048_576u64 })
+    v.push(XrayModel { id: "gemini-2.5-flash".clone(), context_limit: 1_048_576u64 })
+    v.push(XrayModel { id: "gemini-2.5-pro".clone(), context_limit: 1_048_576u64 })
+    v.push(XrayModel { id: "gemini-2.0-flash".clone(), context_limit: 1_048_576u64 })
+    v.push(XrayModel { id: "claude-3-5-sonnet".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "claude-3-5-haiku".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "claude-3-haiku".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "claude-3-7-sonnet".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "claude-sonnet-4".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "claude-opus-4".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "gpt-4.1-mini".clone(), context_limit: 1_047_576u64 })
+    v.push(XrayModel { id: "gpt-4.1-nano".clone(), context_limit: 1_047_576u64 })
+    v.push(XrayModel { id: "gpt-4.1".clone(), context_limit: 1_047_576u64 })
+    v.push(XrayModel { id: "gpt-4o-mini".clone(), context_limit: 128_000u64 })
+    v.push(XrayModel { id: "gpt-4o".clone(), context_limit: 128_000u64 })
+    v.push(XrayModel { id: "o4-mini".clone(), context_limit: 200_000u64 })
+    v.push(XrayModel { id: "o3".clone(), context_limit: 200_000u64 })
+    v
+}
+
+pub struct XrayPressure {
+    pub band: str,
+    pub limit_tokens: Option<u64>,
+    pub percent: Option<f64>,
+    pub limit_source: str,
+}
+
+pub fn xray_pressure_band(percent: f64) -> str {
+    if percent >= 85.0 { return "critical".clone() }
+    if percent >= 70.0 { return "high".clone() }
+    if percent >= 50.0 { return "elevated".clone() }
+    "normal".clone()
+}
+
+pub fn xray_context_pressure(used_tokens: u64, model: Option<XrayModel>) -> XrayPressure {
+    match model {
+        .None => XrayPressure {
+            band: "unavailable".clone(),
+            limit_tokens: .None,
+            percent: .None,
+            limit_source: "unavailable".clone(),
+        }
+        .Some(m) => {
+            let percent = (used_tokens.to_f64() / m.context_limit.to_f64()) * 100.0
+            XrayPressure {
+                band: xray_pressure_band(percent),
+                limit_tokens: .Some(m.context_limit),
+                percent: .Some(percent),
+                limit_source: "static_model_registry:${m.id}",
+            }
+        }
+    }
+}
+
+pub fn xray_safe_agent_label(value: str) -> str {
+    let v = ascii_lower(value)
+    if v.contains("claude") { return "Claude Code".clone() }
+    if v.contains("codex") { return "Codex".clone() }
+    if v.contains("cursor") { return "Cursor".clone() }
+    if v.contains("windsurf") { return "Windsurf".clone() }
+    "Local agent".clone()
+}
+
+pub fn xray_safe_provider_label(value: str) -> str {
+    let v = ascii_lower(value)
+    if v.contains("anthropic") || v.contains("claude") { return "Anthropic".clone() }
+    if v.contains("openai") || v.contains("gpt-") || v.contains("/o3") { return "OpenAI".clone() }
+    if v.contains("google") || v.contains("gemini") { return "Google".clone() }
+    if v.contains("ollama") { return "Ollama".clone() }
+    "Unknown provider".clone()
+}
+
+pub fn xray_confidence_rank(value: str) -> u8 {
+    if value == "measured" { return 0u8 }
+    if value == "estimated" { return 1u8 }
+    if value == "inferred" { return 2u8 }
+    3u8
+}
+
+// Age of the newest observed event; `observed` false maps to unavailable.
+pub fn xray_freshness(observed: bool, age_seconds: i64) -> str {
+    if !observed { return "unavailable".clone() }
+    if age_seconds <= 120i64 { return "live".clone() }
+    if age_seconds <= 1800i64 { return "recent".clone() }
+    "stale".clone()
+}
+
+// "event-" + first 16 hex chars of SHA-256(value) (Rust: format!("event-{:x}")[..22]).
+pub fn xray_opaque_event_id(value: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(value).view_of())
+    let digest = h.finish()
+    let hex = std.enc.hex_str(digest)
+    "event-${hex[0..16]}"
+}

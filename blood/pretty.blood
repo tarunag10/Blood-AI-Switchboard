@@ -1,0 +1,79 @@
+namespace switchboard
+
+// serde_json-compatible pretty printing (two-space indent) of a compact JSON
+// document produced by our own serializers. Values are copied verbatim so the
+// result is byte-identical to serde_json::to_string_pretty for the documents
+// we emit (see difftest.py).
+
+priv fn json_string_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    loop (i: u64 = start + 1) {
+        if i >= n { return n }
+        let c = src.byte(i)
+        if c == 92u8 {
+            continue(i + 2)
+        }
+        if c == 34u8 {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    loop (i: u64 = 0) {
+        if i >= depth { break }
+        out.push_str("  ")
+        continue(i + 1)
+    }
+}
+
+pub fn pretty_json(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let depth: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = src.byte(i)
+        if c == 34u8 {
+            let e = json_string_end(src, i)
+            out.push_str(src[i..e + 1])
+            continue(e + 1)
+        }
+        if c == 123u8 || c == 91u8 {
+            if i + 1 < n {
+                let d = src.byte(i + 1)
+                if (c == 123u8 && d == 125u8) || (c == 91u8 && d == 93u8) {
+                    out.push_byte(c)
+                    out.push_byte(d)
+                    continue(i + 2)
+                }
+            }
+            out.push_byte(c)
+            depth += 1
+            out.push_byte(10u8)
+            push_indent(mut out, depth)
+            continue(i + 1)
+        }
+        if c == 125u8 || c == 93u8 {
+            if depth > 0 { depth -= 1 }
+            out.push_byte(10u8)
+            push_indent(mut out, depth)
+            out.push_byte(c)
+            continue(i + 1)
+        }
+        if c == 44u8 {
+            out.push_byte(44u8)
+            out.push_byte(10u8)
+            push_indent(mut out, depth)
+            continue(i + 1)
+        }
+        if c == 58u8 {
+            out.push_str(": ")
+            continue(i + 1)
+        }
+        out.push_byte(c)
+        continue(i + 1)
+    }
+    bt(out)
+}

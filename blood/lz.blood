@@ -1,0 +1,169 @@
+namespace switchboard
+
+// Port of switchboard-core compression/lz.rs.
+// LZ77-style greedy matcher over a 32 KiB sliding window: a fixed-size hash
+// table (head) plus a position-indexed previous-link table (prev).
+// Token is a plain Copy struct; kind 0 = literal, kind 1 = match.
+
+pub const WINDOW_SIZE: u64 = 32768
+pub const MAX_MATCH_LEN: u64 = 258
+pub const MIN_MATCH_LEN: u64 = 3
+
+priv const HASH_SIZE: u64 = 32768
+priv const HASH_MASK: u64 = 32767
+priv const NO_POS: u64 = 4294967295
+
+@derive(Copy)
+pub struct Token {
+    pub kind: u8
+    pub literal: u8
+    pub distance: u64
+    pub len: u64
+}
+
+pub fn token_literal(b: u8) -> Token {
+    Token { kind: 0u8, literal: b, distance: 0, len: 0 }
+}
+
+pub fn token_match(distance: u64, len: u64) -> Token {
+    Token { kind: 1u8, literal: 0u8, distance: distance, len: len }
+}
+
+pub struct Window {
+    pub max_chain: u64,
+    pub head: Vec<u64>,
+    pub prev: Vec<u64>,
+}
+
+pub fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn z1_sat_add(a: u64, b: u64) -> u64 {
+    if a > 18446744073709551615u64 - b { 18446744073709551615u64 } else { a + b }
+}
+
+pub fn window_new(max_chain: u64) -> Window {
+    Window {
+        max_chain: clamp_u64(max_chain, 1u64, 1024u64),
+        head: Vec.filled(HASH_SIZE, NO_POS),
+        prev: Vec.new<u64>(),
+    }
+}
+
+priv fn hash_at(input: [u8], pos: u64) -> u64 {
+    let a = input[pos].to_u64()
+    let b = input[pos + 1].to_u64()
+    let c = input[pos + 2].to_u64()
+    ((a << 10) ^ (b << 5) ^ c) & HASH_MASK
+}
+
+// Tokenizes input using greedy longest-match search.
+pub fn tokenize(input: [u8], mut window: Window, min_match_len: u64) -> Vec<Token> {
+    let len = input.len()
+    let minm = clamp_u64(min_match_len, MIN_MATCH_LEN, MAX_MATCH_LEN)
+    window.prev = Vec.filled(len, NO_POS)
+    window.head = Vec.filled(HASH_SIZE, NO_POS)
+
+    let tokens = Vec.new<Token>()
+    let pos: u64 = 0
+    while pos < len {
+        let best_len: u64 = 0
+        let best_distance: u64 = 0
+
+        if pos + MIN_MATCH_LEN <= len {
+            let h = hash_at(input, pos)
+            let candidate: u64 = window.head[h]
+            let chain: u64 = 0
+            while candidate != NO_POS && chain < window.max_chain {
+                let cpos = candidate
+                if cpos >= pos { break }
+                let distance = pos - cpos
+                if distance <= WINDOW_SIZE {
+                    let max_len = min_u64(len - pos, MAX_MATCH_LEN)
+                    let mlen: u64 = 0
+                    while mlen < max_len {
+                        if input[cpos + mlen] != input[pos + mlen] { break }
+                        mlen += 1
+                    }
+                    if mlen >= minm && (mlen > best_len || (mlen == best_len && distance < best_distance)) {
+                        best_len = mlen
+                        best_distance = distance
+                        if mlen >= MAX_MATCH_LEN { break }
+                    }
+                }
+                let next = window.prev[cpos]
+                if next == candidate { break }
+                candidate = next
+                chain += 1
+            }
+        }
+
+        if best_len >= minm {
+            tokens.push(token_match(best_distance, best_len))
+            insert_range(input, mut window, pos, best_len)
+            pos += best_len
+        } else {
+            tokens.push(token_literal(input[pos]))
+            insert_range(input, mut window, pos, 1)
+            pos += 1
+        }
+    }
+    tokens
+}
+
+priv fn insert_range(input: [u8], mut window: Window, pos: u64, count: u64) {
+    let len = input.len()
+    let offset: u64 = 0
+    while offset < count {
+        let p = pos + offset
+        if p + MIN_MATCH_LEN > len { break }
+        let h = hash_at(input, p)
+        window.prev[p] = window.head[h]
+        window.head[h] = p
+        offset += 1
+    }
+}
+
+// Replays a token stream into an output buffer, validating distances.
+pub fn replay(tokens: [Token], expected_len: u64) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(min_u64(expected_len, 1048576))
+    let i: u64 = 0
+    let ok = true
+    while i < tokens.len() && ok {
+        let t = tokens[i]
+        if t.kind == 0u8 {
+            if out.len() >= expected_len {
+                ok = false
+            } else {
+                out.push_byte(t.literal)
+            }
+        } else {
+            let d = t.distance
+            let l = t.len
+            if d == 0 || d > out.len() {
+                ok = false
+            } else if out.len() + l > expected_len {
+                ok = false
+            } else {
+                let k: u64 = 0
+                while k < l {
+                    let src = out.len() - d
+                    let b = out[src]
+                    out.push_byte(b)
+                    k += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if ok && out.len() == expected_len { .Some(out) } else { .None }
+}

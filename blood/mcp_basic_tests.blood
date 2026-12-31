@@ -1,0 +1,18 @@
+namespace switchboard
+
+test "mcp basic json pretty print matches JSON.stringify" {
+    let s = match ri_parse_json("{\"a\":1,\"b\":[true,null,\"x\"]}") {
+        .Some(x) => ri_stringify_pretty(x),
+        .None => "PARSEFAIL",
+    }
+    assert s == "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null,\n    \"x\"\n  ]\n}"
+}
+
+test "mcp basic locale collate follows ICU ordering" {
+    assert collate_cmp("a", "A") < 0
+    assert collate_cmp("a_b", "a-b") < 0
+    assert collate_cmp("a-b", "a.b") < 0
+    assert collate_cmp("a.b", "a1") < 0
+    assert collate_cmp("src", "src-tauri") < 0
+    assert collate_cmp("README.md", "package.json") > 0
+}

@@ -1,0 +1,218 @@
+namespace switchboard
+
+// CLI for the SBZ1 framed codec.
+//   sbz1 encode            stdin bytes -> lowercase hex of the framed stream
+//   sbz1 encode-level L    same, with level fast|default|best
+//   sbz1 encode-opts M C   same, with min_match_len M and max_chain C
+//   sbz1 decode            stdin hex -> raw decoded bytes on stdout
+//   sbz1 decode-hex        stdin hex -> "OK <hex>" or "ERR <name>"
+//   sbz1 decode-text       stdin hex -> "OK <hex>" or "ERR <name>" (UTF-8 check)
+//   sbz1 inspect           stdin hex -> "OK m orig slen plen" or "ERR <name>"
+//   sbz1 fingerprint       stdin hex -> hex of 16-byte header fingerprint
+//   sbz1 --help
+
+const Z1_USAGE: str = "sbz1 - SBZ1 framed byte codec (LZ77 + canonical Huffman)\n\nUsage:\n  sbz1 encode < raw-bytes > hex\n  sbz1 encode-level fast|default|best < raw-bytes > hex\n  sbz1 encode-opts MIN_MATCH MAX_CHAIN < raw-bytes > hex\n  sbz1 decode < hex > raw-bytes\n  sbz1 decode-hex < hex > \"OK <hex>\" | \"ERR <name>\"\n  sbz1 decode-text < hex > \"OK <hex>\" | \"ERR <name>\"\n  sbz1 inspect < hex > \"OK method original_len stream_len payload_len\" | \"ERR <name>\"\n  sbz1 fingerprint < hex > hex\n  sbz1 --help\n\nAll input arrives on stdin; encode reads raw bytes, decode reads hex text.\nHeader: [magic \"SBZ1\"][method: 0 stored | 1 lz-huffman][original_len u32 LE][payload]."
+
+priv fn z1_emit_str(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+        true
+    } catch {
+        e => false
+    }
+}
+
+priv fn z1_emit_bytes(data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(data)?
+        true
+    } catch {
+        e => false
+    }
+}
+
+priv fn z1_usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${msg}\n\n${Z1_USAGE}")
+    2u8
+}
+
+priv fn z1_invalid_input(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${msg}")
+    2u8
+}
+
+priv fn z1_hex_val(c: u8) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { .Some(c.to_u64() - 48) }
+    else if c >= 97u8 && c <= 102u8 { .Some(c.to_u64() - 87) }
+    else if c >= 65u8 && c <= 70u8 { .Some(c.to_u64() - 55) }
+    else { .None }
+}
+
+pub fn z1_hex_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(digits.byte((b >> 4) & 15))
+        out.push_byte(digits.byte(b & 15))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn z1_hex_decode(text: str) -> Result<Vec<u8>, u64> {
+    let out = Vec.new<u8>()
+    let n = text.len()
+    let i: u64 = 0
+    let hi: Option<u64> = .None
+    while i < n {
+        let c = text.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1
+        } else {
+            let v = z1_hex_val(c)
+            let .Some(d) = v else { return .Err(i) }
+            if hi is .None {
+                hi = .Some(d)
+            } else {
+                let .Some(h) = hi else { return .Err(i) }
+                out.push_byte((h * 16 + d).to_u8())
+                hi = .None
+            }
+            i += 1
+        }
+    }
+    if hi is .Some(_) { return .Err(n) }
+    .Ok(out)
+}
+
+pub fn z1_main(a: Vec<str>) -> u8 needs { std.sys.Stdio } {
+        if a.len() == 0 {
+            return z1_usage_error("a command is required")
+        }
+        let cmd = a[0]
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            if z1_emit_str("${Z1_USAGE}\n") { return 0u8 }
+            return 1u8
+        }
+        if cmd != "encode" && cmd != "encode-level" && cmd != "encode-opts" && cmd != "decode" && cmd != "decode-hex" && cmd != "decode-text" && cmd != "inspect" && cmd != "fingerprint" {
+            return z1_usage_error("unsupported command")
+        }
+
+        let got: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+        } catch {
+            e => .None
+        }
+        if got is .None { return z1_invalid_input("failed to read stdin") }
+        let .Some(input_bytes) = got else { return 2u8 }
+
+        if cmd == "encode" {
+            let stream = compress(input_bytes.view_of())
+            let hx = z1_hex_encode(stream.view_of())
+            if z1_emit_str("${hx}\n") { return 0u8 }
+            return 1u8
+        }
+        if cmd == "encode-level" {
+            let lvl = if a.len() > 1 && a[1] == "fast" {
+                CompressionLevel.Fast
+            } else if a.len() > 1 && a[1] == "best" {
+                CompressionLevel.Best
+            } else {
+                CompressionLevel.Default
+            }
+            let stream = compress_level(input_bytes.view_of(), lvl)
+            let hx = z1_hex_encode(stream.view_of())
+            if z1_emit_str("${hx}\n") { return 0u8 }
+            return 1u8
+        }
+        if cmd == "encode-opts" {
+            let mm = if a.len() > 1 { std.num.parse_u64(a[1]) ?? 4u64 } else { 4u64 }
+            let mc = if a.len() > 2 { std.num.parse_u64(a[2]) ?? 64u64 } else { 64u64 }
+            let opts = CompressionOptions { min_match_len: mm, max_chain: mc }
+            let c = compress_with(input_bytes.view_of(), opts)
+            let hx = z1_hex_encode(c.bytes.view_of())
+            if z1_emit_str("${hx}\n") { return 0u8 }
+            return 1u8
+        }
+
+        let text_opt: Option<str> = try {
+            .Some(input_bytes.to_str()?)
+        } catch {
+            e => .None
+        }
+        if text_opt is .None { return z1_invalid_input("hex input must be valid UTF-8") }
+        let .Some(text) = text_opt else { return 2u8 }
+
+        let hd = z1_hex_decode(text)
+        if hd is .Err(_) { return z1_invalid_input("input is not valid hex") }
+        let .Ok(raw) = hd else { return 2u8 }
+
+        if cmd == "decode" {
+            match decompress(raw) {
+                .Ok(out) => {
+                    if z1_emit_bytes(out.view_of()) { return 0u8 }
+                    return 1u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${error_name(e)}")
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "decode-hex" {
+            match decompress(raw) {
+                .Ok(out) => {
+                    let hx = z1_hex_encode(out.view_of())
+                    if z1_emit_str("OK ${hx}\n") { return 0u8 }
+                    return 1u8
+                }
+                .Err(e) => {
+                    if z1_emit_str("ERR ${error_name(e)}\n") { return 0u8 }
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "decode-text" {
+            match decompress_text(raw) {
+                .Ok(t) => {
+                    let tb = std.bytes.of_str(t)
+                    let hx = z1_hex_encode(tb)
+                    if z1_emit_str("OK ${hx}\n") { return 0u8 }
+                    return 1u8
+                }
+                .Err(e) => {
+                    if z1_emit_str("ERR ${error_name(e)}\n") { return 0u8 }
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "inspect" {
+            match inspect(raw) {
+                .Ok(info) => {
+                    let line = "OK ${method_to_byte(info.method)} ${info.original_len} ${info.stream_len} ${info.payload_len}\n"
+                    if z1_emit_str(line) { return 0u8 }
+                    return 1u8
+                }
+                .Err(e) => {
+                    if z1_emit_str("ERR ${error_name(e)}\n") { return 0u8 }
+                    return 1u8
+                }
+            }
+        }
+        if cmd == "fingerprint" {
+            match stream_fingerprint(raw) {
+                .Ok(fp) => {
+                    let hx = z1_hex_encode(fp)
+                    if z1_emit_str("${hx}\n") { return 0u8 }
+                    return 1u8
+                }
+                .Err(e) => {
+                    if z1_emit_str("ERR ${error_name(e)}\n") { return 0u8 }
+                    return 1u8
+                }
+            }
+        }
+        z1_usage_error("unsupported command")
+    }

@@ -366,7 +366,7 @@ priv fn ri_write_val(mut w: ri_W, v: ri_J, depth: u64) {
     match v {
         ri_J.Null => w.out.push_str("null"),
         ri_J.Bool(b) => { if b { w.out.push_str("true") } else { w.out.push_str("false") } },
-        ri_J.Num(raw) => w.out.push_str(raw),
+        ri_J.Num(raw) => w.out.push_str(ri_num_text(raw)),
         ri_J.Str(s) => ri_push_json_str(mut w.out, s),
         ri_J.Arr(xs) => {
             if xs.len() == 0 {
@@ -410,6 +410,51 @@ pub fn ri_stringify_pretty(v: ri_J) -> str {
     let ww = w
     ri_write_val(mut ww, v, 0)
     ri_bt(move ww.out)
+}
+
+priv fn ri_num_text(raw: str) -> str {
+    if raw == "Infinity" || raw == "-Infinity" || raw == "NaN" {
+        "null".clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn ri_write_val_compact(mut out: std.bytes.Bytes, v: ri_J) {
+    match v {
+        ri_J.Null => out.push_str("null"),
+        ri_J.Bool(b) => { if b { out.push_str("true") } else { out.push_str("false") } },
+        ri_J.Num(raw) => out.push_str(ri_num_text(raw)),
+        ri_J.Str(s) => ri_push_json_str(mut out, s),
+        ri_J.Arr(xs) => {
+            out.push_byte(91u8)
+            let i: u64 = 0
+            while i < xs.len() {
+                if i > 0 { out.push_byte(44u8) }
+                ri_write_val_compact(mut out, xs[i].clone())
+                i = i + 1
+            }
+            out.push_byte(93u8)
+        },
+        ri_J.Obj(ms) => {
+            out.push_byte(123u8)
+            let i: u64 = 0
+            while i < ms.len() {
+                if i > 0 { out.push_byte(44u8) }
+                ri_push_json_str(mut out, ms[i].key.clone())
+                out.push_byte(58u8)
+                ri_write_val_compact(mut out, ms[i].val.clone())
+                i = i + 1
+            }
+            out.push_byte(125u8)
+        },
+    }
+}
+
+pub fn ri_stringify_compact(v: ri_J) -> str {
+    let out = std.bytes.Bytes.new()
+    ri_write_val_compact(mut out, v)
+    ri_bt(move out)
 }
 
 pub fn ri_json_quote(s: str) -> str {

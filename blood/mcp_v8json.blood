@@ -1,0 +1,693 @@
+namespace switchboard
+
+// V8/Node-compatible JSON.parse with matching error messages, plus the
+// JavaScript value coercions (Number(), String(), Number.prototype.toString)
+// the Node repo-intelligence MCP server relies on.
+
+pub enum MOut {
+    Ok(ri_J),
+    Err(str),
+}
+
+pub enum MU {
+    U(u64),
+    Err(str),
+}
+
+struct VP {
+    s: str,
+    i: u64,
+    u: u64,
+}
+
+pub fn mcp_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn mcp_char_w(s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    if b < 0x80u8 { 1 }
+    else if b >= 0xF0u8 { 4 }
+    else if b >= 0xE0u8 { 3 }
+    else if b >= 0xC0u8 { 2 }
+    else { 1 }
+}
+
+priv fn mcp_char_units(w: u64) -> u64 {
+    if w == 4 { 2 } else { 1 }
+}
+
+priv fn mcp_adv_char(mut p: VP) {
+    let w = mcp_char_w(p.s, p.i)
+    p.u += mcp_char_units(w)
+    p.i += w
+}
+
+pub fn mcp_u16_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let u: u64 = 0
+    while i < n {
+        let w = mcp_char_w(s, i)
+        u += mcp_char_units(w)
+        i += w
+    }
+    u
+}
+
+priv fn mcp_byte_at_u(s: str, target: u64) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let u: u64 = 0
+    while i < n && u < target {
+        let w = mcp_char_w(s, i)
+        let un = mcp_char_units(w)
+        if u + un > target { return i }
+        u += un
+        i += w
+    }
+    i
+}
+
+pub fn mcp_jerr(ctx: str, pos: u64) -> str {
+    "${ctx} in JSON at position ${pos} (line 1 column ${pos + 1})"
+}
+
+pub fn mcp_tok_err(s: str, at_i: u64, at_u: u64) -> str {
+    let n = s.len()
+    let w = mcp_char_w(s, at_i)
+    let end_i = if at_i + w < n { at_i + w } else { n }
+    let tok = "${s[at_i..end_i]}"
+    let total = mcp_u16_len(s)
+    if total <= 20 {
+        return "Unexpected token '${tok}', \"${s}\" is not valid JSON"
+    }
+    let start_u = if at_u > 10 { at_u - 10 } else { 0 }
+    let end_u = if at_u + 10 < total { at_u + 10 } else { total }
+    let sb = mcp_byte_at_u(s, start_u)
+    let eb = mcp_byte_at_u(s, end_u)
+    let core = "${s[sb..eb]}"
+    let pre = if start_u > 0 { "..." } else { "" }
+    let suf = if end_u < total { "..." } else { "" }
+    "Unexpected token '${tok}', ${pre}\"${core}\"${suf} is not valid JSON"
+}
+
+priv fn mcp_skip_ws(mut p: VP) {
+    let n = p.s.len()
+    while p.i < n {
+        let b = p.s.byte(p.i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.i += 1
+            p.u += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn mcp_hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { b.to_i64() - 48 }
+    else if b >= 65u8 && b <= 70u8 { b.to_i64() - 55 }
+    else if b >= 97u8 && b <= 102u8 { b.to_i64() - 87 }
+    else { -1 }
+}
+
+priv fn mcp_push_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7Fu64 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu64 {
+        out.push_byte((0xC0u64 + (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3Fu64)).to_u8())
+    } else if cp <= 0xFFFFu64 {
+        out.push_byte((0xE0u64 + (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3Fu64)).to_u8())
+    } else {
+        out.push_byte((0xF0u64 + (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 12) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3Fu64)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3Fu64)).to_u8())
+    }
+}
+
+priv fn mcp_parse_hex4(mut p: VP) -> MU {
+    let n = p.s.len()
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 4 {
+        if p.i >= n {
+            return MU.Err(mcp_jerr("Bad Unicode escape", p.u))
+        }
+        let d = mcp_hex_val(p.s.byte(p.i))
+        if d < 0 {
+            return MU.Err(mcp_jerr("Bad Unicode escape", p.u))
+        }
+        v = v * 16 + d.to_u64()
+        p.i += 1
+        p.u += 1
+        k += 1
+    }
+    MU.U(v)
+}
+
+priv fn mcp_parse_string(mut p: VP) -> MOut {
+    let n = p.s.len()
+    // p.i is at the opening quote
+    p.i += 1
+    p.u += 1
+    let out = std.bytes.Bytes.new()
+    loop (iter: u64 = 0) {
+        if p.i >= n {
+            return MOut.Err(mcp_jerr("Unterminated string", p.u))
+        }
+        let b = p.s.byte(p.i)
+        if b == 34u8 {
+            p.i += 1
+            p.u += 1
+            return MOut.Ok(ri_J.Str(std.bytes.to_str(out.view_of()) ?? ""))
+        }
+        if b == 92u8 {
+            p.i += 1
+            p.u += 1
+            if p.i >= n {
+                return MOut.Err("Unexpected end of JSON input")
+            }
+            let eu = p.u
+            let e = p.s.byte(p.i)
+            if e == 34u8 { out.push_byte(34u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 92u8 { out.push_byte(92u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 47u8 { out.push_byte(47u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 98u8 { out.push_byte(8u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 102u8 { out.push_byte(12u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 110u8 { out.push_byte(10u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 114u8 { out.push_byte(13u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 116u8 { out.push_byte(9u8); p.i += 1; p.u += 1; continue(iter + 1) }
+            if e == 117u8 {
+                p.i += 1
+                p.u += 1
+                let v = match mcp_parse_hex4(mut p) {
+                    MU.U(x) => x,
+                    MU.Err(msg) => return MOut.Err(msg),
+                }
+                if v >= 0xD800 && v <= 0xDBFF {
+                    // expect a following low surrogate escape
+                    if p.i + 6 <= n && p.s.byte(p.i) == 92u8 && p.s.byte(p.i + 1) == 117u8 {
+                        let save_i = p.i
+                        let save_u = p.u
+                        p.i += 2
+                        p.u += 2
+                        let lov = match mcp_parse_hex4(mut p) {
+                            MU.U(x2) => x2,
+                            MU.Err(msg) => return MOut.Err(msg),
+                        }
+                        if lov >= 0xDC00 && lov <= 0xDFFF {
+                            let cp = 0x10000u64 + ((v - 0xD800) << 10) + (lov - 0xDC00)
+                            mcp_push_cp(mut out, cp)
+                            continue(iter + 1)
+                        }
+                        // lone high surrogate followed by non-low escape: keep replacement
+                        p.i = save_i
+                        p.u = save_u
+                    }
+                    mcp_push_cp(mut out, 0xFFFDu64)
+                    continue(iter + 1)
+                }
+                if v >= 0xDC00 && v <= 0xDFFF {
+                    mcp_push_cp(mut out, 0xFFFDu64)
+                    continue(iter + 1)
+                }
+                mcp_push_cp(mut out, v)
+                continue(iter + 1)
+            }
+            return MOut.Err(mcp_jerr("Bad escaped character", eu))
+        }
+        if b < 32u8 {
+            return MOut.Err(mcp_jerr("Bad control character in string literal", p.u))
+        }
+        let w = mcp_char_w(p.s, p.i)
+        let end = if p.i + w <= n { p.i + w } else { n }
+        out.push_str("${p.s[p.i..end]}")
+        p.i = end
+        p.u += mcp_char_units(w)
+        continue(iter + 1)
+    }
+    MOut.Err(mcp_jerr("Unterminated string", p.u))
+}
+
+priv fn mcp_parse_number(mut p: VP) -> MOut {
+    let s = p.s.clone()
+    let n = s.len()
+    let start = p.i
+    if p.i < n && s.byte(p.i) == 45u8 {
+        p.i += 1
+        p.u += 1
+        if p.i >= n || !mcp_is_digit(s.byte(p.i)) {
+            return MOut.Err(mcp_jerr("No number after minus sign", p.u))
+        }
+    }
+    if p.i < n && s.byte(p.i) == 48u8 {
+        p.i += 1
+        p.u += 1
+        if p.i < n && mcp_is_digit(s.byte(p.i)) {
+            return MOut.Err(mcp_jerr("Unexpected number", p.u))
+        }
+    } else {
+        while p.i < n && mcp_is_digit(s.byte(p.i)) {
+            p.i += 1
+            p.u += 1
+        }
+    }
+    if p.i < n && s.byte(p.i) == 46u8 {
+        p.i += 1
+        p.u += 1
+        if p.i >= n || !mcp_is_digit(s.byte(p.i)) {
+            return MOut.Err(mcp_jerr("Unterminated fractional number", p.u))
+        }
+        while p.i < n && mcp_is_digit(s.byte(p.i)) {
+            p.i += 1
+            p.u += 1
+        }
+    }
+    if p.i < n && (s.byte(p.i) == 101u8 || s.byte(p.i) == 69u8) {
+        p.i += 1
+        p.u += 1
+        if p.i < n && (s.byte(p.i) == 43u8 || s.byte(p.i) == 45u8) {
+            p.i += 1
+            p.u += 1
+        }
+        if p.i >= n || !mcp_is_digit(s.byte(p.i)) {
+            return MOut.Err(mcp_jerr("Exponent part is missing a number", p.u))
+        }
+        while p.i < n && mcp_is_digit(s.byte(p.i)) {
+            p.i += 1
+            p.u += 1
+        }
+    }
+    let raw = "${s[start..p.i]}"
+    MOut.Ok(ri_J.Num(mcp_normalize_num(raw)))
+}
+
+priv fn mcp_literal_err(s: str, p: VP, off: u64) -> str {
+    let n = s.len()
+    let k = off
+    if p.i + k >= n {
+        return "Unexpected end of JSON input"
+    }
+    let at_i = p.i + k
+    let at_u = p.u + k
+    let b = s.byte(at_i)
+    if b == 34u8 {
+        return mcp_jerr("Unexpected string", at_u)
+    }
+    if mcp_is_digit(b) || b == 45u8 {
+        return mcp_jerr("Unexpected number", at_u)
+    }
+    mcp_tok_err(s, at_i, at_u)
+}
+
+priv fn mcp_parse_literal(mut p: VP, word: str, val: ri_J) -> MOut {
+    let s = p.s.clone()
+    let k: u64 = 0
+    while k < word.len() {
+        if p.i + k >= s.len() {
+            return MOut.Err("Unexpected end of JSON input")
+        }
+        if s.byte(p.i + k) != word.byte(k) {
+            return MOut.Err(mcp_literal_err(s, p, k))
+        }
+        k += 1
+    }
+    p.i += word.len()
+    p.u += word.len()
+    MOut.Ok(val.clone())
+}
+
+priv fn mcp_parse_value(mut p: VP, depth: u64) -> MOut {
+    if depth > 256 {
+        return MOut.Err("Maximum call stack size exceeded")
+    }
+    mcp_skip_ws(mut p)
+    let n = p.s.len()
+    if p.i >= n {
+        return MOut.Err("Unexpected end of JSON input")
+    }
+    let b = p.s.byte(p.i)
+    if b == 123u8 {
+        return mcp_parse_object(mut p, depth)
+    }
+    if b == 91u8 {
+        return mcp_parse_array(mut p, depth)
+    }
+    if b == 34u8 {
+        return mcp_parse_string(mut p)
+    }
+    if b == 116u8 {
+        return mcp_parse_literal(mut p, "true", ri_J.Bool(true))
+    }
+    if b == 102u8 {
+        return mcp_parse_literal(mut p, "false", ri_J.Bool(false))
+    }
+    if b == 110u8 {
+        return mcp_parse_literal(mut p, "null", ri_J.Null)
+    }
+    if b == 45u8 || mcp_is_digit(b) {
+        return mcp_parse_number(mut p)
+    }
+    MOut.Err(mcp_tok_err(p.s.clone(), p.i, p.u))
+}
+
+priv fn mcp_parse_object(mut p: VP, depth: u64) -> MOut {
+    let n = p.s.len()
+    p.i += 1
+    p.u += 1
+    let members: Vec<ri_JM> = Vec.new<ri_JM>()
+    mcp_skip_ws(mut p)
+    if p.i >= n {
+        return MOut.Err(mcp_jerr("Expected property name or '}'", p.u))
+    }
+    if p.s.byte(p.i) == 125u8 {
+        p.i += 1
+        p.u += 1
+        return MOut.Ok(ri_J.Obj(members))
+    }
+    if p.s.byte(p.i) != 34u8 {
+        return MOut.Err(mcp_jerr("Expected property name or '}'", p.u))
+    }
+    loop (round: u64 = 0) {
+        let key = match mcp_parse_string(mut p) {
+            MOut.Ok(kv) => match kv { ri_J.Str(k) => k.clone(), _ => "".clone() },
+            MOut.Err(msg) => return MOut.Err(msg),
+        }
+        mcp_skip_ws(mut p)
+        if p.i >= n || p.s.byte(p.i) != 58u8 {
+            return MOut.Err(mcp_jerr("Expected ':' after property name", p.u))
+        }
+        p.i += 1
+        p.u += 1
+        let val = match mcp_parse_value(mut p, depth + 1) {
+            MOut.Ok(v) => v,
+            MOut.Err(msg) => return MOut.Err(msg),
+        }
+        let found: u64 = members.len()
+        let fi: u64 = 0
+        while fi < members.len() {
+            if members[fi].key == key { found = fi; break }
+            fi += 1
+        }
+        if found < members.len() {
+            members[found].val = val.clone()
+        } else {
+            members.push(move ri_JM { key: key.clone(), val: val })
+        }
+        mcp_skip_ws(mut p)
+        if p.i >= n {
+            return MOut.Err(mcp_jerr("Expected ',' or '}' after property value", p.u))
+        }
+        let c = p.s.byte(p.i)
+        if c == 125u8 {
+            p.i += 1
+            p.u += 1
+            return MOut.Ok(ri_J.Obj(members))
+        }
+        if c != 44u8 {
+            return MOut.Err(mcp_jerr("Expected ',' or '}' after property value", p.u))
+        }
+        p.i += 1
+        p.u += 1
+        mcp_skip_ws(mut p)
+        if p.i >= n || p.s.byte(p.i) != 34u8 {
+            return MOut.Err(mcp_jerr("Expected double-quoted property name", p.u))
+        }
+        continue(round + 1)
+    }
+    MOut.Ok(ri_J.Obj(members))
+}
+
+priv fn mcp_parse_array(mut p: VP, depth: u64) -> MOut {
+    let n = p.s.len()
+    p.i += 1
+    p.u += 1
+    let items: Vec<ri_J> = Vec.new<ri_J>()
+    mcp_skip_ws(mut p)
+    if p.i >= n {
+        return MOut.Err("Unexpected end of JSON input")
+    }
+    if p.s.byte(p.i) == 93u8 {
+        p.i += 1
+        p.u += 1
+        return MOut.Ok(ri_J.Arr(items))
+    }
+    loop (round: u64 = 0) {
+        let v = match mcp_parse_value(mut p, depth + 1) {
+            MOut.Ok(x) => x,
+            MOut.Err(msg) => return MOut.Err(msg),
+        }
+        items.push(move v)
+        mcp_skip_ws(mut p)
+        if p.i >= n {
+            return MOut.Err(mcp_jerr("Expected ',' or ']' after array element", p.u))
+        }
+        let c = p.s.byte(p.i)
+        if c == 93u8 {
+            p.i += 1
+            p.u += 1
+            return MOut.Ok(ri_J.Arr(items))
+        }
+        if c != 44u8 {
+            return MOut.Err(mcp_jerr("Expected ',' or ']' after array element", p.u))
+        }
+        p.i += 1
+        p.u += 1
+        continue(round + 1)
+    }
+    MOut.Ok(ri_J.Arr(items))
+}
+
+pub fn mcp_json_parse(line: str) -> MOut {
+    // V8 special-cases these exact inputs with a message without a token.
+    if line == "NaN" {
+        return MOut.Err("\"NaN\" is not valid JSON")
+    }
+    if line == "Infinity" {
+        return MOut.Err("\"Infinity\" is not valid JSON")
+    }
+    if line == "undefined" {
+        return MOut.Err("\"undefined\" is not valid JSON")
+    }
+    let p = VP { s: line.clone(), i: 0, u: 0 }
+    mcp_skip_ws(mut p)
+    if p.i >= p.s.len() {
+        return MOut.Err("Unexpected end of JSON input")
+    }
+    let v = match mcp_parse_value(mut p, 0) {
+        MOut.Ok(x) => x,
+        MOut.Err(msg) => return MOut.Err(msg),
+    }
+    mcp_skip_ws(mut p)
+    if p.i != p.s.len() {
+        return MOut.Err("Unexpected non-whitespace character after JSON at position ${p.u} (line 1 column ${p.u + 1})")
+    }
+    MOut.Ok(v)
+}
+
+// --- JS number formatting ------------------------------------------------
+
+// Format a finite f64 like JavaScript Number.prototype.toString.
+pub fn mcp_js_f64_str(v: f64) -> str {
+    if v != v {
+        return "NaN"
+    }
+    let neg = v < 0.0
+    let a = if neg { 0.0 - v } else { v }
+    if a == 0.0 {
+        return "0"
+    }
+    if a > 1.0e308 {
+        if neg { return "-Infinity" } else { return "Infinity" }
+    }
+    let sh = std.text.show(a)
+    let s = "${sh}"
+    // split exponent
+    let mut_exp: i64 = 0
+    let mant = s.clone()
+    let n = s.len()
+    let ei = mcp_find_e(s)
+    if ei is .Some(epos) {
+        let epart = "${s[epos + 1..n]}"
+        let parsed = try { std.num.parse_i64(epart)? } catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+        mut_exp = parsed
+        mant = "${s[0..epos]}"
+    }
+    let mn = mant.len()
+    let dot = mcp_find_dot(mant)
+    let int_part = match dot {
+        .Some(d) => "${mant[0..d]}",
+        .None => mant.clone(),
+    }
+    let frac_part = match dot {
+        .Some(d) => "${mant[d + 1..mn]}",
+        .None => "".clone(),
+    }
+    let frac_len = frac_part.len().to_i64()
+    let all_digits = "${int_part}${frac_part}"
+    // strip leading zeros
+    let al = all_digits.len()
+    let zi: u64 = 0
+    while zi < al && all_digits.byte(zi) == 48u8 { zi += 1 }
+    if zi >= al {
+        return "0"
+    }
+    let digits = "${all_digits[zi..al]}"
+    let dl = digits.len()
+    let npos: i64 = dl.to_i64() + mut_exp - frac_len
+    // strip trailing zeros
+    let ke: u64 = dl
+    while ke > 0 && digits.byte(ke - 1) == 48u8 { ke -= 1 }
+    let sig = "${digits[0..ke]}"
+    let k: i64 = ke.to_i64()
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte(45u8) }
+    if k <= npos && npos <= 21i64 {
+        out.push_str(sig.clone())
+        let z: i64 = 0
+        while z < npos - k { out.push_byte(48u8); z += 1 }
+    } else if 0i64 < npos && npos <= 21i64 {
+        let np = npos.to_u64()
+        out.push_str("${sig[0..np]}")
+        out.push_byte(46u8)
+        out.push_str("${sig[np..ke]}")
+    } else if -6i64 < npos && npos <= 0i64 {
+        out.push_str("0.")
+        let z2: i64 = 0
+        while z2 < 0i64 - npos { out.push_byte(48u8); z2 += 1 }
+        out.push_str(sig.clone())
+    } else {
+        if k == 1 {
+            out.push_str(sig.clone())
+        } else {
+            out.push_str("${sig[0..1]}")
+            out.push_byte(46u8)
+            out.push_str("${sig[1..ke]}")
+        }
+        out.push_byte(101u8)
+        let ex: i64 = npos - 1i64
+        if ex >= 0i64 {
+            out.push_byte(43u8)
+            out.push_str("${ex}")
+        } else {
+            out.push_str("${ex}")
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? "0"
+}
+
+priv fn mcp_find_e(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 101u8 || b == 69u8 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn mcp_find_dot(s: str) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 46u8 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// Canonicalize a JSON number token like JS Number.prototype.toString.
+pub fn mcp_normalize_num(raw: str) -> str {
+    let parsed = try { std.num.parse_f64(raw.clone())? } catch {
+        std.Malformed { .. } => return raw.clone(),
+    }
+    mcp_js_f64_str(parsed)
+}
+
+// JS Number(value) with isFinite collapsed to None.
+pub fn mcp_to_number(v: ri_J) -> Option<f64> {
+    match v {
+        ri_J.Num(raw) => {
+            let parsed = try { std.num.parse_f64(raw.clone())? } catch {
+                std.Malformed { .. } => return .None,
+            }
+            if !mcp_f64_finite(parsed) { return .None }
+            .Some(parsed)
+        },
+        ri_J.Str(s) => mcp_number_from_str(s),
+        ri_J.Bool(b) => if b { .Some(1.0) } else { .Some(0.0) },
+        ri_J.Null => .Some(0.0),
+        _ => .None,
+    }
+}
+
+pub fn mcp_f64_finite(x: f64) -> bool {
+    if x != x { return false }
+    if x > 1.7976931348623157e308 { return false }
+    if x < -1.7976931348623157e308 { return false }
+    true
+}
+
+priv fn mcp_number_from_str(s: str) -> Option<f64> {
+    let t = trim_ws(s)
+    let n = t.len()
+    if n == 0 { return .Some(0.0) }
+    let i: u64 = 0
+    if t.byte(0) == 43u8 || t.byte(0) == 45u8 { i = 1 }
+    let digits_before: u64 = 0
+    while i < n && mcp_is_digit(t.byte(i)) { i += 1; digits_before += 1 }
+    let digits_after: u64 = 0
+    if i < n && t.byte(i) == 46u8 {
+        i += 1
+        while i < n && mcp_is_digit(t.byte(i)) { i += 1; digits_after += 1 }
+    }
+    if digits_before + digits_after == 0 { return .None }
+    if i < n && (t.byte(i) == 101u8 || t.byte(i) == 69u8) {
+        i += 1
+        if i < n && (t.byte(i) == 43u8 || t.byte(i) == 45u8) { i += 1 }
+        let ed: u64 = 0
+        while i < n && mcp_is_digit(t.byte(i)) { i += 1; ed += 1 }
+        if ed == 0 { return .None }
+    }
+    if i != n { return .None }
+    let parsed = try { std.num.parse_f64(t.clone())? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !mcp_f64_finite(parsed) { return .None }
+    .Some(parsed)
+}
+
+// JS template-literal / String() coercion for parsed JSON values.
+pub fn mcp_js_string(v: ri_J) -> str {
+    match v {
+        ri_J.Null => "null".clone(),
+        ri_J.Bool(b) => if b { "true".clone() } else { "false".clone() },
+        ri_J.Num(raw) => raw.clone(),
+        ri_J.Str(s) => s.clone(),
+        ri_J.Arr(xs) => {
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < xs.len() {
+                if i > 0 { out.push_byte(44u8) }
+                let item = xs[i].clone()
+                if item is ri_J.Null {
+                    // Array.prototype.toString renders null as empty
+                } else {
+                    out.push_str(mcp_js_string(item))
+                }
+                i += 1
+            }
+            std.bytes.to_str(out.view_of()) ?? ""
+        },
+        ri_J.Obj(_) => "[object Object]".clone(),
+    }
+}

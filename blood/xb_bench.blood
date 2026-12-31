@@ -1,0 +1,517 @@
+namespace switchboard
+
+// Engine benchmark/audit: deterministic representative fixtures run through the
+// SB-Compress prompt engine, the SBZ1 byte codec and the token estimator.
+
+pub struct Fixture {
+    pub name: str,
+    pub kind: str,
+    pub data: str,
+}
+
+pub struct BenchCase {
+    pub engine: str,
+    pub fixture: str,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub ratio: f64,
+    pub ms: f64,
+    pub mbps: f64,
+    pub ns: u64,
+    pub ok: bool,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub checks: Vec<str>,
+}
+
+pub struct BenchAgg {
+    pub engine: str,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub ratio: f64,
+    pub ms: f64,
+    pub mbps: f64,
+    pub ns: u64,
+    pub ok: bool,
+}
+
+pub struct BenchReport {
+    pub iterations: u64,
+    pub cases: Vec<BenchCase>,
+    pub aggs: Vec<BenchAgg>,
+    pub passed: u64,
+    pub failed: u64,
+    pub pass: bool,
+}
+
+fn xb_t_logs() -> str {
+    let line = "2026-12-31T10:00:00Z INFO worker_alpha request_id=req-1042 processed 18 items in 12ms status=ok\n"
+    let warn = "2026-12-31T10:00:01Z WARN worker_beta request_id=req-1043 retrying upstream after 250ms attempt=2\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(xb_repeat(line, 24))
+    out.push_str(xb_repeat(warn, 8))
+    out.push_str(xb_repeat(line, 8))
+    out.to_str() ?? ""
+}
+
+fn xb_t_json() -> str {
+    let item = "    {\n      \"id\": 101,\n      \"name\": \"alpha\",\n      \"enabled\": true,\n      \"tags\": [\"fast\", \"local\"]\n    }"
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"items\": [\n")
+    out.push_str(xb_repeat_join(item, ",\n", 14))
+    out.push_str("\n  ],\n  \"total\": 14,\n  \"pages\": 3,\n  \"source\": \"switchboard\"\n}\n")
+    out.to_str() ?? ""
+}
+
+fn xb_t_prose() -> str {
+    let p1 = "The switchboard compresses prompts locally before they reach a provider. "
+    let p2 = "In balanced mode it keeps sentences with anchors such as https://example.com/docs/guide, numbers like 42 and 1024, and code identifiers like worker_alpha. "
+    let p3 = "\"Relevant facts\" are retained while boilerplate prose is folded away, so answers stay grounded. "
+    let p4 = "Each run reports estimated tokens before and after compression, with verification evidence for anchors, numbers and identifiers. "
+    let p5 = "Repeated log lines are folded, JSON documents are minified, and fenced code blocks are copied verbatim. "
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= 4 { break }
+        out.push_str(p1)
+        out.push_str(p2)
+        out.push_str(p3)
+        out.push_str(p4)
+        out.push_str(p5)
+        out.push_str("\n\n")
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+fn xb_t_code() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Compression pipeline notes follow.\n\n```rust\n")
+    out.push_str("pub fn compress_prompt(text: &str, budget: usize) -> Result<Output, Error> {\n")
+    out.push_str("    let tokens = estimate_tokens(text);\n")
+    out.push_str("    let target = tokens * 72 / 100;\n")
+    out.push_str("    if budget > 0 && target > budget { return Err(Error::Budget(42)); }\n")
+    out.push_str("    Ok(Output { compressed: text.to_string(), tokens })\n")
+    out.push_str("}\n```\n\n")
+    out.push_str("The function returns a result and never calls the network. Numbers such as 72 and 42 stay intact. ")
+    out.push_str("Identifiers like estimate_tokens and compress_prompt are preserved for verification. ")
+    out.to_str() ?? ""
+}
+
+fn xb_t_unicode() -> str {
+    let p = "压缩引擎在本地运行并保留数字 42 与链接 https://example.com/文档，重复的日志行会被折叠。 "
+    let q = "L'engin compressé garde les accents, les émoticônes 😀🚀 et les identifiants worker_alpha. "
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= 6 { break }
+        out.push_str(p)
+        out.push_str(q)
+        out.push_str("\n")
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+/// The deterministic fixture set: logs, JSON, prose, code, unicode, empty.
+pub fn bench_fixtures() -> Vec<Fixture> {
+    let fs: Vec<Fixture> = Vec.new<Fixture>()
+    fs.push(Fixture { name: "logs".clone(), kind: "log".clone(), data: xb_t_logs() })
+    fs.push(Fixture { name: "json".clone(), kind: "json".clone(), data: xb_t_json() })
+    fs.push(Fixture { name: "prose".clone(), kind: "prose".clone(), data: xb_t_prose() })
+    fs.push(Fixture { name: "code".clone(), kind: "code".clone(), data: xb_t_code() })
+    fs.push(Fixture { name: "unicode".clone(), kind: "unicode".clone(), data: xb_t_unicode() })
+    fs.push(Fixture { name: "empty".clone(), kind: "empty".clone(), data: "".clone() })
+    fs
+}
+
+fn xb_comp_opts() -> Options {
+    Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+}
+
+fn xb_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= a.len() { break true }
+        if a[i] != b[i] { break false }
+        continue(i + 1)
+    }
+}
+
+fn xb_verify_ok(anchors: bool, numbers: bool, identifiers: bool, json_flag: u64) -> bool {
+    if !anchors || !numbers || !identifiers { return false }
+    json_flag != 0u64
+}
+
+fn xb_json_flag(j: Option<bool>) -> u64 {
+    match j {
+        .Some(v) => if v { 1u64 } else { 0u64 },
+        .None => 2u64,
+    }
+}
+
+/// Runs the SB-Compress balanced prompt engine over one fixture.
+pub fn bench_sb_compress(f: Fixture, iterations: u64) -> BenchCase needs { std.sys.Clock } {
+    let opts = xb_comp_opts()
+    let tokens_before = estimate_tokens(f.data)
+    let tokens_after: u64 = 0
+    let out_bytes: u64 = 0
+    let anchors_ok: bool = true
+    let numbers_ok: bool = true
+    let identifiers_ok: bool = true
+    let json_flag: u64 = 2
+    let last_checks: Vec<str> = Vec.new<str>()
+    let t = std.time.Timer.start()
+    loop (i: u64 = 0) {
+        if i >= iterations { break }
+        let r = compress_prompt(f.data, xb_comp_opts())
+        out_bytes = r.compressed_bytes
+        tokens_after = r.estimated_tokens_after
+        anchors_ok = r.verification.anchors_preserved
+        numbers_ok = r.verification.numbers_preserved
+        identifiers_ok = r.verification.identifiers_preserved
+        json_flag = xb_json_flag(r.verification.json_valid)
+        last_checks = r.verification.checks
+        continue(i + 1)
+    }
+    let ns = t.elapsed_ns()
+    let v_ok = xb_verify_ok(anchors_ok, numbers_ok, identifiers_ok, json_flag)
+    let bounded = out_bytes <= f.data.len()
+    let checks: Vec<str> = Vec.new<str>()
+    if v_ok { checks.push("verification:ok".clone()) } else { checks.push("verification:fail".clone()) }
+    if json_flag == 1 { checks.push("json:valid".clone()) } else if json_flag == 0 { checks.push("json:invalid".clone()) } else { checks.push("json:not_checked".clone()) }
+    if bounded { checks.push("bytes:not_expanded".clone()) } else { checks.push("bytes:expanded".clone()) }
+    checks.push("mode:balanced".clone())
+    loop (k: u64 = 0) {
+        if k >= last_checks.len() { break }
+        checks.push(last_checks[k].clone())
+        continue(k + 1)
+    }
+    let ok = v_ok && bounded
+    BenchCase {
+        engine: "sb_compress".clone(),
+        fixture: f.name.clone(),
+        input_bytes: f.data.len(),
+        output_bytes: out_bytes,
+        ratio: xb_ratio_percent(f.data.len(), out_bytes),
+        ms: xb_ms(ns),
+        mbps: xb_mbps(f.data.len().saturating_mul(iterations), ns),
+        ns: ns,
+        ok: ok,
+        tokens_before: tokens_before,
+        tokens_after: tokens_after,
+        checks: checks,
+    }
+    // keep the unused local binding conventional for the compiler's borrow checker
+}
+
+/// Runs the SBZ1 framed codec over one fixture and checks round-trip + bound.
+pub fn bench_sbz1(f: Fixture, iterations: u64) -> BenchCase needs { std.sys.Clock } {
+    let input_bytes = std.bytes.of_str(f.data)
+    let opts = options_default()
+    let tokens_before = estimate_tokens(f.data)
+    let out_bytes: u64 = 0
+    let last_stream: Vec<u8> = Vec.new<u8>()
+    let t = std.time.Timer.start()
+    loop (i: u64 = 0) {
+        if i >= iterations { break }
+        let c = compress_with(input_bytes.view_of(), opts)
+        out_bytes = c.bytes.len()
+        last_stream = c.bytes
+        continue(i + 1)
+    }
+    let ns = t.elapsed_ns()
+    let ok_rt: bool = match decompress(last_stream.view_of()) {
+        .Ok(v) => xb_bytes_eq(v.view_of(), input_bytes.view_of()),
+        .Err(e) => false,
+    }
+    let bounded = out_bytes <= input_bytes.len() + HEADER_LEN
+    let method_lz = last_stream.len() > 4 && last_stream[4] == 1u8
+    let checks: Vec<str> = Vec.new<str>()
+    if ok_rt { checks.push("roundtrip:ok".clone()) } else { checks.push("roundtrip:fail".clone()) }
+    if bounded { checks.push("bytes:bounded".clone()) } else { checks.push("bytes:unbounded".clone()) }
+    if method_lz { checks.push("method:lz_huffman".clone()) } else { checks.push("method:stored".clone()) }
+    checks.push("frame:sbz1".clone())
+    let ok = ok_rt && bounded
+    BenchCase {
+        engine: "sbz1".clone(),
+        fixture: f.name.clone(),
+        input_bytes: input_bytes.len(),
+        output_bytes: out_bytes,
+        ratio: xb_ratio_percent(input_bytes.len(), out_bytes),
+        ms: xb_ms(ns),
+        mbps: xb_mbps(input_bytes.len().saturating_mul(iterations), ns),
+        ns: ns,
+        ok: ok,
+        tokens_before: tokens_before,
+        tokens_after: tokens_before,
+        checks: checks,
+    }
+}
+
+/// Checks estimator monotonicity over prefix lengths (UTF-8 safe boundaries).
+pub fn estimator_monotonic(s: str) -> bool {
+    let n = s.len()
+    let a = s[0..s.floor_char_boundary(n / 4)]
+    let b = s[0..s.floor_char_boundary(n / 2)]
+    let c = s[0..s.floor_char_boundary((n * 3) / 4)]
+    let t0 = estimate_tokens("")
+    let t1 = estimate_tokens(a)
+    let t2 = estimate_tokens(b)
+    let t3 = estimate_tokens(c)
+    let t4 = estimate_tokens(s)
+    t0 <= t1 && t1 <= t2 && t2 <= t3 && t3 <= t4
+}
+
+/// Runs the Switchboard token estimator over one fixture.
+pub fn bench_token_estimator(f: Fixture, iterations: u64) -> BenchCase needs { std.sys.Clock } {
+    let count: u64 = 0
+    let t = std.time.Timer.start()
+    loop (i: u64 = 0) {
+        if i >= iterations { break }
+        count = estimate_tokens(f.data)
+        continue(i + 1)
+    }
+    let ns = t.elapsed_ns()
+    let again = estimate_tokens(f.data)
+    let mono = estimator_monotonic(f.data)
+    let deterministic = again == count
+    let empty_ok = if f.data.len() == 0 { count == 0 } else { count > 0 }
+    let checks: Vec<str> = Vec.new<str>()
+    if mono { checks.push("monotonic:ok".clone()) } else { checks.push("monotonic:fail".clone()) }
+    if deterministic { checks.push("deterministic:ok".clone()) } else { checks.push("deterministic:fail".clone()) }
+    if empty_ok { checks.push("range:ok".clone()) } else { checks.push("range:fail".clone()) }
+    checks.push("unit:tokens".clone())
+    let ok = mono && deterministic && empty_ok
+    let tokens_before = estimate_tokens(f.data)
+    BenchCase {
+        engine: "token_estimator".clone(),
+        fixture: f.name.clone(),
+        input_bytes: f.data.len(),
+        output_bytes: count,
+        ratio: xb_ratio_percent(f.data.len(), count),
+        ms: xb_ms(ns),
+        mbps: xb_mbps(f.data.len().saturating_mul(iterations), ns),
+        ns: ns,
+        ok: ok,
+        tokens_before: tokens_before,
+        tokens_after: count,
+        checks: checks,
+    }
+}
+
+fn xb_agg_engine(engine: str, cases: Vec<BenchCase>) -> BenchAgg {
+    let in_b: u64 = 0
+    let out_b: u64 = 0
+    let ns: u64 = 0
+    let ok: bool = true
+    loop (i: u64 = 0) {
+        if i >= cases.len() { break }
+        if cases[i].engine == engine {
+            in_b = in_b.saturating_add(cases[i].input_bytes)
+            out_b = out_b.saturating_add(cases[i].output_bytes)
+            ns = ns.saturating_add(cases[i].ns)
+            if !cases[i].ok { ok = false }
+        }
+        continue(i + 1)
+    }
+    BenchAgg {
+        engine: engine.clone(),
+        input_bytes: in_b,
+        output_bytes: out_b,
+        ratio: xb_ratio_percent(in_b, out_b),
+        ms: xb_ms(ns),
+        mbps: xb_mbps(in_b, ns),
+        ns: ns,
+        ok: ok,
+    }
+}
+
+/// Runs every engine over every fixture. Timed loops are the only host dependency.
+pub fn bench_run(iterations: u64) -> BenchReport needs { std.sys.Clock } {
+    let fixtures = bench_fixtures()
+    let cases: Vec<BenchCase> = Vec.with_capacity<BenchCase>(fixtures.len() * 3)
+    loop (i: u64 = 0) {
+        if i >= fixtures.len() { break }
+        cases.push(bench_sb_compress(fixtures[i], iterations))
+        cases.push(bench_sbz1(fixtures[i], iterations))
+        cases.push(bench_token_estimator(fixtures[i], iterations))
+        continue(i + 1)
+    }
+    let aggs: Vec<BenchAgg> = Vec.new<BenchAgg>()
+    aggs.push(xb_agg_engine("sb_compress".clone(), cases))
+    aggs.push(xb_agg_engine("sbz1".clone(), cases))
+    aggs.push(xb_agg_engine("token_estimator".clone(), cases))
+    let passed: u64 = 0
+    let failed: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= cases.len() { break }
+        if cases[i].ok { passed += 1 } else { failed += 1 }
+        continue(i + 1)
+    }
+    let all_pass = failed == 0 && passed == cases.len()
+    BenchReport { iterations: iterations, cases: cases, aggs: aggs, passed: passed, failed: failed, pass: all_pass }
+}
+
+/// Serializes a bench report as deterministic JSON (structure stable; timings vary).
+pub fn bench_json_from(rep: BenchReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"command\":\"bench\",\"schema\":\"extras.bench.v1\",\"version\":")
+    xb_push_jstr(mut out, EXTRAS_VERSION)
+    out.push_str(",\"iterations\":")
+    xb_push_num(mut out, rep.iterations)
+    out.push_str(",\"engines\":[\"sb_compress\",\"sbz1\",\"token_estimator\"],\"results\":[")
+    loop (i: u64 = 0) {
+        if i >= rep.cases.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        let c = rep.cases[i]
+        out.push_str("{\"engine\":")
+        xb_push_jstr(mut out, c.engine)
+        out.push_str(",\"fixture\":")
+        xb_push_jstr(mut out, c.fixture)
+        out.push_str(",\"inputBytes\":")
+        xb_push_num(mut out, c.input_bytes)
+        out.push_str(",\"outputBytes\":")
+        xb_push_num(mut out, c.output_bytes)
+        out.push_str(",\"ratioPercent\":")
+        xb_push_fixed(mut out, c.ratio, 2)
+        out.push_str(",\"iterations\":")
+        xb_push_num(mut out, rep.iterations)
+        out.push_str(",\"ms\":")
+        xb_push_fixed(mut out, c.ms, 3)
+        out.push_str(",\"mbps\":")
+        xb_push_fixed(mut out, c.mbps, 2)
+        out.push_str(",\"tokensBefore\":")
+        xb_push_num(mut out, c.tokens_before)
+        out.push_str(",\"tokensAfter\":")
+        xb_push_num(mut out, c.tokens_after)
+        out.push_str(",\"ok\":")
+        xb_push_bool(mut out, c.ok)
+        out.push_str(",\"checks\":[")
+        xb_push_str_items(mut out, c.checks)
+        out.push_str("]}")
+        continue(i + 1)
+    }
+    out.push_str("],\"aggregate\":[")
+    loop (i: u64 = 0) {
+        if i >= rep.aggs.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        let a = rep.aggs[i]
+        out.push_str("{\"engine\":")
+        xb_push_jstr(mut out, a.engine)
+        out.push_str(",\"inputBytes\":")
+        xb_push_num(mut out, a.input_bytes)
+        out.push_str(",\"outputBytes\":")
+        xb_push_num(mut out, a.output_bytes)
+        out.push_str(",\"ratioPercent\":")
+        xb_push_fixed(mut out, a.ratio, 2)
+        out.push_str(",\"ms\":")
+        xb_push_fixed(mut out, a.ms, 3)
+        out.push_str(",\"mbps\":")
+        xb_push_fixed(mut out, a.mbps, 2)
+        out.push_str(",\"ok\":")
+        xb_push_bool(mut out, a.ok)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("],\"summary\":{\"cases\":")
+    xb_push_num(mut out, rep.cases.len())
+    out.push_str(",\"passed\":")
+    xb_push_num(mut out, rep.passed)
+    out.push_str(",\"failed\":")
+    xb_push_num(mut out, rep.failed)
+    out.push_str(",\"pass\":")
+    xb_push_bool(mut out, rep.pass)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+fn xb_bench_status(ok: bool) -> str {
+    if ok { "PASS".clone() } else { "FAIL".clone() }
+}
+
+/// Human-readable bench table.
+pub fn bench_text_from(rep: BenchReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench: ${rep.cases.len()} cases x ${rep.iterations} iterations (extras ${EXTRAS_VERSION})\n")
+    out.push_str("${xb_pad_right("engine".clone(), 16)} ${xb_pad_right("fixture".clone(), 8)} ${xb_pad_left("in(B)".clone(), 8)} ${xb_pad_left("out(B)".clone(), 8)} ${xb_pad_left("ratio%".clone(), 7)} ${xb_pad_left("ms".clone(), 8)} ${xb_pad_left("MB/s".clone(), 8)}  status\n")
+    loop (i: u64 = 0) {
+        if i >= rep.cases.len() { break }
+        let c = rep.cases[i]
+        out.push_str("${xb_pad_right(c.engine, 16)} ${xb_pad_right(c.fixture, 8)} ${xb_pad_left("${c.input_bytes}", 8)} ${xb_pad_left("${c.output_bytes}", 8)} ${xb_pad_left(xb_fixed(c.ratio, 2), 7)} ${xb_pad_left(xb_fixed(c.ms, 3), 8)} ${xb_pad_left(xb_fixed(c.mbps, 2), 8)}  ${xb_bench_status(c.ok)}\n")
+        continue(i + 1)
+    }
+    out.push_str("aggregate:\n")
+    loop (i: u64 = 0) {
+        if i >= rep.aggs.len() { break }
+        let a = rep.aggs[i]
+        out.push_str("  ${xb_pad_right(a.engine, 16)} in=${a.input_bytes} out=${a.output_bytes} ratio=${xb_fixed(a.ratio, 2)}% ms=${xb_fixed(a.ms, 3)} MB/s=${xb_fixed(a.mbps, 2)}  ${xb_bench_status(a.ok)}\n")
+        continue(i + 1)
+    }
+    out.push_str("bench: ${xb_bench_status(rep.pass)} (${rep.passed}/${rep.cases.len()} cases passed)\n")
+    out.to_str() ?? ""
+}
+
+pub fn bench_json(iterations: u64) -> str needs { std.sys.Clock } {
+    bench_json_from(bench_run(iterations))
+}
+
+pub fn bench_text(iterations: u64) -> str needs { std.sys.Clock } {
+    bench_text_from(bench_run(iterations))
+}
+
+pub const BENCH_USAGE: str = "bench - benchmark the Switchboard engines\n\nUsage:\n  extras bench [--iterations N] [--json]\n\nEngines: sb_compress (SB-Compress balanced), sbz1 (framed LZ77+Huffman),\n         token_estimator (deterministic heuristic).\nFixtures: logs, json, prose, code, unicode, empty (deterministic).\nExit: 0 when every case passes, 1 on a failed self-check, 2 on usage errors.\n"
+
+fn xb_parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let out: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = b.to_u64() - 48u64
+        if out > (std.u64.MAX - d) / 10u64 { return .None }
+        out = out * 10u64 + d
+        continue(i + 1)
+    }
+    .Some(out)
+}
+
+pub fn bench_main(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let iterations: u64 = 3
+    let want_json = false
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            if xb_emit("${BENCH_USAGE}\n") { return 0u8 }
+            return 1u8
+        } else if a == "--json" {
+            want_json = true
+        } else if a == "--iterations" || a == "-n" {
+            if i + 1 >= n {
+                xb_err("bench: --iterations needs a value")
+                return 2u8
+            }
+            let v = xb_parse_u64(args[i + 1])
+            if v is .None {
+                xb_err("bench: --iterations must be a positive integer")
+                return 2u8
+            }
+            let .Some(k) = v else { return 2u8 }
+            iterations = k
+            i += 1
+        } else {
+            xb_err("bench: unknown argument '${a}' (see `extras bench --help`)")
+            return 2u8
+        }
+        continue(i + 1)
+    }
+    if iterations == 0 || iterations > 10_000_000 {
+        xb_err("bench: --iterations must be 1..=10000000")
+        return 2u8
+    }
+    let rep = bench_run(iterations)
+    let out_s = if want_json { bench_json_from(rep) } else { bench_text_from(rep) }
+    if !xb_emit("${out_s}\n") { return 1u8 }
+    if rep.pass { 0u8 } else { 1u8 }
+}

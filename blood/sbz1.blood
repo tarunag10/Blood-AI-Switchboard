@@ -1,0 +1,427 @@
+namespace switchboard
+
+// Port of switchboard-core compression/mod.rs (SBZ1 framed byte codec).
+//
+// Stream header: [magic b"SBZ1"][method u8][original_len u32 LE][payload...]
+// method 0 = stored (input verbatim), 1 = LZ + canonical Huffman block.
+// The stored form is selected whenever the compressed payload is not smaller
+// than the input, so a stream is never larger than input + 9-byte header.
+
+pub const HEADER_LEN: u64 = 9
+
+pub const MAX_DISTANCE: u64 = 32768
+
+@derive(Copy)
+pub enum CompressionError {
+    BadMagic,
+    TruncatedHeader,
+    UnknownMethod,
+    LengthMismatch,
+    UnexpectedEof,
+    InvalidDistance,
+    InvalidMatchLength,
+    InvalidCodeTable,
+    Malformed,
+}
+
+pub fn error_name(e: CompressionError) -> str {
+    match e {
+        CompressionError.BadMagic => "bad_magic",
+        CompressionError.TruncatedHeader => "truncated_header",
+        CompressionError.UnknownMethod => "unknown_method",
+        CompressionError.LengthMismatch => "length_mismatch",
+        CompressionError.UnexpectedEof => "unexpected_eof",
+        CompressionError.InvalidDistance => "invalid_distance",
+        CompressionError.InvalidMatchLength => "invalid_match_length",
+        CompressionError.InvalidCodeTable => "invalid_code_table",
+        CompressionError.Malformed => "malformed",
+    }
+}
+
+pub fn error_message(e: CompressionError) -> str {
+    match e {
+        CompressionError.BadMagic => "invalid compression stream magic",
+        CompressionError.TruncatedHeader => "truncated compression stream header",
+        CompressionError.UnknownMethod => "unsupported compression method",
+        CompressionError.LengthMismatch => "decoded length does not match header",
+        CompressionError.UnexpectedEof => "compressed payload ended unexpectedly",
+        CompressionError.InvalidDistance => "invalid backward reference distance",
+        CompressionError.InvalidMatchLength => "invalid match length",
+        CompressionError.InvalidCodeTable => "invalid Huffman code table",
+        CompressionError.Malformed => "malformed compressed payload",
+    }
+}
+
+@derive(Copy)
+pub struct CompressionOptions {
+    pub min_match_len: u64,
+    pub max_chain: u64,
+}
+
+pub fn options_default() -> CompressionOptions {
+    CompressionOptions { min_match_len: 4, max_chain: 64 }
+}
+
+pub fn options_sanitized(options: CompressionOptions) -> CompressionOptions {
+    CompressionOptions {
+        min_match_len: clamp_u64(options.min_match_len, 3u64, MAX_MATCH_LEN),
+        max_chain: clamp_u64(options.max_chain, 1u64, 1024u64),
+    }
+}
+
+@derive(Copy)
+pub enum CompressionLevel {
+    Fast,
+    Default,
+    Best,
+}
+
+pub fn level_options(level: CompressionLevel) -> CompressionOptions {
+    match level {
+        CompressionLevel.Fast => CompressionOptions { min_match_len: 5, max_chain: 8 },
+        CompressionLevel.Default => options_default(),
+        CompressionLevel.Best => CompressionOptions { min_match_len: 3, max_chain: 256 },
+    }
+}
+
+@derive(Copy)
+pub enum CompressionMethod {
+    Stored,
+    LzHuffman,
+}
+
+pub fn method_to_byte(method: CompressionMethod) -> u8 {
+    match method {
+        CompressionMethod.Stored => 0u8,
+        CompressionMethod.LzHuffman => 1u8,
+    }
+}
+
+priv fn method_from_byte(byte: u8) -> CompressionMethod fails { CompressionError } {
+    if byte == 0u8 {
+        CompressionMethod.Stored
+    } else if byte == 1u8 {
+        CompressionMethod.LzHuffman
+    } else {
+        fail .UnknownMethod
+    }
+}
+
+pub struct Compressed {
+    pub bytes: Vec<u8>,
+    pub method: CompressionMethod,
+    pub tokens: u64,
+}
+
+pub struct CompressionStats {
+    pub original_len: u64,
+    pub compressed_len: u64,
+    pub ratio: f64,
+    pub match_coverage: f64,
+    pub literal_bytes: u64,
+}
+
+pub struct StreamInfo {
+    pub method: CompressionMethod,
+    pub original_len: u64,
+    pub stream_len: u64,
+    pub payload_len: u64,
+}
+
+@derive(Copy)
+pub struct Codec {
+    pub options: CompressionOptions,
+}
+
+pub fn codec_new(options: CompressionOptions) -> Codec {
+    Codec { options: options_sanitized(options) }
+}
+
+pub fn codec_from_level(level: CompressionLevel) -> Codec {
+    codec_new(level_options(level))
+}
+
+pub fn codec_default() -> Codec {
+    codec_new(options_default())
+}
+
+pub fn codec_options(codec: Codec) -> CompressionOptions {
+    codec.options
+}
+
+pub fn codec_encode(codec: Codec, input: [u8]) -> Vec<u8> {
+    let r = compress_with(input, codec.options)
+    r.bytes
+}
+
+pub fn codec_decode(codec: Codec, stream: [u8]) -> Result<Vec<u8>, CompressionError> {
+    decompress(stream)
+}
+
+priv fn ratio(original: u64, compressed: u64) -> f64 {
+    if original == 0 { return 1.0 }
+    compressed.to_f64() / original.to_f64()
+}
+
+priv fn coverage(total: u64, matched: u64) -> f64 {
+    if total == 0 { return 0.0 }
+    matched.to_f64() / total.to_f64()
+}
+
+priv fn write_header(mut out: Vec<u8>, method: u8, original_len: u64) {
+    out.push_byte(0x53u8)
+    out.push_byte(0x42u8)
+    out.push_byte(0x5Au8)
+    out.push_byte(0x31u8)
+    out.push_byte(method)
+    let len = min_u64(original_len, 4294967295u64)
+    out.push_u32_le(len.to_u32())
+}
+
+priv fn magic_ok(stream: [u8]) -> bool {
+    stream.len() >= 4 && stream[0] == 0x53u8 && stream[1] == 0x42u8 && stream[2] == 0x5Au8 && stream[3] == 0x31u8
+}
+
+priv fn read_original_len(stream: [u8]) -> u64 {
+    stream[5].to_u64()
+        | (stream[6].to_u64() << 8)
+        | (stream[7].to_u64() << 16)
+        | (stream[8].to_u64() << 24)
+}
+
+pub fn compress(input: [u8]) -> Vec<u8> {
+    let c = compress_with(input, options_default())
+    c.bytes
+}
+
+pub fn compress_level(input: [u8], level: CompressionLevel) -> Vec<u8> {
+    let c = compress_with(input, level_options(level))
+    c.bytes
+}
+
+pub fn compress_with(input: [u8], options: CompressionOptions) -> Compressed {
+    let opts = options_sanitized(options)
+    let window = window_new(opts.max_chain)
+    let tokens = tokenize(input, mut window, opts.min_match_len)
+    let payload = encode_tokens(tokens)
+    if payload.len() < input.len() {
+        let bytes = Vec.new<u8>()
+        write_header(mut bytes, 1u8, input.len())
+        bytes.push_bytes(payload.view_of())
+        Compressed { bytes: bytes, method: CompressionMethod.LzHuffman, tokens: tokens.len() }
+    } else {
+        let bytes = Vec.new<u8>()
+        write_header(mut bytes, 0u8, input.len())
+        bytes.push_bytes(input)
+        Compressed { bytes: bytes, method: CompressionMethod.Stored, tokens: tokens.len() }
+    }
+}
+
+pub fn compress_with_stats(input: [u8], options: CompressionOptions) -> (Vec<u8>, CompressionStats) {
+    let opts = options_sanitized(options)
+    let window = window_new(opts.max_chain)
+    let tokens = tokenize(input, mut window, opts.min_match_len)
+
+    let literals: u64 = 0
+    let matched: u64 = 0
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        let t = tokens[ti]
+        if t.kind == 0u8 { literals += 1 } else { matched += t.len }
+        ti += 1
+    }
+
+    let payload = encode_tokens(tokens)
+    let bytes = Vec.new<u8>()
+    if payload.len() < input.len() {
+        write_header(mut bytes, 1u8, input.len())
+        bytes.push_bytes(payload.view_of())
+    } else {
+        write_header(mut bytes, 0u8, input.len())
+        bytes.push_bytes(input)
+    }
+    let stats = CompressionStats {
+        original_len: input.len(),
+        compressed_len: bytes.len(),
+        ratio: ratio(input.len(), bytes.len()),
+        match_coverage: coverage(literals + matched, matched),
+        literal_bytes: literals,
+    }
+    (bytes, stats)
+}
+
+pub fn decompress(stream: [u8]) -> Result<Vec<u8>, CompressionError> {
+    try {
+        .Ok(decompress_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn decompress_inner(stream: [u8]) -> Vec<u8> fails { CompressionError } {
+    if stream.len() < HEADER_LEN { fail .TruncatedHeader }
+    if !magic_ok(stream) { fail .BadMagic }
+    let method = method_from_byte(stream[4])?
+    let original_len = read_original_len(stream)
+    let payload = stream[HEADER_LEN..stream.len()]
+
+    let decoded = match method {
+        CompressionMethod.Stored => {
+            if payload.len() != original_len { fail .LengthMismatch }
+            let copy = payload.to_vec()
+            copy
+        }
+        CompressionMethod.LzHuffman => decode_payload(payload, original_len)?,
+    }
+
+    if decoded.len() != original_len { fail .LengthMismatch }
+    decoded
+}
+
+pub fn compress_text(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    compress(bytes)
+}
+
+pub fn compress_text_with(text: str, options: CompressionOptions) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    let c = compress_with(bytes, options)
+    c.bytes
+}
+
+pub fn decompress_text(stream: [u8]) -> Result<str, CompressionError> {
+    let bytes_res: Result<Vec<u8>, CompressionError> = try {
+        .Ok(decompress_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+    match bytes_res {
+        .Ok(bytes) => {
+            let text_res: Result<str, CompressionError> = try {
+                .Ok(std.text.from_utf8(bytes)?)
+            } catch {
+                e => .Err(CompressionError.Malformed)
+            }
+            text_res
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn decompress_utf8(stream: [u8]) -> Result<str, CompressionError> {
+    decompress_text(stream)
+}
+
+pub fn compress_lines(lines: [str]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { buf.push_str("\n") }
+        buf.push_str(lines[i])
+        i += 1
+    }
+    let text = buf.into_str() ?? ""
+    compress_text(text)
+}
+
+pub fn stream_method(stream: [u8]) -> Result<CompressionMethod, CompressionError> {
+    try {
+        .Ok(stream_method_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn stream_method_inner(stream: [u8]) -> CompressionMethod fails { CompressionError } {
+    if stream.len() < HEADER_LEN { fail .TruncatedHeader }
+    if !magic_ok(stream) { fail .BadMagic }
+    method_from_byte(stream[4])?
+}
+
+pub fn stream_original_len(stream: [u8]) -> Result<u64, CompressionError> {
+    try {
+        .Ok(stream_original_len_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn stream_original_len_inner(stream: [u8]) -> u64 fails { CompressionError } {
+    if stream.len() < HEADER_LEN { fail .TruncatedHeader }
+    if !magic_ok(stream) { fail .BadMagic }
+    read_original_len(stream)
+}
+
+pub fn is_valid_stream(stream: [u8]) -> bool {
+    match decompress(stream) {
+        .Ok(_) => true,
+        .Err(e) => false,
+    }
+}
+
+pub fn inspect(stream: [u8]) -> Result<StreamInfo, CompressionError> {
+    try {
+        .Ok(inspect_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn inspect_inner(stream: [u8]) -> StreamInfo fails { CompressionError } {
+    if stream.len() < HEADER_LEN { fail .TruncatedHeader }
+    if !magic_ok(stream) { fail .BadMagic }
+    let method = method_from_byte(stream[4])?
+    let original_len = stream_original_len(stream)?
+    StreamInfo {
+        method: method,
+        original_len: original_len,
+        stream_len: stream.len(),
+        payload_len: stream.len() - HEADER_LEN,
+    }
+}
+
+pub fn analyze(stream: [u8]) -> Result<CompressionStats, CompressionError> {
+    try {
+        .Ok(analyze_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn analyze_inner(stream: [u8]) -> CompressionStats fails { CompressionError } {
+    let _info = inspect_inner(stream)?
+    let decoded = decompress_inner(stream)?
+    CompressionStats {
+        original_len: decoded.len(),
+        compressed_len: stream.len(),
+        ratio: ratio(decoded.len(), stream.len()),
+        match_coverage: 0.0,
+        literal_bytes: 0,
+    }
+}
+
+pub fn stream_fingerprint(stream: [u8]) -> Result<Vec<u8>, CompressionError> {
+    try {
+        .Ok(stream_fingerprint_inner(stream)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn stream_fingerprint_inner(stream: [u8]) -> Vec<u8> fails { CompressionError } {
+    let info = inspect_inner(stream)?
+    let out = Vec.new<u8>()
+    out.push_byte(0x53u8)
+    out.push_byte(0x42u8)
+    out.push_byte(0x5Au8)
+    out.push_byte(0x31u8)
+    out.push_byte(method_to_byte(info.method))
+    let orig = min_u64(info.original_len, 4294967295u64)
+    out.push_u32_le(orig.to_u32())
+    let slen = min_u64(info.stream_len, 4294967295u64)
+    out.push_u32_le(slen.to_u32())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out
+}

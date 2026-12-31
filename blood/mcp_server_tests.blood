@@ -1,0 +1,302 @@
+namespace switchboard
+
+priv fn mcp_line(r: Option<str>) -> str {
+    match r {
+        .Some(x) => x.clone(),
+        .None => "NONE".clone(),
+    }
+}
+
+priv fn mcp_result_text(line: str) -> str {
+    if ri_parse_json(line.clone()) is .Some(v) {
+        if ri_j_field(v, "result") is .Some(r) {
+            if ri_j_field(r, "content") is .Some(c) {
+                if ri_j_at(c, 0) is .Some(item) {
+                    if ri_j_field(item, "text") is .Some(t) {
+                        if t is ri_J.Str(x) {
+                            return x.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "".clone()
+}
+
+priv fn mcp_test_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/src")?
+    std.sys.Fs.make_dir_all("${root}/tests")?
+    std.sys.Fs.make_dir_all("${root}/node_modules/pkg")?
+    std.sys.Fs.make_dir_all("${root}/docs")?
+    std.sys.write_text("${root}/src/add.js", "export function add(a, b) {\n  return a + b;\n}\nexport const X = 1;\n")?
+    std.sys.write_text("${root}/src/util.js", "export function util(x) {\n  return x * 2;\n}\n")?
+    std.sys.write_text("${root}/src/main.js", "import { add } from \"./add.js\";\nimport { util } from \"./util.js\";\n\nexport function main() {\n  return add(util(2), 3);\n}\n")?
+    std.sys.write_text("${root}/tests/add.test.js", "import { add } from \"../src/add.js\";\nimport { main } from \"../src/main.js\";\nadd(1,2);\nmain();\n")?
+    std.sys.write_text("${root}/package.json", "{\"name\":\"t\",\"scripts\":{\"test\":\"node tests/add.test.js\",\"build\":\"echo build\"},\"dependencies\":{\"left-pad\":\"1.0.0\"}}\n")?
+    std.sys.write_text("${root}/README.md", "# Title\n\n## Usage\n\nBody.\n")?
+    std.sys.write_text("${root}/.env", "SECRET=x\n")?
+    std.sys.write_text("${root}/node_modules/pkg/index.js", "export const x = 1;\n")?
+}
+
+test "mcp json parse reports V8 messages" {
+    match mcp_json_parse("{bad json") {
+        MOut.Err(msg) => assert msg == "Expected property name or '}' in JSON at position 1 (line 1 column 2)",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("not json") {
+        MOut.Err(msg) => assert msg == "Unexpected token 'o', \"not json\" is not valid JSON",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{\"a\":}") {
+        MOut.Err(msg) => assert msg == "Unexpected token '}', \"{\"a\":}\" is not valid JSON",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{\"a\":1") {
+        MOut.Err(msg) => assert msg == "Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("[1,") {
+        MOut.Err(msg) => assert msg == "Unexpected end of JSON input",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{\"a\":01}") {
+        MOut.Err(msg) => assert msg == "Unexpected number in JSON at position 6 (line 1 column 7)",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{\"a\":\"x\\q\"}") {
+        MOut.Err(msg) => assert msg == "Bad escaped character in JSON at position 8 (line 1 column 9)",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{}x") {
+        MOut.Err(msg) => assert msg == "Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("NaN") {
+        MOut.Err(msg) => assert msg == "\"NaN\" is not valid JSON",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{\"a\":\"x\\u12\"}") {
+        MOut.Err(msg) => assert msg == "Bad Unicode escape in JSON at position 11 (line 1 column 12)",
+        MOut.Ok(_) => assert false,
+    }
+    match mcp_json_parse("{\"a\":1,\"b\":[true,null],\"c\":{\"d\":1.5}}") {
+        MOut.Ok(v) => assert ri_stringify_compact(v) == "{\"a\":1,\"b\":[true,null],\"c\":{\"d\":1.5}}",
+        MOut.Err(_) => assert false,
+    }
+}
+
+test "mcp js number formatting matches JS" {
+    assert mcp_js_f64_str(1.5) == "1.5"
+    assert mcp_js_f64_str(100.0) == "100"
+    assert mcp_js_f64_str(0.1) == "0.1"
+    assert mcp_js_f64_str(1.0e21) == "1e+21"
+    assert mcp_js_f64_str(1.0e-7) == "1e-7"
+    assert mcp_js_f64_str(1.0e-6) == "0.000001"
+    assert mcp_js_f64_str(1.0e20) == "100000000000000000000"
+    assert mcp_js_f64_str(1.0e16) == "10000000000000000"
+    assert mcp_js_f64_str(0.30000000000000004) == "0.30000000000000004"
+    assert mcp_js_f64_str(-0.0) == "0"
+    assert mcp_js_f64_str(100.5) == "100.5"
+    assert mcp_normalize_num("1.50") == "1.5"
+    assert mcp_normalize_num("1e2") == "100"
+    assert mcp_normalize_num("-0") == "0"
+    assert mcp_normalize_num("1e400") == "Infinity"
+    assert mcp_normalize_num("-1e400") == "-Infinity"
+    assert mcp_normalize_num("1e-400") == "0"
+    assert ri_stringify_compact(ri_J.Num("Infinity".clone())) == "null"
+    assert ri_stringify_pretty(ri_J.Num("Infinity".clone())) == "null"
+}
+
+test "mcp budget normalization enforces read-only limits" {
+    match mcp_normalize_budget(ri_J.Obj(Vec.new<ri_JM>())) {
+        MB.Ok(b) => {
+            assert b.max_tokens_str == "12000"
+            assert b.depth_str == "3"
+        },
+        MB.Err(_) => assert false,
+    }
+    match mcp_normalize_budget(ri_parse_json("{\"max_tokens\":100,\"depth\":2}") ?? ri_J.Null) {
+        MB.Ok(b) => {
+            assert b.max_tokens_str == "100"
+            assert b.depth_str == "2"
+        },
+        MB.Err(_) => assert false,
+    }
+    match mcp_normalize_budget(ri_parse_json("{\"depth\":1.5,\"maxTokens\":100.5}") ?? ri_J.Null) {
+        MB.Ok(b) => {
+            assert b.depth_str == "1.5"
+            assert b.max_tokens_str == "100.5"
+        },
+        MB.Err(_) => assert false,
+    }
+    match mcp_normalize_budget(ri_parse_json("{\"max_tokens\":13000}") ?? ri_J.Null) {
+        MB.Err(msg) => assert msg == "max_tokens 13000 exceeds the read-only MCP limit of 12000. Lower the request or split the task.",
+        MB.Ok(_) => assert false,
+    }
+    match mcp_normalize_budget(ri_parse_json("{\"depth\":4}") ?? ri_J.Null) {
+        MB.Err(msg) => assert msg == "depth 4 exceeds the read-only MCP limit of 3.",
+        MB.Ok(_) => assert false,
+    }
+    match mcp_normalize_budget(ri_parse_json("{\"depth\":\"2\",\"maxTokens\":\"100\"}") ?? ri_J.Null) {
+        MB.Ok(b) => {
+            assert b.depth_str == "2"
+            assert b.max_tokens_str == "100"
+        },
+        MB.Err(_) => assert false,
+    }
+    match mcp_normalize_budget(ri_parse_json("{\"depth\":-1,\"max_tokens\":0}") ?? ri_J.Null) {
+        MB.Ok(b) => {
+            assert b.depth_str == "3"
+            assert b.max_tokens_str == "12000"
+        },
+        MB.Err(_) => assert false,
+    }
+}
+
+test "mcp js coercion helpers" {
+    assert mcp_js_string(ri_J.Null) == "null"
+    assert mcp_js_string(ri_J.Bool(true)) == "true"
+    assert mcp_js_string(ri_J.Num("5".clone())) == "5"
+    assert mcp_js_string(ri_J.Str("hi".clone())) == "hi"
+    assert mcp_js_string(ri_parse_json("{\"a\":1}") ?? ri_J.Null) == "[object Object]"
+    assert mcp_js_string(ri_parse_json("[1,null,\"a\"]") ?? ri_J.Null) == "1,,a"
+    match mcp_to_number(ri_J.Str("500".clone())) {
+        .Some(v) => assert v == 500.0,
+        .None => assert false,
+    }
+    assert mcp_to_number(ri_J.Str("abc".clone())) is .None
+    match mcp_to_number(ri_J.Null) {
+        .Some(v) => assert v == 0.0,
+        .None => assert false,
+    }
+    match mcp_to_number(ri_J.Bool(true)) {
+        .Some(v) => assert v == 1.0,
+        .None => assert false,
+    }
+    assert mcp_to_number(ri_J.Num("Infinity".clone())) is .None
+}
+
+test "mcp tool definitions match Node contract" {
+    let defs = mcp_tool_defs()
+    assert defs.len() == 6
+    let js = ri_stringify_compact(ri_J.Arr(defs))
+    assert js.starts_with("[{\"name\":\"switchboard.list_context_packs\",\"description\":\"List available read-only Switchboard Repo Intelligence context packs; secret-like paths are excluded and repositories are not modified.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}}")
+    assert js.contains("\"name\":\"switchboard.build_context_pack\"")
+    assert js.contains("\"pack_id\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"budget_tokens\":{\"type\":\"number\"}")
+    assert js.contains("\"name\":\"switchboard.get_repo_graph_summary\"")
+    assert js.contains("\"name\":\"repo_context_pack\"")
+    assert js.contains("\"name\":\"repo_symbol_lookup\"")
+    assert js.contains("\"query\":{\"type\":\"string\"}")
+    assert js.contains("\"name\":\"repo_dependents_of\"")
+    assert js.contains("\"target\":{\"type\":\"string\"}")
+    assert js.ends_with("\"annotations\":{\"readOnlyHint\":true}}]")
+}
+
+test "mcp dispatch handshake and protocol errors" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mcp-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        mcp_test_fixture(root.clone())?
+        let s = build_summary(root.clone())?
+        let init = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert mcp_line(init) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"repo-memory\",\"version\":\"1\"}}}"
+        assert mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{}}") is .None
+        assert mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") is .None
+        let pong = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"ping\"}")
+        assert mcp_line(pong) == "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}"
+        let tl = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/list\"}")
+        let tlv = mcp_line(tl)
+        assert tlv.contains("\"id\":\"x\",\"result\":{\"tools\":[{\"name\":\"switchboard.list_context_packs\"")
+        let bad = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"bogus/method\"}")
+        assert mcp_line(bad) == "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Unsupported method: bogus/method\"}}"
+        let jsbad = mcp_handle_line(s.clone(), "{bad json")
+        assert mcp_line(jsbad) == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Expected property name or '}' in JSON at position 1 (line 1 column 2)\"}}"
+        let nul = mcp_handle_line(s.clone(), "null")
+        assert mcp_line(nul) == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Cannot read properties of null (reading 'method')\"}}"
+        let unk = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bogus\",\"arguments\":{}}}")
+        assert mcp_line(unk) == "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"Unknown repo-memory tool: bogus\"}}"
+        let noid = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"bogus\"}}")
+        assert mcp_line(noid) == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"Unknown repo-memory tool: bogus\"}}"
+        let notif_id = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"notifications/initialized\"}")
+        assert mcp_line(notif_id) == "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32000,\"message\":\"Unsupported method: notifications/initialized\"}}"
+        assert mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}") is .None
+        let m5 = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":5}")
+        assert mcp_line(m5) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Unsupported method: 5\"}}"
+        let mno = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1}")
+        assert mcp_line(mno) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Unsupported method: undefined\"}}"
+    }
+}
+
+test "mcp tool calls return read-only tool payloads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mcp-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        mcp_test_fixture(root.clone())?
+        let s = build_summary(root.clone())?
+        let packs = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.list_context_packs\"}}")
+        let p = mcp_result_text(mcp_line(packs))
+        assert p.contains("\"repoRoot\": \"${root}\"")
+        assert p.contains("\"id\": \"implementation\"")
+        assert p.contains("\"readOnly\": true")
+        let graph = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.get_repo_graph_summary\"}}")
+        let g = mcp_result_text(mcp_line(graph))
+        assert g.contains("\"graph\": {")
+        assert g.contains("\"topDirectories\": [")
+        let sym = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_symbol_lookup\",\"arguments\":{\"query\":\"ADD\",\"depth\":1}}}")
+        let sy = mcp_result_text(mcp_line(sym))
+        assert sy.contains("\"name\": \"add\"")
+        assert sy.contains("\"depth\": 1")
+        assert sy.contains("\"maxTokens\": 12000")
+        let dep = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_dependents_of\",\"arguments\":{\"target\":\"add\"}}}")
+        let dp = mcp_result_text(mcp_line(dep))
+        assert dp.contains("\"target\": \"add\"")
+        assert dp.contains("\"edges\": [")
+        let pack = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_context_pack\",\"arguments\":{\"packId\":\"handoff\"}}}")
+        let pk = mcp_result_text(mcp_line(pack))
+        assert pk.contains("# Handoff Pack: ${root}")
+        assert pk.contains("## Files")
+        let lim = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_symbol_lookup\",\"arguments\":{\"max_tokens\":13000}}}")
+        assert mcp_line(lim) == "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"max_tokens 13000 exceeds the read-only MCP limit of 12000. Lower the request or split the task.\"}}"
+        let lim2 = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_dependents_of\",\"arguments\":{\"depth\":4}}}")
+        assert mcp_line(lim2) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"depth 4 exceeds the read-only MCP limit of 3.\"}}"
+    }
+}
+
+test "mcp build_context_pack honors budget and task" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mcp-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        mcp_test_fixture(root.clone())?
+        let s = build_summary(root.clone())?
+        let plain = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.build_context_pack\",\"arguments\":{\"packId\":\"implementation\"}}}")
+        let pl = mcp_result_text(mcp_line(plain))
+        assert pl.contains("Estimated savings vs full scan:")
+        assert pl.contains("Budget: 12,000 tokens")
+        assert pl.contains("Budget task: implementation")
+        assert pl.contains("Files omitted by budget: 0")
+        let bounded = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.build_context_pack\",\"arguments\":{\"packId\":\"implementation\",\"task\":\"zzzz\",\"budget_tokens\":10}}}")
+        let bd = mcp_result_text(mcp_line(bounded))
+        assert bd.contains("Budget: 10 tokens")
+        assert bd.contains("Budget task: zzzz")
+        assert bd.contains("Files omitted by budget: ")
+        assert !bd.contains("Files omitted by budget: 0")
+        let base = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_context_pack\",\"arguments\":{\"packId\":\"implementation\"}}}")
+        let zero = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.build_context_pack\",\"arguments\":{\"packId\":\"implementation\",\"budget_tokens\":0}}}")
+        let zr = mcp_result_text(mcp_line(zero))
+        assert !zr.contains("Budget: ")
+        assert zr == mcp_result_text(mcp_line(base))
+        let empty_task = mcp_handle_line(s.clone(), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.build_context_pack\",\"arguments\":{\"packId\":\"implementation\",\"task\":\"\",\"budget_tokens\":300,\"max_tokens\":100}}}")
+        let et = mcp_result_text(mcp_line(empty_task))
+        assert et.contains("Budget: 300 tokens")
+        assert et.contains("Budget task: ")
+        let dpk = mcp_select_pack(s.clone(), ri_parse_json("{\"packId\":null,\"id\":\"handoff\"}") ?? ri_J.Null)
+        assert s.packs[dpk].id == "handoff"
+        let none_pk = mcp_select_pack(s.clone(), ri_parse_json("{\"packId\":123}") ?? ri_J.Null)
+        assert none_pk == 0
+    }
+}

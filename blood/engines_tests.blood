@@ -1,0 +1,1024 @@
+namespace switchboard
+
+// Unit tests for the engines port. Worked examples mirror the Rust tests in
+// src-tauri/src/{cache_compression_policy,lmcache_promotion_gate,
+// semantic_cache_experiment,semantic_cache,optimization_engine,token_xray}.rs.
+
+// ---------------- shared fixture builders ----------------
+
+fn eng_t_ccp_result(
+    variant: CcpVariant,
+    measured: bool,
+    samples: u64,
+    success: u64,
+    retention: u64,
+    omission: u64,
+) -> CcpResult {
+    CcpResult {
+        variant: variant,
+        measured: measured,
+        sample_count: samples,
+        agent_success_rate_basis_points: success,
+        relevant_fact_retention_basis_points: retention,
+        wrong_omission_rate_basis_points: omission,
+        input_tokens_saved_basis_points: 0u64,
+        prompt_cache_hit_rate_basis_points: 0u64,
+    }
+}
+
+// benchmarks/fixtures/compression-four-variant-evidence.json
+fn eng_t_ccp_fixture() -> CcpEvidence {
+    let results: Vec<CcpResult> = Vec.new<CcpResult>()
+    results.push(eng_t_ccp_result(CcpVariant.NoCompression, true, 80u64, 10_000u64, 10_000u64, 0u64))
+    results.push(eng_t_ccp_result(CcpVariant.Normal, true, 80u64, 9_900u64, 9_950u64, 50u64))
+    results.push(eng_t_ccp_result(CcpVariant.CacheSafe, true, 80u64, 10_000u64, 10_000u64, 0u64))
+    results.push(eng_t_ccp_result(CcpVariant.Aggressive, true, 80u64, 9_100u64, 9_700u64, 300u64))
+    CcpEvidence {
+        evidence_version: "2026-08-16.p3".clone(),
+        deterministic_fixture_id: "phase3-cache-compression-v1".clone(),
+        results: results,
+    }
+}
+
+fn eng_t_ccp_three_variants() -> Vec<CcpResult> {
+    let results: Vec<CcpResult> = Vec.new<CcpResult>()
+    results.push(eng_t_ccp_result(CcpVariant.NoCompression, true, 80u64, 10_000u64, 10_000u64, 0u64))
+    results.push(eng_t_ccp_result(CcpVariant.Normal, true, 80u64, 9_900u64, 9_950u64, 50u64))
+    results.push(eng_t_ccp_result(CcpVariant.CacheSafe, true, 80u64, 10_000u64, 10_000u64, 0u64))
+    results
+}
+
+fn eng_t_ccp_input(kind: str, samples: u64, hit: u64, opt_in: bool) -> CcpInput {
+    CcpInput {
+        cache_evidence_kind: kind.clone(),
+        measured_sample_count: samples,
+        measured_hit_rate_basis_points: hit,
+        aggressive_user_opt_in: opt_in,
+    }
+}
+
+fn eng_t_lmce_arm(ttft: u64, gpu: u64, cost: u64, success: u64, complexity: u64) -> LmceArm {
+    LmceArm {
+        measured: true,
+        sample_count: 200u64,
+        native_prefix_cache_enabled: true,
+        median_ttft_micros: ttft,
+        gpu_prefill_millis: gpu,
+        successful_task_cost_microusd: cost,
+        task_success_rate_basis_points: success,
+        operational_complexity_score: complexity,
+    }
+}
+
+// benchmarks/fixtures/lmcache-promotion-evidence.json
+fn eng_t_lmce_fixture() -> LmceEvidence {
+    LmceEvidence {
+        evidence_version: "2026-08-16.p4".clone(),
+        source_revision: LMCACHE_SOURCE_REVISION.clone(),
+        baseline: eng_t_lmce_arm(100_000u64, 50_000u64, 10_000u64, 9_950u64, 20u64),
+        candidate: eng_t_lmce_arm(70_000u64, 40_000u64, 8_000u64, 9_950u64, 35u64),
+    }
+}
+
+fn eng_t_sem_lookup() -> SemLookup {
+    let deps: Vec<SemDep> = Vec.new<SemDep>()
+    deps.push(SemDep { key: "src/lib.rs".clone(), value: "hash-a".clone() })
+    SemLookup {
+        ns: SemNamespace {
+            workspace_id: "workspace-a".clone(),
+            account_id: "account-a".clone(),
+            model_id: "model-a".clone(),
+        },
+        representation: SemRepresentation {
+            encoder_id: "encoder".clone(),
+            encoder_version: "1".clone(),
+            provider_implementation_fingerprint: "sha256:provider".clone(),
+            provider_verified: true,
+            quantized_embedding: eng_t_embedding(),
+            source_fingerprint: "query".clone(),
+        },
+        task_constraints: SemConstraints {
+            task_family: "explain".clone(),
+            intent: SemIntent.QuestionAnswer,
+            turn_kind: SemTurnKind.PlainText,
+            repository_state: SemRepoState.Stable,
+            action_risk: SemActionRisk.Low,
+            deterministic: true,
+            temperature_milli: 0u64,
+        },
+        current_code: SemFreshness {
+            repository_revision: "abc".clone(),
+            dependencies: deps,
+        },
+        minimum_similarity_basis_points: 9_500u64,
+    }
+}
+
+fn eng_t_embedding() -> Vec<i64> {
+    let v: Vec<i64> = Vec.new<i64>()
+    v.push(100i64)
+    v.push(50i64)
+    v.push(25i64)
+    v
+}
+
+fn eng_t_sem_entry() -> SemEntry {
+    let l = eng_t_sem_lookup()
+    SemEntry {
+        id: "entry-a".clone(),
+        ns: SemNamespace {
+            workspace_id: "workspace-a".clone(),
+            account_id: "account-a".clone(),
+            model_id: "model-a".clone(),
+        },
+        representation: SemRepresentation {
+            encoder_id: "encoder".clone(),
+            encoder_version: "1".clone(),
+            provider_implementation_fingerprint: "sha256:provider".clone(),
+            provider_verified: true,
+            quantized_embedding: eng_t_embedding(),
+            source_fingerprint: "cached".clone(),
+        },
+        task_constraints: l.task_constraints,
+        code_freshness: l.current_code,
+    }
+}
+
+fn eng_t_sc_namespace() -> ScNamespace {
+    ScNamespace {
+        provider: "local".clone(),
+        model: "m".clone(),
+        account: "a".clone(),
+        workspace: "w".clone(),
+        policy: "p".clone(),
+        request_variant: "".clone(),
+    }
+}
+
+fn eng_t_sc_request(prompt: str, temperature: f64) -> ScRequest {
+    ScRequest {
+        ns: eng_t_sc_namespace(),
+        prompt: prompt.clone(),
+        streaming: false,
+        has_tools_or_mcp: false,
+        sensitive_data: false,
+        temperature: temperature,
+        repo_state_changed_rapidly: false,
+        open_tool_calls: false,
+        no_cache: false,
+    }
+}
+
+// ---------------- CLI helpers ----------------
+
+test "parse_u64_rust matches rust parse semantics" {
+    assert parse_u64_rust("0") is .Some(0)
+    assert parse_u64_rust("+7") is .Some(7)
+    assert parse_u64_rust("007") is .Some(7)
+    assert parse_u64_rust("18446744073709551615") is .Some(u64.MAX)
+    assert parse_u64_rust("18446744073709551616") is .None
+    assert parse_u64_rust("-1") is .None
+    assert parse_u64_rust("") is .None
+    assert parse_u64_rust(" 5") is .None
+    assert parse_u64_rust("5 ") is .None
+    assert parse_u64_rust("1_0") is .None
+    assert parse_u64_rust("+") is .None
+    assert parse_u64_rust("12a") is .None
+}
+
+test "path helpers mirror rust Path semantics" {
+    assert path_file_name("/tmp/x/threads.sqlite.switchboard-backup-1") is .Some("threads.sqlite.switchboard-backup-1")
+    assert path_file_name("/tmp/x/") is .Some("x")
+    assert path_file_name("/") is .None
+    assert path_file_name("") is .None
+    assert path_file_name("name") is .Some("name")
+    assert path_parent_with_slash("/tmp/x/f") == "/tmp/x/"
+    assert path_parent_with_slash("f") == ""
+    assert path_parent_with_slash("/tmp/x/") == "/tmp/"
+    assert split_before_first("a.switchboard-backup-1", ".switchboard-backup-") is .Some("a")
+    assert split_before_first("threads.sqlite.switchboard-backup-2.switchboard-backup-3", ".switchboard-backup-") is .Some("threads.sqlite")
+    assert split_before_first("notabackup", ".switchboard-backup-") is .None
+}
+
+test "mode labels parse like cli_entry" {
+    assert mode_from_label("LOSSLESS") is .Some(Mode.Lossless)
+    assert mode_from_label("balanced") is .Some(Mode.Balanced)
+    assert mode_from_label("Aggressive") is .Some(Mode.Aggressive)
+    assert mode_from_label("best") is .None
+}
+
+test "engine info pretty json is byte-exact" {
+    let expected = "{\n  \"engine\": \"SB-Compress\",\n  \"version\": \"1.0.0\",\n  \"modes\": [\n    \"lossless\",\n    \"balanced\",\n    \"aggressive\"\n  ],\n  \"passes\": [\n    \"json_minify\",\n    \"whitespace_normalize\",\n    \"log_fold\",\n    \"alias_table\",\n    \"extractive_anchor_guard\"\n  ]\n}"
+    assert engine_info_json() == expected
+}
+
+// ---------------- pretty printing ----------------
+
+test "pretty_json matches serde_json pretty style" {
+    let compact = "{\"a\":[1,2],\"b\":{},\"c\":\"x\\\"y\",\"d\":[],\"e\":null,\"f\":10.0}"
+    let expected = "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {},\n  \"c\": \"x\\\"y\",\n  \"d\": [],\n  \"e\": null,\n  \"f\": 10.0\n}"
+    assert pretty_json(compact) == expected
+    assert pretty_json("{}") == "{}"
+    assert pretty_json("[]") == "[]"
+    assert pretty_json("[{\"k\":\"v\"}]") == "[\n  {\n    \"k\": \"v\"\n  }\n]"
+}
+
+test "compress-text result is pretty json with expected fields" {
+    let text = "Hello world.  Hello   world!\nThe quick brown fox. The quick brown fox. The quick brown fox. Must never fail."
+    let json = compress_result_json(text, Mode.Balanced, .None)
+    assert json.contains("\"mode\": \"balanced\"")
+    assert json.contains("\"compressedText\": \"Hello world.\\nThe quick brown fox. The quick brown fox. Must never fail.\\n[omitted 2 sentences]\"")
+    assert json.contains("\"omittedSentences\": 2")
+    assert json.contains("\"estimatedTokenSavingsPercent\": 10.0")
+    assert json.contains("\"jsonValid\": null")
+    assert json.contains("\"legend\": null")
+    assert json.contains("\"confidence\": \"estimated\"")
+    assert json.starts_with("{\n  \"mode\": \"balanced\",")
+}
+
+// ---------------- cache_compression_policy ----------------
+
+test "four-variant gate fixture gates aggressive only" {
+    let outcome = ccp_evaluate_gate(eng_t_ccp_fixture(), ccp_default_gate())
+    assert outcome.ok
+    assert outcome.results.len() == 4u64
+    // Order follows evidence order: no_compression, normal, cache_safe, aggressive.
+    assert ccp_variant_snake(outcome.results[0].variant) == "no_compression"
+    assert outcome.results[0].eligible
+    assert outcome.results[1].eligible
+    assert outcome.results[2].eligible
+    assert ccp_variant_snake(outcome.results[3].variant) == "aggressive"
+    assert !outcome.results[3].eligible
+    assert outcome.results[3].reasons.len() == 3u64
+    assert outcome.results[3].reasons[0] == "agent_success_below_gate"
+    assert outcome.results[3].reasons[1] == "fact_retention_below_gate"
+    assert outcome.results[3].reasons[2] == "wrong_omission_above_gate"
+}
+
+test "declared or measured cache evidence recommends cache_safe after gate" {
+    let r1 = ccp_recommend(eng_t_ccp_input("provider_declared", 0u64, 0u64, false), eng_t_ccp_fixture(), ccp_default_gate())
+    assert ccp_variant_snake(r1.selected) == "cache_safe"
+    assert r1.reasons.len() == 2u64
+    assert r1.reasons[0] == "provider_declares_prompt_cache_preserve_prefix"
+    assert r1.reasons[1] == "measured_success_gate_passed"
+    assert r1.gate_results.len() == 4u64
+
+    let r2 = ccp_recommend(eng_t_ccp_input("measured", 80u64, 7_200u64, false), eng_t_ccp_fixture(), ccp_default_gate())
+    assert ccp_variant_snake(r2.selected) == "cache_safe"
+    assert r2.reasons[0] == "measured_prompt_cache_hits_preserve_prefix"
+}
+
+test "unknown cache evidence uses normal when gate passes" {
+    let r = ccp_recommend(eng_t_ccp_input("unknown", 0u64, 0u64, false), eng_t_ccp_fixture(), ccp_default_gate())
+    assert ccp_variant_snake(r.selected) == "normal"
+    assert r.reasons[0] == "prompt_cache_evidence_unknown_use_normal"
+    assert r.reasons[1] == "measured_success_gate_passed"
+}
+
+test "invalid evidence falls back to no_compression" {
+    let invalid = CcpEvidence {
+        evidence_version: "2026-08-16.p3".clone(),
+        deterministic_fixture_id: "phase3-cache-compression-v1".clone(),
+        results: eng_t_ccp_three_variants(),
+    }
+    let r = ccp_recommend(eng_t_ccp_input("unknown", 0u64, 0u64, false), invalid, ccp_default_gate())
+    assert ccp_variant_snake(r.selected) == "no_compression"
+    assert r.reasons.len() == 2u64
+    assert r.reasons[0] == "invalid_benchmark_evidence"
+    assert r.reasons[1] == "benchmark evidence must contain each of the four variants exactly once"
+    assert r.gate_results.len() == 0u64
+
+    let blank = eng_t_ccp_fixture()
+    blank.evidence_version = "   ".clone()
+    let r2 = ccp_recommend(eng_t_ccp_input("unknown", 0u64, 0u64, false), blank, ccp_default_gate())
+    assert r2.reasons[0] == "invalid_benchmark_evidence"
+    assert r2.reasons[1] == "benchmark evidence requires version and deterministic fixture id"
+}
+
+test "unmeasured or insufficient evidence falls back to no_compression" {
+    let unmeasured = eng_t_ccp_fixture()
+    let base = unmeasured.results[1].clone()
+    unmeasured.results[1] = CcpResult {
+        variant: base.variant,
+        measured: false,
+        sample_count: base.sample_count,
+        agent_success_rate_basis_points: base.agent_success_rate_basis_points,
+        relevant_fact_retention_basis_points: base.relevant_fact_retention_basis_points,
+        wrong_omission_rate_basis_points: base.wrong_omission_rate_basis_points,
+        input_tokens_saved_basis_points: base.input_tokens_saved_basis_points,
+        prompt_cache_hit_rate_basis_points: base.prompt_cache_hit_rate_basis_points,
+    }
+    let r = ccp_recommend(eng_t_ccp_input("unknown", 0u64, 0u64, false), unmeasured, ccp_default_gate())
+    assert ccp_variant_snake(r.selected) == "no_compression"
+    assert r.reasons.len() == 2u64
+    assert r.reasons[0] == "recommended_variant_failed_measured_gate:Normal"
+    assert r.reasons[1] == "conservative_no_compression_fallback"
+    assert r.gate_results[1].reasons[0] == "success_not_measured"
+
+    // Custom gate: fixture has 80 samples, gate needs 100.
+    let gate = CcpGate {
+        minimum_samples: 100u64,
+        minimum_agent_success_rate_basis_points: 9_800u64,
+        minimum_relevant_fact_retention_basis_points: 9_900u64,
+        maximum_wrong_omission_rate_basis_points: 100u64,
+    }
+    let r2 = ccp_recommend(eng_t_ccp_input("provider_declared", 0u64, 0u64, false), eng_t_ccp_fixture(), gate)
+    assert ccp_variant_snake(r2.selected) == "no_compression"
+    assert r2.reasons[0] == "recommended_variant_failed_measured_gate:CacheSafe"
+    assert r2.gate_results[0].reasons[0] == "insufficient_samples"
+}
+
+test "aggressive requires opt-in and passing measured evidence" {
+    let evidence = eng_t_ccp_fixture()
+    // Upgrade the aggressive row: success 9900, retention 9950, omission 50.
+    evidence.results[3] = eng_t_ccp_result(CcpVariant.Aggressive, true, 80u64, 9_900u64, 9_950u64, 50u64)
+
+    let without_opt_in = ccp_recommend(eng_t_ccp_input("measured", 80u64, 500u64, false), eng_t_ccp_fixture(), ccp_default_gate())
+    assert ccp_variant_snake(without_opt_in.selected) == "normal"
+    assert without_opt_in.reasons[0] == "low_or_insufficient_cache_evidence_use_normal"
+
+    let with_opt_in = ccp_recommend(eng_t_ccp_input("measured", 80u64, 500u64, true), evidence, ccp_default_gate())
+    assert ccp_variant_snake(with_opt_in.selected) == "aggressive"
+    assert with_opt_in.reasons[0] == "low_measured_cache_value_with_aggressive_opt_in"
+    assert with_opt_in.reasons[1] == "measured_success_gate_passed"
+
+    // Opt-in with the unmodified fixture: aggressive candidate fails its gate.
+    let blocked = ccp_recommend(eng_t_ccp_input("measured", 80u64, 500u64, true), eng_t_ccp_fixture(), ccp_default_gate())
+    assert ccp_variant_snake(blocked.selected) == "no_compression"
+    assert blocked.reasons[0] == "recommended_variant_failed_measured_gate:Aggressive"
+
+    // Too few measured samples with opt-in also lands on aggressive, not cache_safe.
+    let few = ccp_recommend(eng_t_ccp_input("measured", 10u64, 7_200u64, true), eng_t_ccp_fixture(), ccp_default_gate())
+    assert ccp_variant_snake(few.selected) == "no_compression"
+    assert few.reasons[0] == "recommended_variant_failed_measured_gate:Aggressive"
+
+    // Variant snake/debug labels.
+    assert ccp_variant_snake(CcpVariant.NoCompression) == "no_compression"
+    assert ccp_variant_debug(CcpVariant.CacheSafe) == "CacheSafe"
+}
+
+// ---------------- lmcache_promotion_gate ----------------
+
+test "paired lmcache fixture passes benchmark-only, never live" {
+    let d = lmce_evaluate(eng_t_lmce_fixture(), lmce_default_policy())
+    assert d.eligible_benchmark_only
+    assert !d.eligible_live
+    assert d.ttft_gain_basis_points is .Some(3_000u64)
+    assert d.gpu_prefill_gain_basis_points is .Some(2_000u64)
+    assert d.successful_task_cost_gain_basis_points is .Some(2_000u64)
+    assert d.reasons.len() == 2u64
+    assert d.reasons[0] == "paired_benchmark_gate_passed"
+    assert d.reasons[1] == "benchmark_only_no_live_promotion"
+    assert LMCACHE_SOURCE_DATE == "2026-08-16T00:51:19Z"
+}
+
+test "native prefix cache must be the measured baseline" {
+    let ev = eng_t_lmce_fixture()
+    ev.baseline.native_prefix_cache_enabled = false
+    let d = lmce_evaluate(ev, lmce_default_policy())
+    assert !d.eligible_benchmark_only
+    assert d.reasons.len() == 1u64
+    assert d.reasons[0] == "native_prefix_cache_baseline_required"
+}
+
+test "weak gains or success regression fail promotion" {
+    let ev = eng_t_lmce_fixture()
+    ev.candidate.median_ttft_micros = 95_000u64
+    ev.candidate.task_success_rate_basis_points = 9_700u64
+    let d = lmce_evaluate(ev, lmce_default_policy())
+    assert !d.eligible_benchmark_only
+    assert d.ttft_gain_basis_points is .Some(500u64)
+    assert d.reasons.len() == 2u64
+    assert d.reasons[0] == "ttft_gain_not_meaningful"
+    assert d.reasons[1] == "task_success_regression_exceeds_limit"
+}
+
+test "excessive operational complexity blocks good metrics" {
+    let ev = eng_t_lmce_fixture()
+    ev.candidate.operational_complexity_score = 70u64
+    let d = lmce_evaluate(ev, lmce_default_policy())
+    assert !d.eligible_benchmark_only
+    assert d.reasons.len() == 2u64
+    assert d.reasons[0] == "operational_complexity_exceeds_limit"
+    assert d.reasons[1] == "operational_complexity_increase_exceeds_limit"
+    assert d.ttft_gain_basis_points is .Some(3_000u64)
+}
+
+test "lmcache gate guards revision, measurement and zero baselines" {
+    let ev = eng_t_lmce_fixture()
+    ev.source_revision = "LMCache/LMCache@deadbeef".clone()
+    ev.candidate.measured = false
+    ev.candidate.sample_count = 40u64
+    ev.baseline.median_ttft_micros = 0u64
+    ev.candidate.gpu_prefill_millis = 50_000u64
+    ev.candidate.successful_task_cost_microusd = 0u64
+    let d = lmce_evaluate(ev, lmce_default_policy())
+    assert !d.eligible_benchmark_only
+    assert d.reasons[0] == "unpinned_lmcache_source"
+    assert d.reasons[1] == "paired_benchmark_not_measured"
+    assert d.reasons[2] == "insufficient_paired_samples"
+    assert d.reasons[3] == "ttft_gain_not_meaningful"
+    assert d.reasons[4] == "gpu_prefill_gain_not_meaningful"
+    assert d.ttft_gain_basis_points is .None
+    assert d.gpu_prefill_gain_basis_points is .Some(0u64)
+    assert d.successful_task_cost_gain_basis_points is .Some(10_000u64)
+}
+
+// ---------------- semantic_cache_experiment ----------------
+
+test "semantic lookup hits with explicit contract" {
+    let entries: Vec<SemEntry> = Vec.new<SemEntry>()
+    entries.push(eng_t_sem_entry())
+    let d = sem_evaluate_lookup(eng_t_sem_lookup(), entries)
+    assert d.selected_entry_id is .Some("entry-a")
+    assert d.hard_rejection is .None
+    assert d.candidates.len() == 1u64
+    assert d.candidates[0].similarity_basis_points is .Some(10_000u64)
+    assert d.candidates[0].rejection == ""
+}
+
+test "semantic namespace and stale code reject before similarity" {
+    let foreign = eng_t_sem_entry()
+    foreign.ns.account_id = "other-account".clone()
+    let stale = eng_t_sem_entry()
+    stale.id = "stale".clone()
+    stale.code_freshness.repository_revision = "old".clone()
+    let entries: Vec<SemEntry> = Vec.new<SemEntry>()
+    entries.push(foreign)
+    entries.push(stale)
+    let d = sem_evaluate_lookup(eng_t_sem_lookup(), entries)
+    assert d.selected_entry_id is .None
+    assert d.hard_rejection is .None
+    assert d.candidates.len() == 2u64
+    // Sorted by entry_id: entry-a then stale.
+    assert d.candidates[0].entry_id == "entry-a"
+    assert d.candidates[0].rejection == "namespace_mismatch"
+    assert d.candidates[1].entry_id == "stale"
+    assert d.candidates[1].rejection == "stale_code"
+}
+
+test "semantic provider fingerprint mismatch rejects" {
+    let incompatible = eng_t_sem_entry()
+    incompatible.representation.provider_implementation_fingerprint = "sha256:different-provider-build".clone()
+    let entries: Vec<SemEntry> = Vec.new<SemEntry>()
+    entries.push(incompatible)
+    let d = sem_evaluate_lookup(eng_t_sem_lookup(), entries)
+    assert d.selected_entry_id is .None
+    assert d.candidates[0].rejection == "invalid_semantic_representation"
+}
+
+test "semantic hard rejects unsafe and nondeterministic request classes" {
+    // turn_kind = tool_turn
+    let l = eng_t_sem_lookup()
+    l.task_constraints.turn_kind = SemTurnKind.ToolTurn
+    assert sem_request_rejection(l) is .Some("tool_turn")
+    // repository_state = changing
+    let l = eng_t_sem_lookup()
+    l.task_constraints.repository_state = SemRepoState.Changing
+    assert sem_request_rejection(l) is .Some("changing_repository")
+    // action_risk = high
+    let l = eng_t_sem_lookup()
+    l.task_constraints.action_risk = SemActionRisk.High
+    assert sem_request_rejection(l) is .Some("high_risk_action")
+    // intent = arbitrary_code_generation
+    let l = eng_t_sem_lookup()
+    l.task_constraints.intent = SemIntent.ArbitraryCodeGeneration
+    assert sem_request_rejection(l) is .Some("arbitrary_code_generation")
+    // deterministic = false
+    let l = eng_t_sem_lookup()
+    l.task_constraints.deterministic = false
+    assert sem_request_rejection(l) is .Some("non_deterministic_request")
+    // temperature 0.7 (700 milli)
+    let l = eng_t_sem_lookup()
+    l.task_constraints.temperature_milli = 700u64
+    assert sem_request_rejection(l) is .Some("high_temperature_request")
+
+    // A hard-rejected lookup returns no candidates at all.
+    let entries: Vec<SemEntry> = Vec.new<SemEntry>()
+    entries.push(eng_t_sem_entry())
+    let bad = eng_t_sem_lookup()
+    bad.task_constraints.turn_kind = SemTurnKind.ToolTurn
+    let d = sem_evaluate_lookup(bad, entries)
+    assert d.selected_entry_id is .None
+    assert d.hard_rejection is .Some("tool_turn")
+    assert d.candidates.len() == 0u64
+}
+
+test "semantic threshold validation and below-threshold rejection" {
+    let low = eng_t_sem_lookup()
+    low.minimum_similarity_basis_points = 8_999u64
+    assert sem_request_rejection(low) is .Some("invalid_similarity_threshold")
+    let high = eng_t_sem_lookup()
+    high.minimum_similarity_basis_points = 10_001u64
+    assert sem_request_rejection(high) is .Some("invalid_similarity_threshold")
+    // Boundary values 9000 and 10000 are accepted.
+    let lo_ok = eng_t_sem_lookup()
+    lo_ok.minimum_similarity_basis_points = 9_000u64
+    assert sem_request_rejection(lo_ok) is .None
+    let hi_ok = eng_t_sem_lookup()
+    hi_ok.minimum_similarity_basis_points = 10_000u64
+    assert sem_request_rejection(hi_ok) is .None
+
+    // Entry with a different embedding direction: low similarity, rejected.
+    let weak = eng_t_sem_entry()
+    let emb: Vec<i64> = Vec.new<i64>()
+    emb.push(1i64)
+    emb.push(50i64)
+    emb.push(25i64)
+    weak.representation.quantized_embedding = emb
+    let entries: Vec<SemEntry> = Vec.new<SemEntry>()
+    entries.push(weak)
+    let d = sem_evaluate_lookup(eng_t_sem_lookup(), entries)
+    assert d.selected_entry_id is .None
+    assert d.candidates[0].rejection == "below_similarity_threshold"
+    match d.candidates[0].similarity_basis_points {
+        .Some(sim) => { assert sim < 9_500u64 }
+        .None => { assert false }
+    }
+
+    // Cosine helpers: mismatched lengths / zero vectors -> None.
+    let a: Vec<i64> = Vec.new<i64>()
+    a.push(1i64)
+    a.push(2i64)
+    let b: Vec<i64> = Vec.new<i64>()
+    b.push(1i64)
+    b.push(2i64)
+    b.push(3i64)
+    assert sem_cosine_similarity_basis_points(a.clone(), b.clone()) is .None
+    let zeros: Vec<i64> = Vec.new<i64>()
+    zeros.push(0i64)
+    zeros.push(0i64)
+    zeros.push(0i64)
+    assert sem_cosine_similarity_basis_points(zeros.clone(), zeros.clone()) is .None
+    assert sem_cosine_similarity_basis_points(eng_t_embedding(), eng_t_embedding()) is .Some(10_000u64)
+    // Orthogonal vectors -> 0 basis points.
+    let x: Vec<i64> = Vec.new<i64>()
+    x.push(1i64)
+    x.push(0i64)
+    x.push(0i64)
+    let y: Vec<i64> = Vec.new<i64>()
+    y.push(0i64)
+    y.push(1i64)
+    y.push(0i64)
+    assert sem_cosine_similarity_basis_points(x, y) is .Some(0u64)
+
+    // Invalid representation shapes.
+    let bad_rep = eng_t_sem_entry()
+    let short: Vec<i64> = Vec.new<i64>()
+    short.push(5i64)
+    short.push(5i64)
+    bad_rep.representation.quantized_embedding = short
+    assert !sem_valid_representation(bad_rep.representation)
+    let zero_rep = eng_t_sem_entry()
+    let z: Vec<i64> = Vec.new<i64>()
+    z.push(0i64)
+    z.push(0i64)
+    z.push(0i64)
+    zero_rep.representation.quantized_embedding = z
+    assert !sem_valid_representation(zero_rep.representation)
+    let blank_rep = eng_t_sem_entry()
+    blank_rep.representation.encoder_id = "  ".clone()
+    assert !sem_valid_representation(blank_rep.representation)
+}
+
+test "semantic quality benchmark and promotion gates" {
+    // benchmarks/fixtures/semantic-cache-quality-evidence.json
+    let passing = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 2u64,
+        successful_cached_tasks: 99u64,
+        unsafe_hits: 0u64,
+    }
+    assert sem_quality_benchmark_passes(passing)
+
+    let unsafe_bm = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 2u64,
+        successful_cached_tasks: 99u64,
+        unsafe_hits: 1u64,
+    }
+    assert !sem_quality_benchmark_passes(unsafe_bm)
+
+    let few_samples = SemQualityBenchmark {
+        measured: true,
+        sample_count: 99u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 0u64,
+        successful_cached_tasks: 100u64,
+        unsafe_hits: 0u64,
+    }
+    assert !sem_quality_benchmark_passes(few_samples)
+
+    let unmeasured = SemQualityBenchmark {
+        measured: false,
+        sample_count: 200u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 0u64,
+        successful_cached_tasks: 100u64,
+        unsafe_hits: 0u64,
+    }
+    assert !sem_quality_benchmark_passes(unmeasured)
+
+    // Precision boundary: 98/100 passes (98*10000 == 100*9800).
+    let precise_edge = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 98u64,
+        false_positive_hits: 2u64,
+        successful_cached_tasks: 98u64,
+        unsafe_hits: 0u64,
+    }
+    assert sem_quality_benchmark_passes(precise_edge)
+    let imprecise = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 97u64,
+        false_positive_hits: 3u64,
+        successful_cached_tasks: 97u64,
+        unsafe_hits: 0u64,
+    }
+    assert !sem_quality_benchmark_passes(imprecise)
+
+    // Task-success boundary: 98 successes for 100 true positives passes; 97 fails.
+    let tasks_edge = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 0u64,
+        successful_cached_tasks: 98u64,
+        unsafe_hits: 0u64,
+    }
+    assert sem_quality_benchmark_passes(tasks_edge)
+    let tasks_low = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 100u64,
+        false_positive_hits: 0u64,
+        successful_cached_tasks: 97u64,
+        unsafe_hits: 0u64,
+    }
+    assert !sem_quality_benchmark_passes(tasks_low)
+
+    let no_hits = SemQualityBenchmark {
+        measured: true,
+        sample_count: 200u64,
+        true_positive_hits: 0u64,
+        false_positive_hits: 0u64,
+        successful_cached_tasks: 100u64,
+        unsafe_hits: 0u64,
+    }
+    assert !sem_quality_benchmark_passes(no_hits)
+
+    // Promotion requires a verified representation provider plus the benchmark.
+    assert sem_experiment_promotion_ready(eng_t_sem_lookup().representation, passing)
+    let unverified = eng_t_sem_entry()
+    unverified.representation.provider_verified = false
+    assert !sem_experiment_promotion_ready(unverified.representation, passing)
+    assert !sem_experiment_promotion_ready(eng_t_sem_lookup().representation, few_samples)
+
+    // Freshness equality ignores dependency ordering.
+    let deps_a: Vec<SemDep> = Vec.new<SemDep>()
+    deps_a.push(SemDep { key: "a".clone(), value: "1".clone() })
+    deps_a.push(SemDep { key: "b".clone(), value: "2".clone() })
+    let deps_b: Vec<SemDep> = Vec.new<SemDep>()
+    deps_b.push(SemDep { key: "b".clone(), value: "2".clone() })
+    deps_b.push(SemDep { key: "a".clone(), value: "1".clone() })
+    assert sem_freshness_eq(
+        SemFreshness { repository_revision: "r".clone(), dependencies: deps_a.clone() },
+        SemFreshness { repository_revision: "r".clone(), dependencies: deps_b.clone() },
+    )
+    assert !sem_freshness_eq(
+        SemFreshness { repository_revision: "r".clone(), dependencies: deps_a },
+        SemFreshness { repository_revision: "r2".clone(), dependencies: deps_b },
+    )
+}
+
+// ---------------- semantic_cache request gating + key hash ----------------
+
+test "exact cache namespace scoping and json" {
+    let ns = ScNamespace {
+        provider: "local".clone(),
+        model: "m".clone(),
+        account: "a".clone(),
+        workspace: "w".clone(),
+        policy: "p".clone(),
+        request_variant: "".clone(),
+    }
+    assert sc_namespace_scoped(ns.clone())
+    assert sc_namespace_json(ns.clone()) == "{\"provider\":\"local\",\"model\":\"m\",\"account\":\"a\",\"workspace\":\"w\",\"policy\":\"p\",\"request_variant\":\"\"}"
+    let unscoped = ns.clone()
+    unscoped.account = "   ".clone()
+    assert !sc_namespace_scoped(unscoped)
+    let empty = ns
+    empty.provider = "".clone()
+    assert !sc_namespace_scoped(empty)
+    let req = eng_t_sc_request("hello", 0.0)
+    req.ns.account = "".clone()
+    assert !sc_cacheable(req)
+}
+
+test "exact cache bypass reasons follow fixed order" {
+    let plain = eng_t_sc_request("hello", 0.0)
+    assert sc_bypass_reasons(plain.clone()).len() == 0u64
+    assert sc_cacheable(plain)
+
+    // 0.7 is not above DEFAULT_HIGH_TEMPERATURE (strict >).
+    let at_limit = eng_t_sc_request("hello", 0.7)
+    assert sc_bypass_reasons(at_limit.clone()).len() == 0u64
+    assert sc_cacheable(at_limit)
+
+    let all = eng_t_sc_request("hello", 0.71)
+    all.streaming = true
+    all.has_tools_or_mcp = true
+    all.sensitive_data = true
+    all.repo_state_changed_rapidly = true
+    all.open_tool_calls = true
+    all.no_cache = true
+    let reasons = sc_bypass_reasons(all.clone())
+    assert reasons.len() == 7u64
+    assert reasons[0] == "streaming"
+    assert reasons[1] == "tools_or_mcp"
+    assert reasons[2] == "sensitive_data"
+    assert reasons[3] == "high_temperature"
+    assert reasons[4] == "rapid_repo_state"
+    assert reasons[5] == "open_tool_calls"
+    assert reasons[6] == "no_cache_marker"
+    assert !sc_cacheable(all)
+}
+
+test "exact cache key hash is stable and sensitive to prompt and namespace" {
+    // Expected digests computed independently (Python hashlib) from the Rust
+    // construction: be64(ns_len) || ns_json || be64(prompt_len) || prompt.
+    assert sc_key_hash(eng_t_sc_request("hello", 0.0)) == "ed2bcbdae7e87ef2b18076dd3ba81bba6b8de9129f1194e00111c432c938dbfb"
+
+    let upper = eng_t_sc_request("Hello", 0.0)
+    upper.prompt = "Hello".clone()
+    let lower = eng_t_sc_request("hello", 0.0)
+    assert sc_key_hash(upper) != sc_key_hash(lower)
+
+    // Long shared prefix with different suffixes must not collide.
+    let prefix = eng_t_long(240u64)
+    let left = eng_t_sc_request("${prefix}left", 0.0)
+    let right = eng_t_sc_request("${prefix}right", 0.0)
+    assert sc_key_hash(left) != sc_key_hash(right)
+
+    // Escaped and non-ASCII namespace fields.
+    let esc_ns = ScNamespace {
+        provider: "a\"b\\c\u{00e9}".clone(),
+        model: "m\nx".clone(),
+        account: "a".clone(),
+        workspace: "w".clone(),
+        policy: "p".clone(),
+        request_variant: "v:1".clone(),
+    }
+    let esc_req = eng_t_sc_request("hi\u{00e9}", 0.0)
+    esc_req.ns = esc_ns
+    assert sc_key_hash(esc_req) == "bcf9629a0ba8abf87a519643387d5d19695ee8dda4888a1b73954b410c6fc33e"
+}
+
+// ---------------- optimization_engine + profiles ----------------
+
+test "compression profile presets match rust registry" {
+    match opt_preset("balanced") {
+        .Some(p) => {
+            assert p.label == "Balanced"
+            assert p.headroom_mode == "token"
+            assert p.verbosity_level == 2u64
+            assert p.savings_mode == "balanced"
+            assert p.advanced.compress_user_messages
+            assert !p.advanced.compress_tool_results
+            assert !p.advanced.compress_history
+            assert p.advanced.output_shaper
+        }
+        .None => { assert false }
+    }
+    match opt_preset("aggressive") {
+        .Some(p) => {
+            assert p.label == "Aggressive"
+            assert p.verbosity_level == 3u64
+            assert p.savings_mode == "aggressive"
+            assert p.advanced.compress_tool_results
+            assert p.advanced.compress_history
+        }
+        .None => { assert false }
+    }
+    match opt_preset("codex-heavy") {
+        .Some(p) => {
+            assert p.label == "Codex-heavy"
+            assert p.savings_mode == "aggressive"
+            assert p.advanced.compress_tool_results
+            assert !p.advanced.compress_history
+        }
+        .None => { assert false }
+    }
+    match opt_preset("claude-cache-safe") {
+        .Some(p) => {
+            assert p.label == "Claude cache-safe"
+            assert p.verbosity_level == 1u64
+            assert p.savings_mode == "balanced"
+            assert !p.advanced.compress_user_messages
+            assert !p.advanced.output_shaper
+        }
+        .None => { assert false }
+    }
+    assert opt_preset("not-a-profile") is .None
+    assert opt_preset_exists("balanced")
+    assert !opt_preset_exists("not-a-profile")
+}
+
+test "effective savings mode and profile view" {
+    let adv = opt_default_advanced()
+    assert opt_effective_savings_mode(adv.clone(), "balanced") == "balanced"
+    let tool = adv.clone()
+    tool.compress_tool_results = true
+    assert opt_effective_savings_mode(tool, "balanced") == "aggressive"
+    let hist = adv.clone()
+    hist.compress_history = true
+    assert opt_effective_savings_mode(hist, "balanced") == "aggressive"
+
+    // Rust test: aggressive preset profile view.
+    let aggressive_adv = match opt_preset("aggressive") {
+        .Some(p) => p.advanced
+        .None => opt_default_advanced()
+    }
+    match opt_profile_view(1u64, "aggressive", aggressive_adv) {
+        .Some(p) => {
+            assert p.preset_id == "aggressive"
+            assert p.effective_savings_mode == "aggressive"
+            assert p.advanced.compress_tool_results
+            assert p.version == 1u64
+        }
+        .None => { assert false }
+    }
+    // claude-cache-safe default advanced -> balanced.
+    let cache_safe_adv = match opt_preset("claude-cache-safe") {
+        .Some(p) => p.advanced
+        .None => opt_default_advanced()
+    }
+    match opt_profile_view(1u64, "claude-cache-safe", cache_safe_adv) {
+        .Some(p) => {
+            assert p.effective_savings_mode == "balanced"
+            assert !p.advanced.output_shaper
+        }
+        .None => { assert false }
+    }
+    // Overriding advanced flags to enable history compression escalates mode.
+    let custom = opt_default_advanced()
+    custom.compress_history = true
+    match opt_profile_view(2u64, "claude-cache-safe", custom) {
+        .Some(p) => { assert p.effective_savings_mode == "aggressive" }
+        .None => { assert false }
+    }
+    assert opt_profile_view(1u64, "bogus", opt_default_advanced()) is .None
+}
+
+test "optimization engine lifecycle states" {
+    assert opt_lifecycle_state(false, false, false, false) == "not_installed"
+    assert opt_lifecycle_state(true, true, true, false) == "starting"
+    assert opt_lifecycle_state(true, false, true, false) == "running"
+    assert opt_lifecycle_state(true, false, false, true) == "paused"
+    assert opt_lifecycle_state(true, false, false, false) == "stopped"
+}
+
+test "optimization engine health mapping" {
+    // Not installed -> unavailable.
+    let h = opt_health(false, false, false, false, false, .None)
+    assert h.status == "unavailable"
+    assert h.detail == "The managed Headroom runtime is not installed."
+
+    // Running and reachable -> healthy.
+    let h = opt_health(true, false, true, false, true, .None)
+    assert h.status == "healthy"
+    assert h.detail == "Headroom is running and its local proxy is reachable."
+
+    // Running but proxy unreachable -> degraded.
+    let h = opt_health(true, false, true, false, false, .None)
+    assert h.status == "degraded"
+    assert h.detail == "Headroom is expected to be active but its local proxy is unreachable."
+
+    // Startup error wins over a reachable proxy.
+    let h = opt_health(true, false, true, false, true, .Some("boom".clone()))
+    assert h.status == "degraded"
+    assert h.detail == "boom"
+
+    // Starting is inactive even when the proxy is not yet reachable.
+    let h = opt_health(true, true, false, false, false, .None)
+    assert h.status == "inactive"
+    assert h.detail == "Headroom is starting."
+
+    // Paused is inactive even when unreachable.
+    let h = opt_health(true, false, false, true, false, .None)
+    assert h.status == "inactive"
+    assert h.detail == "Headroom is paused."
+
+    // Stopped with an unreachable proxy is degraded (same predicate as Rust).
+    let h = opt_health(true, false, false, false, false, .None)
+    assert h.status == "degraded"
+    assert h.detail == "Headroom is expected to be active but its local proxy is unreachable."
+    let h2 = opt_health(true, false, false, false, true, .None)
+    assert h2.status == "inactive"
+    assert h2.detail == "Headroom is stopped."
+}
+
+// ---------------- token_xray pure helpers ----------------
+
+test "xray model registry substring matching" {
+    match xray_known_model("https://api.openai.com/v1/responses/gpt-4.1-mini") {
+        .Some(m) => {
+            assert m.id == "gpt-4.1-mini"
+            assert m.context_limit == 1_047_576u64
+        }
+        .None => { assert false }
+    }
+    match xray_known_model("https://api.anthropic.com/claude-3-5-sonnet-20241022") {
+        .Some(m) => {
+            assert m.id == "claude-3-5-sonnet"
+            assert m.context_limit == 200_000u64
+        }
+        .None => { assert false }
+    }
+    match xray_known_model("GPT-4O") {
+        .Some(m) => { assert m.id == "gpt-4o" }
+        .None => { assert false }
+    }
+    assert xray_known_model("https://example.test/model=latest") is .None
+    assert xray_known_model("") is .None
+}
+
+test "xray context pressure bands and unavailable path" {
+    let m = XrayModel { id: "gpt-4o".clone(), context_limit: 128_000u64 }
+    let p = xray_context_pressure(104_000u64, .Some(m.clone()))
+    assert p.band == "high"
+    assert p.limit_tokens is .Some(128_000u64)
+    assert p.limit_source == "static_model_registry:gpt-4o"
+    match p.percent {
+        .Some(pct) => {
+            let diff = if pct > 81.25 { pct - 81.25 } else { 81.25 - pct }
+            assert diff < 0.0001
+        }
+        .None => { assert false }
+    }
+    // 50% -> elevated; 85% -> critical; below 50% -> normal.
+    assert xray_context_pressure(64_000u64, .Some(m.clone())).band == "elevated"
+    assert xray_context_pressure(108_800u64, .Some(m.clone())).band == "critical"
+    assert xray_context_pressure(63_999u64, .Some(m.clone())).band == "normal"
+    assert xray_pressure_band(50.0) == "elevated"
+    assert xray_pressure_band(49.999) == "normal"
+    assert xray_pressure_band(70.0) == "high"
+    assert xray_pressure_band(85.0) == "critical"
+
+    let none = xray_context_pressure(1_000u64, .None)
+    assert none.band == "unavailable"
+    assert none.limit_tokens is .None
+    assert none.percent is .None
+    assert none.limit_source == "unavailable"
+}
+
+test "xray safe labels redact runtime strings" {
+    assert xray_safe_agent_label("codex?token=should-not-leak") == "Codex"
+    assert xray_safe_agent_label("CLAUDE_CODE") == "Claude Code"
+    assert xray_safe_agent_label("cursor-ide") == "Cursor"
+    assert xray_safe_agent_label("windsurf") == "Windsurf"
+    assert xray_safe_agent_label("some-other-client") == "Local agent"
+
+    assert xray_safe_provider_label("https://api.openai.com/v1/responses") == "OpenAI"
+    assert xray_safe_provider_label("https://api.anthropic.com") == "Anthropic"
+    assert xray_safe_provider_label("claude-sonnet") == "Anthropic"
+    assert xray_safe_provider_label("https://generativelanguage.googleapis.com/gemini") == "Google"
+    assert xray_safe_provider_label("http://localhost/ollama") == "Ollama"
+    assert xray_safe_provider_label("https://example.test/model=latest") == "Unknown provider"
+}
+
+test "xray confidence, freshness and opaque ids" {
+    assert xray_confidence_rank("measured") == 0u8
+    assert xray_confidence_rank("estimated") == 1u8
+    assert xray_confidence_rank("inferred") == 2u8
+    assert xray_confidence_rank("unavailable") == 3u8
+    assert xray_confidence_rank("other") == 3u8
+
+    assert xray_freshness(false, 0i64) == "unavailable"
+    assert xray_freshness(true, 0i64) == "live"
+    assert xray_freshness(true, 120i64) == "live"
+    assert xray_freshness(true, 121i64) == "recent"
+    assert xray_freshness(true, 1800i64) == "recent"
+    assert xray_freshness(true, 1801i64) == "stale"
+
+    let id = xray_opaque_event_id("fixture-event-id")
+    assert id == "event-2cb82c57ea016c10"
+    assert id.len() == 22u64
+    assert xray_opaque_event_id("other") != id
+}
+
+fn eng_t_long(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        b.push_byte(120u8)
+        continue(i + 1)
+    }
+    bt(b)
+}

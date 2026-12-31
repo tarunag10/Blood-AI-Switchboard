@@ -1,0 +1,652 @@
+namespace switchboard
+
+// Read-only Repo Memory MCP server over stdio JSON-RPC (line-delimited),
+// a port of runRepoMemoryMcpServer / handleRepoMemoryTool in
+// scripts/repo-intelligence.mjs.
+
+pub struct MBudget {
+    pub max_tokens: f64,
+    pub depth: f64,
+    pub max_tokens_str: str,
+    pub depth_str: str,
+}
+
+pub enum MB {
+    Ok(MBudget),
+    Err(str),
+}
+
+pub enum MToolRes {
+    Ok(ri_J),
+    Err(str),
+}
+
+pub fn mcp_safety_json() -> ri_J {
+    ri_J.Obj(vec_jm([
+        ("readOnly", ri_J.Bool(true)),
+        ("excludesSecretLikePaths", ri_J.Bool(true)),
+        ("modifiesRepository", ri_J.Bool(false)),
+    ]))
+}
+
+pub fn mcp_arg(args: ri_J, keys: [str]) -> Option<ri_J> {
+    let is_obj = match args.clone() { ri_J.Obj(_) => true, _ => false }
+    if !is_obj { return .None }
+    let i: u64 = 0
+    while i < keys.len() {
+        match ri_j_field(args.clone(), keys[i].clone()) {
+            .Some(v) => {
+                let is_null = match v { ri_J.Null => true, _ => false }
+                if !is_null { return .Some(v) }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn mcp_normalize_budget(args: ri_J) -> MB {
+    let max_raw = mcp_arg(args.clone(), ["max_tokens", "maxTokens", "budget_tokens", "budgetTokens"])
+    let depth_raw = mcp_arg(args.clone(), ["depth"])
+    let req_max: Option<f64> = match max_raw {
+        .Some(v) => mcp_to_number(v),
+        .None => .None,
+    }
+    let req_depth: Option<f64> = match depth_raw {
+        .Some(v) => mcp_to_number(v),
+        .None => .None,
+    }
+    let max_fail = match req_max.clone() {
+        .Some(v) => v > 12000.0,
+        .None => false,
+    }
+    if max_fail {
+        let v = match req_max.clone() { .Some(x) => x, .None => 0.0 }
+        return MB.Err("max_tokens ${mcp_js_f64_str(v)} exceeds the read-only MCP limit of 12000. Lower the request or split the task.")
+    }
+    let depth_fail = match req_depth.clone() {
+        .Some(v) => v > 3.0,
+        .None => false,
+    }
+    if depth_fail {
+        let v = match req_depth.clone() { .Some(x) => x, .None => 0.0 }
+        return MB.Err("depth ${mcp_js_f64_str(v)} exceeds the read-only MCP limit of 3.")
+    }
+    let mt: f64 = 12000.0
+    match req_max.clone() {
+        .Some(v) => { if v > 0.0 { mt = std.f64.min(v, 12000.0) } },
+        .None => (),
+    }
+    let dp: f64 = 3.0
+    match req_depth.clone() {
+        .Some(v) => { if v > 0.0 { dp = std.f64.min(v, 3.0) } },
+        .None => (),
+    }
+    MB.Ok(MBudget { max_tokens: mt, depth: dp, max_tokens_str: mcp_js_f64_str(mt), depth_str: mcp_js_f64_str(dp) })
+}
+
+priv fn mcp_prop(mut ms: Vec<ri_JM>, key: str, kind: str) {
+    ms.push(ri_JM { key: key.clone(), val: ri_J.Obj(vec_jm([("type", ri_J.Str(kind.clone()))])) })
+}
+
+priv fn mcp_schema_slice(ms: [ri_JM]) -> ri_J {
+    let v: Vec<ri_JM> = Vec.new<ri_JM>()
+    let i: u64 = 0
+    while i < ms.len() {
+        v.push(ms[i].clone())
+        i += 1
+    }
+    ri_J.Obj(vec_jm([
+        ("type", ri_J.Str("object".clone())),
+        ("properties", ri_J.Obj(v)),
+    ]))
+}
+
+priv fn mcp_schema_empty() -> ri_J {
+    ri_J.Obj(vec_jm([
+        ("type", ri_J.Str("object".clone())),
+        ("properties", ri_J.Obj(Vec.new<ri_JM>())),
+    ]))
+}
+
+priv fn mcp_tool_obj(name: str, desc: str, schema: ri_J) -> ri_J {
+    ri_J.Obj(vec_jm([
+        ("name", ri_J.Str(name.clone())),
+        ("description", ri_J.Str(desc.clone())),
+        ("inputSchema", schema.clone()),
+        ("annotations", ri_J.Obj(vec_jm([("readOnlyHint", ri_J.Bool(true))]))),
+    ]))
+}
+
+pub fn mcp_tool_defs() -> Vec<ri_J> {
+    let out: Vec<ri_J> = Vec.new<ri_J>()
+    out.push(mcp_tool_obj(
+        "switchboard.list_context_packs",
+        "List available read-only Switchboard Repo Intelligence context packs; secret-like paths are excluded and repositories are not modified.",
+        mcp_schema_empty(),
+    ))
+    let bp: Vec<ri_JM> = Vec.new<ri_JM>()
+    mcp_prop(mut bp, "packId", "string")
+    mcp_prop(mut bp, "pack_id", "string")
+    mcp_prop(mut bp, "task", "string")
+    mcp_prop(mut bp, "budget_tokens", "number")
+    mcp_prop(mut bp, "max_tokens", "number")
+    mcp_prop(mut bp, "maxTokens", "number")
+    mcp_prop(mut bp, "depth", "number")
+    out.push(mcp_tool_obj(
+        "switchboard.build_context_pack",
+        "Build a read-only Switchboard context pack as Markdown; secret-like paths are excluded and repositories are not modified.",
+        mcp_schema_slice(bp.view_of()),
+    ))
+    out.push(mcp_tool_obj(
+        "switchboard.get_repo_graph_summary",
+        "Return the read-only Switchboard Repo Intelligence graph summary; secret-like paths are excluded and repositories are not modified.",
+        mcp_schema_empty(),
+    ))
+    let cp: Vec<ri_JM> = Vec.new<ri_JM>()
+    mcp_prop(mut cp, "packId", "string")
+    mcp_prop(mut cp, "max_tokens", "number")
+    mcp_prop(mut cp, "maxTokens", "number")
+    mcp_prop(mut cp, "depth", "number")
+    out.push(mcp_tool_obj(
+        "repo_context_pack",
+        "Return a read-only Repo Intelligence context pack as Markdown; secret-like paths are excluded and repositories are not modified.",
+        mcp_schema_slice(cp.view_of()),
+    ))
+    let sp: Vec<ri_JM> = Vec.new<ri_JM>()
+    mcp_prop(mut sp, "query", "string")
+    mcp_prop(mut sp, "max_tokens", "number")
+    mcp_prop(mut sp, "maxTokens", "number")
+    mcp_prop(mut sp, "depth", "number")
+    out.push(mcp_tool_obj(
+        "repo_symbol_lookup",
+        "Search the latest Repo Intelligence symbol graph read-only; secret-like paths are excluded and repositories are not modified.",
+        mcp_schema_slice(sp.view_of()),
+    ))
+    let dp: Vec<ri_JM> = Vec.new<ri_JM>()
+    mcp_prop(mut dp, "target", "string")
+    mcp_prop(mut dp, "max_tokens", "number")
+    mcp_prop(mut dp, "maxTokens", "number")
+    mcp_prop(mut dp, "depth", "number")
+    out.push(mcp_tool_obj(
+        "repo_dependents_of",
+        "Return read-only import/symbol edges that point at a file or symbol; secret-like paths are excluded and repositories are not modified.",
+        mcp_schema_slice(dp.view_of()),
+    ))
+    out
+}
+
+pub fn mcp_text_result(text: str) -> ri_J {
+    let content: Vec<ri_J> = Vec.new<ri_J>()
+    content.push(ri_J.Obj(vec_jm([
+        ("type", ri_J.Str("text".clone())),
+        ("text", ri_J.Str(text.clone())),
+    ])))
+    ri_J.Obj(vec_jm([("content", ri_J.Arr(content))]))
+}
+
+pub fn mcp_text_json(value: ri_J) -> ri_J {
+    mcp_text_result(ri_stringify_pretty(value))
+}
+
+pub fn mcp_select_pack(s: Summary, args: ri_J) -> u64 {
+    let raw = mcp_arg(args, ["packId", "pack_id", "id"])
+    let wanted: Option<str> = match raw {
+        .Some(v) => match v { ri_J.Str(x) => .Some(x), _ => .None },
+        .None => .Some("implementation".clone()),
+    }
+    match wanted {
+        .Some(w) => {
+            let i: u64 = 0
+            while i < s.packs.len() {
+                if s.packs[i].id == w { return i }
+                i += 1
+            }
+            0u64
+        },
+        .None => 0u64,
+    }
+}
+
+pub fn mcp_build_injected_budget(args: ri_J, budget: MBudget) -> ri_J {
+    let raw = mcp_arg(args, ["budget_tokens", "budgetTokens"])
+    match raw {
+        .Some(v) => v.clone(),
+        .None => ri_J.Num(budget.max_tokens_str.clone()),
+    }
+}
+
+pub fn mcp_build_budgeted_pack(s: Summary, selected: Pack, args: ri_J, injected: ri_J) -> Pack {
+    let has_budget = match injected.clone() {
+        ri_J.Num(_) => match mcp_to_number(injected.clone()) { .Some(_) => true, .None => false },
+        _ => false,
+    }
+    let task_raw: Option<ri_J> = match args.clone() {
+        ri_J.Obj(_) => ri_j_field(args.clone(), "task".clone()),
+        _ => .None,
+    }
+    let has_task = match task_raw.clone() {
+        .Some(ri_J.Str(t)) => trim_ws(t.clone()).len() > 0,
+        _ => false,
+    }
+    if !has_budget && !has_task {
+        return selected.clone()
+    }
+    let task_val = match task_raw.clone() {
+        .Some(ri_J.Null) => selected.id.clone(),
+        .Some(v) => mcp_js_string(v),
+        .None => selected.id.clone(),
+    }
+    let budget_opt: Option<u64> = if has_budget {
+        let v = match mcp_to_number(injected.clone()) { .Some(x) => x, .None => 0.0 }
+        if v == 0.0 {
+            .None
+        } else if v > 0.0 {
+            .Some(std.f64.round(v).to_u64())
+        } else {
+            .Some(selected.estimated_tokens)
+        }
+    } else {
+        .Some(selected.estimated_tokens)
+    }
+    let b: u64 = match budget_opt {
+        .Some(x) => x,
+        .None => return selected.clone(),
+    }
+    let tc = build_task_context_pack_opt(
+        s.files.view_of(),
+        selected.files.view_of(),
+        s.graph.clone(),
+        task_val.clone(),
+        task_val.clone(),
+        .Some(b),
+    )
+    let files: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0
+    while i < selected.files.len() {
+        let idx = selected.files[i]
+        let p = s.files[idx].path.clone()
+        let found = false
+        let k: u64 = 0
+        while k < tc.files.len() {
+            if tc.files[k].path == p { found = true }
+            k += 1
+        }
+        if found { files.push(idx) }
+        i += 1
+    }
+    if files.len() == 0 {
+        let best: Option<u64> = .None
+        let j: u64 = 0
+        while j < selected.files.len() {
+            let idx = selected.files[j]
+            if s.files[idx].include_by_default {
+                match best.clone() {
+                    .None => best = .Some(idx),
+                    .Some(bi) => {
+                        let fa = s.files[idx]
+                        let fb = s.files[bi]
+                        let better = if fa.estimated_tokens < fb.estimated_tokens { true }
+                            else if fa.estimated_tokens > fb.estimated_tokens { false }
+                            else { collate_cmp(fa.path, fb.path) < 0 }
+                        if better { best = .Some(idx) }
+                    },
+                }
+            }
+            j += 1
+        }
+        match best {
+            .Some(bi) => files.push(bi),
+            .None => (),
+        }
+    }
+    let est: u64 = 0
+    let e: u64 = 0
+    while e < files.len() {
+        est += s.files[files[e]].estimated_tokens
+        e += 1
+    }
+    let omitted: u64 = if selected.files.len() > files.len() { selected.files.len() - files.len() } else { 0 }
+    let st: u64 = if s.estimated_full_scan_tokens > 0 { savings_tenths(est, s.estimated_full_scan_tokens) } else { 0 }
+    Pack {
+        id: selected.id.clone(),
+        title: selected.title.clone(),
+        purpose: selected.purpose.clone(),
+        estimated_tokens: est,
+        savings_tenths: st,
+        files: files,
+        compressed: selected.compressed,
+        compression: selected.compression.clone(),
+        budget_tokens: .Some(b),
+        budget_task: .Some(task_val.clone()),
+        omitted_file_count: omitted,
+    }
+}
+
+pub fn mcp_handle_tool(s: Summary, name_opt: Option<ri_J>, args: ri_J) -> MToolRes needs { std.sys.Fs, std.sys.Clock } {
+    let budget = match mcp_normalize_budget(args.clone()) {
+        MB.Ok(b) => b,
+        MB.Err(msg) => return MToolRes.Err(msg),
+    }
+    let name_str: Option<str> = match name_opt.clone() {
+        .Some(ri_J.Str(x)) => .Some(x.clone()),
+        _ => .None,
+    }
+    let is_pack_tool = match name_str.clone() {
+        .Some(nm) => nm == "repo_context_pack" || nm == "switchboard.build_context_pack",
+        .None => false,
+    }
+    if is_pack_tool {
+        let nm = match name_str.clone() { .Some(x) => x, .None => "".clone() }
+        let idx = mcp_select_pack(s.clone(), args.clone())
+        let selected = s.packs[idx].clone()
+        let final_pack = if nm == "switchboard.build_context_pack" {
+            let injected = mcp_build_injected_budget(args.clone(), budget.clone())
+            mcp_build_budgeted_pack(s.clone(), selected.clone(), args.clone(), injected)
+        } else {
+            selected.clone()
+        }
+        return MToolRes.Ok(mcp_text_result(format_single_pack_markdown(s, final_pack)))
+    }
+    let is_list = match name_str.clone() {
+        .Some(nm) => nm == "switchboard.list_context_packs",
+        .None => false,
+    }
+    if is_list {
+        let packs: Vec<ri_J> = Vec.new<ri_J>()
+        let i: u64 = 0
+        while i < s.packs.len() {
+            let p = s.packs[i]
+            packs.push(ri_J.Obj(vec_jm([
+                ("id", ri_J.Str(p.id.clone())),
+                ("title", ri_J.Str(p.title.clone())),
+                ("purpose", ri_J.Str(p.purpose.clone())),
+                ("estimatedTokens", ri_J.Num("${p.estimated_tokens}")),
+                ("fileCount", ri_J.Num("${p.files.len()}")),
+            ])))
+            i += 1
+        }
+        let result = ri_J.Obj(vec_jm([
+            ("repoRoot", ri_J.Str(s.repo_root.clone())),
+            ("packs", ri_J.Arr(packs)),
+            ("safety", mcp_safety_json()),
+        ]))
+        return MToolRes.Ok(mcp_text_json(result))
+    }
+    let is_graph = match name_str.clone() {
+        .Some(nm) => nm == "switchboard.get_repo_graph_summary",
+        .None => false,
+    }
+    if is_graph {
+        let result = ri_J.Obj(vec_jm([
+            ("repoRoot", ri_J.Str(s.repo_root.clone())),
+            ("graph", graph_json(s.clone())),
+            ("safety", mcp_safety_json()),
+        ]))
+        return MToolRes.Ok(mcp_text_json(result))
+    }
+    let is_symbol = match name_str.clone() {
+        .Some(nm) => nm == "repo_symbol_lookup",
+        .None => false,
+    }
+    if is_symbol {
+        let q_raw: Option<ri_J> = match args.clone() {
+            ri_J.Obj(_) => ri_j_field(args.clone(), "query".clone()),
+            _ => .None,
+        }
+        let q_base = match q_raw {
+            .Some(ri_J.Null) => "".clone(),
+            .Some(v) => mcp_js_string(v),
+            .None => "".clone(),
+        }
+        let query = std.text.ascii_lower_str(q_base.clone())
+        let limit_f = std.f64.min(25.0, budget.depth * 10.0)
+        let limit: u64 = if limit_f > 0.0 { limit_f.to_u64() } else { 0 }
+        let syms: Vec<ri_J> = Vec.new<ri_J>()
+        let i: u64 = 0
+        while i < s.graph.symbols.len() && syms.len() < limit {
+            let sym = s.graph.symbols[i]
+            let ln = std.text.ascii_lower_str(sym.name.clone())
+            if query.len() == 0 || has_sub(ln, query.clone()) {
+                syms.push(symbol_json(sym))
+            }
+            i += 1
+        }
+        let result = ri_J.Obj(vec_jm([
+            ("repoRoot", ri_J.Str(s.repo_root.clone())),
+            ("symbols", ri_J.Arr(syms)),
+            ("depth", ri_J.Num(budget.depth_str.clone())),
+            ("maxTokens", ri_J.Num(budget.max_tokens_str.clone())),
+            ("safety", mcp_safety_json()),
+        ]))
+        return MToolRes.Ok(mcp_text_json(result))
+    }
+    let is_dep = match name_str.clone() {
+        .Some(nm) => nm == "repo_dependents_of",
+        .None => false,
+    }
+    if is_dep {
+        let t_raw: Option<ri_J> = match args.clone() {
+            ri_J.Obj(_) => ri_j_field(args.clone(), "target".clone()),
+            _ => .None,
+        }
+        let target = match t_raw {
+            .Some(ri_J.Null) => "".clone(),
+            .Some(v) => mcp_js_string(v),
+            .None => "".clone(),
+        }
+        let limit_f = std.f64.min(50.0, budget.depth * 20.0)
+        let limit: u64 = if limit_f > 0.0 { limit_f.to_u64() } else { 0 }
+        let edges: Vec<ri_J> = Vec.new<ri_J>()
+        let i: u64 = 0
+        while i < s.graph.import_edges.len() && edges.len() < limit {
+            let e = s.graph.import_edges[i]
+            if target.len() == 0 || has_sub(e.to.clone(), target.clone()) || has_sub(e.from.clone(), target.clone()) {
+                edges.push(edge_json(e))
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < s.graph.symbol_edges.len() && edges.len() < limit {
+            let e = s.graph.symbol_edges[j]
+            if target.len() == 0 || has_sub(e.to.clone(), target.clone()) || has_sub(e.from.clone(), target.clone()) {
+                edges.push(edge_json(e))
+            }
+            j += 1
+        }
+        let result = ri_J.Obj(vec_jm([
+            ("repoRoot", ri_J.Str(s.repo_root.clone())),
+            ("target", ri_J.Str(target.clone())),
+            ("edges", ri_J.Arr(edges)),
+            ("depth", ri_J.Num(budget.depth_str.clone())),
+            ("maxTokens", ri_J.Num(budget.max_tokens_str.clone())),
+            ("safety", mcp_safety_json()),
+        ]))
+        return MToolRes.Ok(mcp_text_json(result))
+    }
+    let nm_msg = match name_opt {
+        .Some(v) => mcp_js_string(v),
+        .None => "undefined".clone(),
+    }
+    MToolRes.Err("Unknown repo-memory tool: ${nm_msg}")
+}
+
+pub fn mcp_ok_line(id: ri_J, result: ri_J) -> str {
+    ri_stringify_compact(ri_J.Obj(vec_jm([
+        ("jsonrpc", ri_J.Str("2.0".clone())),
+        ("id", id.clone()),
+        ("result", result.clone()),
+    ])))
+}
+
+pub fn mcp_error_line(id: ri_J, msg: str) -> str {
+    ri_stringify_compact(ri_J.Obj(vec_jm([
+        ("jsonrpc", ri_J.Str("2.0".clone())),
+        ("id", id.clone()),
+        ("error", ri_J.Obj(vec_jm([
+            ("code", ri_J.Num("-32000".clone())),
+            ("message", ri_J.Str(msg.clone())),
+        ]))),
+    ])))
+}
+
+priv fn mcp_ok_or_none(id_nullish: bool, id: ri_J, result: ri_J) -> Option<str> {
+    if id_nullish { return .None }
+    .Some(mcp_ok_line(id, result))
+}
+
+pub fn mcp_dispatch(s: Summary, request: ri_J) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let is_null = match request.clone() { ri_J.Null => true, _ => false }
+    if is_null {
+        return .Some(mcp_error_line(ri_J.Null, "Cannot read properties of null (reading 'method')"))
+    }
+    let is_obj = match request.clone() { ri_J.Obj(_) => true, _ => false }
+    let method_opt: Option<ri_J> = if is_obj {
+        ri_j_field(request.clone(), "method".clone())
+    } else {
+        .None
+    }
+    let id_opt: Option<ri_J> = if is_obj {
+        ri_j_field(request.clone(), "id".clone())
+    } else {
+        .None
+    }
+    let id_nullish = match id_opt.clone() {
+        .None => true,
+        .Some(v) => match v { ri_J.Null => true, _ => false },
+    }
+    let id_val: ri_J = match id_opt.clone() {
+        .Some(v) => match v { ri_J.Null => ri_J.Null, _ => v.clone() },
+        .None => ri_J.Null,
+    }
+    let m_str: Option<str> = match method_opt.clone() {
+        .Some(ri_J.Str(x)) => .Some(x.clone()),
+        _ => .None,
+    }
+    let is_init = match m_str.clone() { .Some(x) => x == "initialize", .None => false }
+    if is_init {
+        let result = ri_J.Obj(vec_jm([
+            ("protocolVersion", ri_J.Str("2024-11-05".clone())),
+            ("capabilities", ri_J.Obj(vec_jm([("tools", ri_J.Obj(Vec.new<ri_JM>()))]))),
+            ("serverInfo", ri_J.Obj(vec_jm([
+                ("name", ri_J.Str("repo-memory".clone())),
+                ("version", ri_J.Str("1".clone())),
+            ]))),
+        ]))
+        return mcp_ok_or_none(id_nullish, id_val, result)
+    }
+    let is_tools_list = match m_str.clone() { .Some(x) => x == "tools/list", .None => false }
+    if is_tools_list {
+        let result = ri_J.Obj(vec_jm([("tools", ri_J.Arr(mcp_tool_defs()))]))
+        return mcp_ok_or_none(id_nullish, id_val, result)
+    }
+    let is_tools_call = match m_str.clone() { .Some(x) => x == "tools/call", .None => false }
+    if is_tools_call {
+        let params: Option<ri_J> = if is_obj {
+            ri_j_field(request.clone(), "params".clone())
+        } else {
+            .None
+        }
+        let p_is_obj = match params.clone() {
+            .Some(pv) => match pv { ri_J.Obj(_) => true, _ => false },
+            .None => false,
+        }
+        let name_opt: Option<ri_J> = if p_is_obj {
+            let pv = match params.clone() { .Some(x) => x, .None => ri_J.Null }
+            ri_j_field(pv, "name".clone())
+        } else {
+            .None
+        }
+        let args: ri_J = if p_is_obj {
+            let pv = match params.clone() { .Some(x) => x, .None => ri_J.Null }
+            match ri_j_field(pv, "arguments".clone()) {
+                .Some(av) => match av {
+                    ri_J.Null => ri_J.Obj(Vec.new<ri_JM>()),
+                    _ => av.clone(),
+                },
+                .None => ri_J.Obj(Vec.new<ri_JM>()),
+            }
+        } else {
+            ri_J.Obj(Vec.new<ri_JM>())
+        }
+        match mcp_handle_tool(s, name_opt, args) {
+            MToolRes.Ok(result) => return mcp_ok_or_none(id_nullish, id_val, result),
+            MToolRes.Err(msg) => return .Some(mcp_error_line(id_val, msg)),
+        }
+    }
+    let is_ping = match m_str.clone() { .Some(x) => x == "ping", .None => false }
+    if is_ping {
+        return mcp_ok_or_none(id_nullish, id_val, ri_J.Obj(Vec.new<ri_JM>()))
+    }
+    if id_nullish {
+        return .None
+    }
+    let ms = match m_str.clone() {
+        .Some(x) => x.clone(),
+        .None => match method_opt {
+            .Some(v) => mcp_js_string(v),
+            .None => "undefined".clone(),
+        },
+    }
+    .Some(mcp_error_line(id_val, "Unsupported method: ${ms}"))
+}
+
+pub fn mcp_handle_line(s: Summary, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    match mcp_json_parse(line) {
+        MOut.Err(msg) => .Some(mcp_error_line(ri_J.Null, msg)),
+        MOut.Ok(request) => mcp_dispatch(s, request),
+    }
+}
+
+priv fn mcp_find_nl(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = from
+    while i < n {
+        if s.byte(i) == 10u8 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn mcp_serve(repo_path: str) -> u8 needs { std.sys.Host } {
+    let summary = try { build_summary(repo_path.clone())? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Repository path does not exist or not directory: ${repo_path}")
+            return 1u8
+        },
+    }
+    let pending: str = "".clone()
+    loop (iter: u64 = 0) {
+        let chunk_b = std.bytes.Bytes.new()
+        let n = try { std.sys.Stdio.read_in(mut chunk_b)? } catch {
+            std.sys.IoError { .. } => return 0u8,
+        }
+        if n == 0 {
+            return 0u8
+        }
+        let chunk = std.bytes.to_str(chunk_b.view_of()) ?? ""
+        pending = "${pending}${chunk}"
+        loop (inner: u64 = 0) {
+            match mcp_find_nl(pending.clone(), 0) {
+                .None => break,
+                .Some(idx) => {
+                    let raw = "${pending[0..idx]}"
+                    pending = "${pending[idx + 1..pending.len()]}"
+                    let line = trim_ws(raw)
+                    if line.len() > 0 {
+                        match mcp_handle_line(summary.clone(), line) {
+                            .Some(resp) => {
+                                let _ = write_line_text(resp)
+                            },
+                            .None => (),
+                        }
+                    }
+                    continue(inner + 1)
+                },
+            }
+        }
+        continue(iter + 1)
+    }
+    0u8
+}

@@ -244,6 +244,9 @@ pub fn apply_pack_compression(s: Summary, pack: Pack, compression: str, cwd: str
         files: pack.files.clone(),
         compressed: true,
         compression: .Some(meta),
+        budget_tokens: .None,
+        budget_task: .None,
+        omitted_file_count: 0,
     }
 }
 
@@ -289,7 +292,7 @@ pub fn valid_task_type(t: str) -> bool {
 
 pub fn ri_run_cli(a: Args, cwd: str) -> u8 needs { std.sys.Host } {
     if a.mcp_serve {
-        return 1u8
+        return mcp_serve(a.repo_root)
     }
     if !is_dir(a.repo_root) {
         std.sys.Stdio.eprintln("Repository path does not exist or not directory: ${a.repo_root}")

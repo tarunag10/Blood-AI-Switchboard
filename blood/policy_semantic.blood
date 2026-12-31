@@ -1,0 +1,421 @@
+namespace switchboard
+
+// Pure-logic ports of:
+//  - src-tauri/src/semantic_cache_experiment.rs (offline semantic-cache contract)
+//  - src-tauri/src/semantic_cache.rs (request gating + SHA-256 key hashing;
+//    the SQLite store itself is deliberately not ported)
+
+@derive(Copy)
+pub enum SemTurnKind { PlainText, ToolTurn }
+
+@derive(Copy)
+pub enum SemRepoState { Stable, Changing }
+
+@derive(Copy)
+pub enum SemActionRisk { Low, High }
+
+@derive(Copy)
+pub enum SemIntent { QuestionAnswer, Summarization, Classification, ArbitraryCodeGeneration }
+
+pub struct SemNamespace {
+    pub workspace_id: str,
+    pub account_id: str,
+    pub model_id: str,
+}
+
+pub fn sem_namespace_eq(a: SemNamespace, b: SemNamespace) -> bool {
+    a.workspace_id == b.workspace_id && a.account_id == b.account_id && a.model_id == b.model_id
+}
+
+pub struct SemRepresentation {
+    pub encoder_id: str,
+    pub encoder_version: str,
+    pub provider_implementation_fingerprint: str,
+    pub provider_verified: bool,
+    pub quantized_embedding: Vec<i64>,
+    pub source_fingerprint: str,
+}
+
+pub struct SemConstraints {
+    pub task_family: str,
+    pub intent: SemIntent,
+    pub turn_kind: SemTurnKind,
+    pub repository_state: SemRepoState,
+    pub action_risk: SemActionRisk,
+    pub deterministic: bool,
+    pub temperature_milli: u64,
+}
+
+pub fn sem_constraints_eq(a: SemConstraints, b: SemConstraints) -> bool {
+    a.task_family == b.task_family
+        && sem_intent_str(a.intent) == sem_intent_str(b.intent)
+        && sem_turn_str(a.turn_kind) == sem_turn_str(b.turn_kind)
+        && sem_repo_str(a.repository_state) == sem_repo_str(b.repository_state)
+        && sem_risk_str(a.action_risk) == sem_risk_str(b.action_risk)
+        && a.deterministic == b.deterministic
+        && a.temperature_milli == b.temperature_milli
+}
+
+pub fn sem_intent_str(v: SemIntent) -> str {
+    match v {
+        .QuestionAnswer => "question_answer"
+        .Summarization => "summarization"
+        .Classification => "classification"
+        .ArbitraryCodeGeneration => "arbitrary_code_generation"
+    }
+}
+
+pub fn sem_turn_str(v: SemTurnKind) -> str {
+    match v {
+        .PlainText => "plain_text"
+        .ToolTurn => "tool_turn"
+    }
+}
+
+pub fn sem_repo_str(v: SemRepoState) -> str {
+    match v {
+        .Stable => "stable"
+        .Changing => "changing"
+    }
+}
+
+pub fn sem_risk_str(v: SemActionRisk) -> str {
+    match v {
+        .Low => "low"
+        .High => "high"
+    }
+}
+
+pub struct SemFreshness {
+    pub repository_revision: str,
+    // BTreeMap<String, String> dependency fingerprints, as key/value entries.
+    pub dependencies: Vec<SemDep>,
+}
+
+pub struct SemDep {
+    pub key: str,
+    pub value: str,
+}
+
+fn sem_has_dep(deps: Vec<SemDep>, key: str, value: str) -> bool {
+    let found = false
+    loop (i: u64 = 0) {
+        if i >= deps.len() { break }
+        if deps[i].key == key && deps[i].value == value { found = true }
+        continue(i + 1)
+    }
+    found
+}
+
+pub fn sem_freshness_eq(a: SemFreshness, b: SemFreshness) -> bool {
+    if a.repository_revision != b.repository_revision { return false }
+    loop (i: u64 = 0) {
+        if i >= a.dependencies.len() { break }
+        let d = a.dependencies[i]
+        if !sem_has_dep(b.dependencies, d.key, d.value) { return false }
+        continue(i + 1)
+    }
+    loop (j: u64 = 0) {
+        if j >= b.dependencies.len() { break }
+        let d = b.dependencies[j]
+        if !sem_has_dep(a.dependencies, d.key, d.value) { return false }
+        continue(j + 1)
+    }
+    true
+}
+
+pub struct SemEntry {
+    pub id: str,
+    pub ns: SemNamespace,
+    pub representation: SemRepresentation,
+    pub task_constraints: SemConstraints,
+    pub code_freshness: SemFreshness,
+}
+
+pub struct SemLookup {
+    pub ns: SemNamespace,
+    pub representation: SemRepresentation,
+    pub task_constraints: SemConstraints,
+    pub current_code: SemFreshness,
+    pub minimum_similarity_basis_points: u64,
+}
+
+pub struct SemCandidate {
+    pub entry_id: str,
+    pub similarity_basis_points: Option<u64>,
+    // snake_case rejection name, or "" when accepted.
+    pub rejection: str,
+}
+
+pub struct SemDecision {
+    pub selected_entry_id: Option<str>,
+    pub hard_rejection: Option<str>,
+    pub candidates: Vec<SemCandidate>,
+}
+
+pub fn sem_valid_representation(rep: SemRepresentation) -> bool {
+    if rep.encoder_id.trim().len() == 0 { return false }
+    if rep.encoder_version.trim().len() == 0 { return false }
+    if rep.provider_implementation_fingerprint.trim().len() == 0 { return false }
+    if !rep.provider_verified { return false }
+    if rep.source_fingerprint.trim().len() == 0 { return false }
+    if rep.quantized_embedding.len() < 3u64 { return false }
+    let nonzero = false
+    loop (i: u64 = 0) {
+        if i >= rep.quantized_embedding.len() { break }
+        if rep.quantized_embedding[i] != 0i64 { nonzero = true }
+        continue(i + 1)
+    }
+    nonzero
+}
+
+pub fn sem_cosine_similarity_basis_points(left: Vec<i64>, right: Vec<i64>) -> Option<u64> {
+    if left.len() != right.len() || left.len() == 0u64 { return .None }
+    let dot: f64 = 0.0
+    let left_sq: f64 = 0.0
+    let right_sq: f64 = 0.0
+    loop (i: u64 = 0) {
+        if i >= left.len() { break }
+        let l = left[i].to_f64()
+        let r = right[i].to_f64()
+        dot = dot + l * r
+        left_sq = left_sq + l * l
+        right_sq = right_sq + r * r
+        continue(i + 1)
+    }
+    let left_norm = std.f64.sqrt(left_sq)
+    let right_norm = std.f64.sqrt(right_sq)
+    if left_norm == 0.0 || right_norm == 0.0 { return .None }
+    let ratio = dot / (left_norm * right_norm)
+    if ratio < 0.0 { ratio = 0.0 }
+    if ratio > 1.0 { ratio = 1.0 }
+    .Some((ratio * 10_000.0).round().to_u64())
+}
+
+pub fn sem_request_rejection(lookup: SemLookup) -> Option<str> {
+    let c = lookup.task_constraints
+    if sem_turn_str(c.turn_kind) == "tool_turn" { return .Some("tool_turn") }
+    if sem_repo_str(c.repository_state) == "changing" { return .Some("changing_repository") }
+    if sem_risk_str(c.action_risk) == "high" { return .Some("high_risk_action") }
+    if sem_intent_str(c.intent) == "arbitrary_code_generation" { return .Some("arbitrary_code_generation") }
+    if !c.deterministic { return .Some("non_deterministic_request") }
+    if c.temperature_milli > 200u64 { return .Some("high_temperature_request") }
+    if lookup.minimum_similarity_basis_points < 9_000u64 || lookup.minimum_similarity_basis_points > 10_000u64 {
+        return .Some("invalid_similarity_threshold")
+    }
+    if !sem_valid_representation(lookup.representation) { return .Some("invalid_semantic_representation") }
+    .None
+}
+
+fn sem_reject_candidate(entry_id: str, rejection: str) -> SemCandidate {
+    SemCandidate { entry_id: entry_id.clone(), similarity_basis_points: .None, rejection: rejection.clone() }
+}
+
+pub fn sem_evaluate_candidate(lookup: SemLookup, entry: SemEntry) -> SemCandidate {
+    if !sem_namespace_eq(entry.ns, lookup.ns) {
+        return sem_reject_candidate(entry.id, "namespace_mismatch")
+    }
+    if !sem_constraints_eq(entry.task_constraints, lookup.task_constraints) {
+        return sem_reject_candidate(entry.id, "task_constraint_mismatch")
+    }
+    if !sem_freshness_eq(entry.code_freshness, lookup.current_code) {
+        return sem_reject_candidate(entry.id, "stale_code")
+    }
+    if entry.representation.encoder_id != lookup.representation.encoder_id
+        || entry.representation.encoder_version != lookup.representation.encoder_version
+        || entry.representation.provider_implementation_fingerprint != lookup.representation.provider_implementation_fingerprint
+        || !sem_valid_representation(entry.representation) {
+        return sem_reject_candidate(entry.id, "invalid_semantic_representation")
+    }
+    let sim = sem_cosine_similarity_basis_points(
+        lookup.representation.quantized_embedding,
+        entry.representation.quantized_embedding,
+    )
+    if sim is .None {
+        return sem_reject_candidate(entry.id, "invalid_semantic_representation")
+    }
+    let similarity = match sim {
+        .Some(v) => v
+        .None => 0u64
+    }
+    if similarity < lookup.minimum_similarity_basis_points {
+        return SemCandidate {
+            entry_id: entry.id.clone(),
+            similarity_basis_points: .Some(similarity),
+            rejection: "below_similarity_threshold",
+        }
+    }
+    SemCandidate {
+        entry_id: entry.id.clone(),
+        similarity_basis_points: .Some(similarity),
+        rejection: "",
+    }
+}
+
+pub fn sem_evaluate_lookup(lookup: SemLookup, entries: Vec<SemEntry>) -> SemDecision {
+    let hard = sem_request_rejection(lookup.clone())
+    if hard is .Some(reason) {
+        return SemDecision {
+            selected_entry_id: .None,
+            hard_rejection: .Some(reason),
+            candidates: Vec.new<SemCandidate>(),
+        }
+    }
+    let candidates: Vec<SemCandidate> = Vec.new<SemCandidate>()
+    loop (i: u64 = 0) {
+        if i >= entries.len() { break }
+        candidates.push(sem_evaluate_candidate(lookup.clone(), entries[i].clone()))
+        continue(i + 1)
+    }
+    // Stable insertion sort by entry_id ascending (candidates are few).
+    let k: u64 = 1
+    loop {
+        if k >= candidates.len() { break }
+        let cur = candidates[k].clone()
+        let pos = k
+        loop {
+            if pos == 0u64 { break }
+            let prev = candidates[pos - 1].clone()
+            if str_le(prev.entry_id, cur.entry_id) { break }
+            candidates[pos] = prev
+            pos -= 1
+        }
+        candidates[pos] = cur
+        k += 1
+    }
+    // max_by(similarity, then reverse entry_id): pick highest similarity; tie
+    // keeps the candidate that sorts first by entry_id.
+    let selected: Option<str> = .None
+    let best_sim: u64 = 0
+    let have_best = false
+    loop (j: u64 = 0) {
+        if j >= candidates.len() { break }
+        let c = candidates[j].clone()
+        if c.rejection.len() == 0 {
+            match c.similarity_basis_points {
+                .Some(sim) => {
+                    if !have_best || sim > best_sim {
+                        best_sim = sim
+                        selected = .Some(c.entry_id.clone())
+                        have_best = true
+                    }
+                }
+                .None => ()
+            }
+        }
+        continue(j + 1)
+    }
+    SemDecision { selected_entry_id: selected, hard_rejection: .None, candidates: candidates }
+}
+
+pub fn str_le(a: str, b: str) -> bool {
+    a == b || a < b
+}
+
+// ---------------- semantic-cache experiment benchmark gates ----------------
+
+pub struct SemQualityBenchmark {
+    pub measured: bool,
+    pub sample_count: u64,
+    pub true_positive_hits: u64,
+    pub false_positive_hits: u64,
+    pub successful_cached_tasks: u64,
+    pub unsafe_hits: u64,
+}
+
+pub fn sem_quality_benchmark_passes(b: SemQualityBenchmark) -> bool {
+    if !b.measured || b.sample_count < 100u64 || b.unsafe_hits != 0u64 { return false }
+    let total_hits = b.true_positive_hits + b.false_positive_hits
+    if total_hits == 0u64 { return false }
+    if b.true_positive_hits * 10_000u64 < total_hits * 9_800u64 { return false }
+    if b.successful_cached_tasks * 10_000u64 < b.true_positive_hits * 9_800u64 { return false }
+    true
+}
+
+pub fn sem_experiment_promotion_ready(rep: SemRepresentation, b: SemQualityBenchmark) -> bool {
+    sem_valid_representation(rep) && sem_quality_benchmark_passes(b)
+}
+
+// ---------------- exact response cache request gating ----------------
+
+pub struct ScNamespace {
+    pub provider: str,
+    pub model: str,
+    pub account: str,
+    pub workspace: str,
+    pub policy: str,
+    pub request_variant: str,
+}
+
+pub struct ScRequest {
+    pub ns: ScNamespace,
+    pub prompt: str,
+    pub streaming: bool,
+    pub has_tools_or_mcp: bool,
+    pub sensitive_data: bool,
+    pub temperature: f64,
+    pub repo_state_changed_rapidly: bool,
+    pub open_tool_calls: bool,
+    pub no_cache: bool,
+}
+
+pub const SC_DEFAULT_HIGH_TEMPERATURE: f64 = 0.7
+
+pub fn sc_namespace_scoped(ns: ScNamespace) -> bool {
+    ns.provider.trim().len() > 0
+        && ns.model.trim().len() > 0
+        && ns.account.trim().len() > 0
+        && ns.workspace.trim().len() > 0
+        && ns.policy.trim().len() > 0
+}
+
+pub fn sc_bypass_reasons(req: ScRequest) -> Vec<str> {
+    let reasons: Vec<str> = Vec.new<str>()
+    if req.streaming { reasons.push("streaming".clone()) }
+    if req.has_tools_or_mcp { reasons.push("tools_or_mcp".clone()) }
+    if req.sensitive_data { reasons.push("sensitive_data".clone()) }
+    if req.temperature > SC_DEFAULT_HIGH_TEMPERATURE { reasons.push("high_temperature".clone()) }
+    if req.repo_state_changed_rapidly { reasons.push("rapid_repo_state".clone()) }
+    if req.open_tool_calls { reasons.push("open_tool_calls".clone()) }
+    if req.no_cache { reasons.push("no_cache_marker".clone()) }
+    reasons
+}
+
+pub fn sc_cacheable(req: ScRequest) -> bool {
+    sc_bypass_reasons(req).len() == 0 && sc_namespace_scoped(req.ns)
+}
+
+pub fn sc_namespace_json(ns: ScNamespace) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"provider\":")
+    push_json_str(mut out, ns.provider)
+    out.push_str(",\"model\":")
+    push_json_str(mut out, ns.model)
+    out.push_str(",\"account\":")
+    push_json_str(mut out, ns.account)
+    out.push_str(",\"workspace\":")
+    push_json_str(mut out, ns.workspace)
+    out.push_str(",\"policy\":")
+    push_json_str(mut out, ns.policy)
+    out.push_str(",\"request_variant\":")
+    push_json_str(mut out, ns.request_variant)
+    out.push_byte(125u8)
+    bt(out)
+}
+
+// SHA-256 over: u64 BE (namespace JSON byte length) || namespace JSON ||
+// u64 BE (prompt byte length) || prompt bytes. Same as ExactResponseCache::key_hash.
+pub fn sc_key_hash(req: ScRequest) -> str {
+    let ns_json = sc_namespace_json(req.ns)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_be(ns_json.len())
+    h.update(buf.view_of())
+    h.update(std.bytes.of_str(ns_json).view_of())
+    let buf2 = std.bytes.Bytes.new()
+    buf2.push_u64_be(req.prompt.len())
+    h.update(buf2.view_of())
+    h.update(std.bytes.of_str(req.prompt).view_of())
+    let digest = h.finish()
+    std.enc.hex_str(digest)
+}

@@ -1,0 +1,471 @@
+namespace switchboard
+
+// Tests for the extras additions: bench invariants, selfcheck PASS, JSON
+// parsing, snapshot/plain rendering, helpers and CLI argument handling.
+
+fn t_ext_parse(s: str) -> std.json.Value {
+    let r: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(s)?)
+    } catch {
+        e => .None
+    }
+    let .Some(v) = r else {
+        assert false
+        return std.json.Value.Null
+    }
+    v
+}
+
+
+fn t_ext_get(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+fn t_ext_at(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+fn t_ext_names_has(names: Vec<str>, n: str) -> bool {
+    loop (k: u64 = 0) {
+        if k >= names.len() { break false }
+        if names[k] == n { break true }
+        continue(k + 1)
+    }
+}
+
+fn t_ext_lang(name: str, files: u64, bytes: u64) -> LangCount {
+    LangCount { name: name.clone(), files: files, bytes: bytes }
+}
+
+fn t_ext_dir(name: str, files: u64, bytes: u64) -> DirCount {
+    DirCount { name: name.clone(), files: files, bytes: bytes }
+}
+
+fn t_ext_repo() -> RepoSnapshot {
+    let langs: Vec<LangCount> = Vec.new<LangCount>()
+    langs.push(t_ext_lang("Rust".clone(), 3u64, 2048u64))
+    langs.push(t_ext_lang("Markdown".clone(), 1u64, 512u64))
+    let dirs: Vec<DirCount> = Vec.new<DirCount>()
+    dirs.push(t_ext_dir("src".clone(), 3u64, 2048u64))
+    dirs.push(t_ext_dir("(root)".clone(), 1u64, 512u64))
+    RepoSnapshot {
+        path: "/tmp/demo".clone(),
+        files: 4u64,
+        bytes: 2560u64,
+        languages: langs,
+        top_dirs: dirs,
+        estimated_tokens: 1234u64,
+        token_text_bytes: 2048u64,
+        sample_bytes: 100u64,
+        sample_tokens_before: 50u64,
+        sample_tokens_after: 40u64,
+        savings_percent: 20.0,
+        estimated_tokens_saved: 247u64,
+        truncated: false,
+        ok: true,
+        detail: "scanned".clone(),
+    }
+}
+
+fn t_ext_case(engine: str, ratio: f64, ok: bool) -> BenchCase {
+    let checks: Vec<str> = Vec.new<str>()
+    checks.push("synthetic".clone())
+    BenchCase {
+        engine: engine.clone(),
+        fixture: "fixture".clone(),
+        input_bytes: 1000u64,
+        output_bytes: if ok { 500u64 } else { 1001u64 },
+        ratio: ratio,
+        ms: 0.5,
+        mbps: 1.5,
+        ns: 500_000u64,
+        ok: ok,
+        tokens_before: 100u64,
+        tokens_after: 80u64,
+        checks: checks,
+    }
+}
+
+fn t_ext_agg(engine: str, ratio: f64, ok: bool) -> BenchAgg {
+    BenchAgg {
+        engine: engine.clone(), input_bytes: 1000u64, output_bytes: 500u64, ratio: ratio,
+        ms: 0.5, mbps: 1.5, ns: 500_000u64, ok: ok,
+    }
+}
+
+fn t_ext_bench() -> BenchReport {
+    let cases: Vec<BenchCase> = Vec.new<BenchCase>()
+    cases.push(t_ext_case("sb_compress".clone(), 50.0, true))
+    cases.push(t_ext_case("sbz1".clone(), 40.0, true))
+    cases.push(t_ext_case("token_estimator".clone(), 30.0, true))
+    let aggs: Vec<BenchAgg> = Vec.new<BenchAgg>()
+    aggs.push(t_ext_agg("sb_compress".clone(), 50.0, true))
+    aggs.push(t_ext_agg("sbz1".clone(), 40.0, true))
+    aggs.push(t_ext_agg("token_estimator".clone(), 30.0, true))
+    BenchReport { iterations: 2u64, cases: cases, aggs: aggs, passed: 3u64, failed: 0u64, pass: true }
+}
+
+fn t_ext_dashboard() -> Dashboard {
+    Dashboard { repo: t_ext_repo(), bench: t_ext_bench(), version: EXTRAS_VERSION.clone() }
+}
+
+test "bench fixtures are deterministic and cover kinds" {
+    let a = bench_fixtures()
+    let b = bench_fixtures()
+    assert a.len() == 6u64
+    assert a[0].name == "logs" && a[0].kind == "log"
+    assert a[1].name == "json" && a[1].kind == "json"
+    assert a[2].name == "prose" && a[2].kind == "prose"
+    assert a[3].name == "code" && a[3].kind == "code"
+    assert a[4].name == "unicode" && a[4].kind == "unicode"
+    assert a[5].name == "empty" && a[5].kind == "empty"
+    loop (i: u64 = 0) {
+        if i >= a.len() { break }
+        assert a[i].data == b[i].data
+        assert a[i].data.len() == b[i].data.len()
+        if i < 5u64 { assert a[i].data.len() > 100u64 } else { assert a[i].data.len() == 0u64 }
+        continue(i + 1)
+    }
+}
+
+test "bench run passes and reports all engines and cases" {
+    provide { std.sys.Clock.Live } {
+        let rep = bench_run(1u64)
+        assert rep.cases.len() == 18u64
+        assert rep.aggs.len() == 3u64
+        assert rep.aggs[0].engine == "sb_compress"
+        assert rep.aggs[1].engine == "sbz1"
+        assert rep.aggs[2].engine == "token_estimator"
+        assert rep.failed == 0u64
+        assert rep.passed == 18u64
+        assert rep.pass
+        loop (i: u64 = 0) {
+            if i >= rep.cases.len() { break }
+            assert rep.cases[i].ok
+            assert rep.cases[i].ratio >= 0.0
+            continue(i + 1)
+        }
+    }
+}
+
+test "bench math and fixed formatting helpers" {
+    assert xb_ratio_percent(100u64, 25u64) == 25.0
+    assert xb_ratio_percent(0u64, 9u64) == 0.0
+    assert xb_mbps(1_000_000u64, 1_000_000_000u64) == 1.0
+    assert xb_mbps(100u64, 0u64) == 0.0
+    assert xb_ms(2_500_000u64) == 2.5
+    assert xb_fixed(0.0, 2u64) == "0.00"
+    assert xb_fixed(49.156, 2u64) == "49.16"
+    assert xb_fixed(1.234, 1u64) == "1.2"
+    assert xb_fixed(7.5, 0u64) == "8"
+    assert xb_pad_right("ab", 5u64) == "ab   "
+    assert xb_pad_left("ab", 5u64) == "   ab"
+    assert xb_pad_right("abcdef", 3u64) == "abcdef"
+    assert xb_size(512u64) == "512 B"
+    assert xb_size(2048u64) == "2.0 KB"
+}
+
+test "sbz1 bench cases roundtrip and stay bounded" {
+    provide { std.sys.Clock.Live } {
+        let fixtures = bench_fixtures()
+        loop (i: u64 = 0) {
+            if i >= fixtures.len() { break }
+            let c = bench_sbz1(fixtures[i], 1u64)
+            assert c.ok
+            assert c.engine == "sbz1"
+            assert c.output_bytes <= c.input_bytes + HEADER_LEN
+            if i == 0u64 { assert c.output_bytes < c.input_bytes }
+            if i == 5u64 { assert c.output_bytes == 9u64 }
+            continue(i + 1)
+        }
+    }
+}
+
+test "sb_compress bench cases verify anchors and bounds" {
+    provide { std.sys.Clock.Live } {
+        let fixtures = bench_fixtures()
+        loop (i: u64 = 0) {
+            if i >= fixtures.len() { break }
+            let c = bench_sb_compress(fixtures[i], 1u64)
+            assert c.ok
+            assert c.output_bytes <= c.input_bytes
+            let saw_verify: bool = loop (k: u64 = 0) {
+                if k >= c.checks.len() { break false }
+                if c.checks[k] == "verification:ok" { break true }
+                continue(k + 1)
+            }
+            assert saw_verify
+            if fixtures[i].kind == "json" { assert c.output_bytes < c.input_bytes }
+            continue(i + 1)
+        }
+    }
+}
+
+test "token estimator bench checks monotonic and deterministic" {
+    provide { std.sys.Clock.Live } {
+        let fixtures = bench_fixtures()
+        loop (i: u64 = 0) {
+            if i >= fixtures.len() { break }
+            let c = bench_token_estimator(fixtures[i], 1u64)
+            assert c.ok
+            assert c.output_bytes == c.tokens_after
+            if i == 5u64 { assert c.output_bytes == 0u64 } else { assert c.output_bytes > 0u64 }
+            continue(i + 1)
+        }
+    }
+}
+
+test "bench is deterministic across repeated runs" {
+    provide { std.sys.Clock.Live } {
+        let a = bench_run(1u64)
+        let b = bench_run(1u64)
+        assert a.cases.len() == b.cases.len()
+        loop (i: u64 = 0) {
+            if i >= a.cases.len() { break }
+            assert a.cases[i].engine == b.cases[i].engine
+            assert a.cases[i].fixture == b.cases[i].fixture
+            assert a.cases[i].input_bytes == b.cases[i].input_bytes
+            assert a.cases[i].output_bytes == b.cases[i].output_bytes
+            assert a.cases[i].tokens_before == b.cases[i].tokens_before
+            assert a.cases[i].tokens_after == b.cases[i].tokens_after
+            assert a.cases[i].ok == b.cases[i].ok
+            continue(i + 1)
+        }
+    }
+}
+
+test "bench json is valid and parses" {
+    provide { std.sys.Clock.Live } {
+        let js = bench_json(1u64)
+        assert js.starts_with("{") && js.ends_with("}")
+        let v = t_ext_parse(js)
+        assert t_ext_get(v, "command").as_str() is .Some("bench")
+        assert t_ext_get(v, "schema").as_str() is .Some("extras.bench.v1")
+        assert t_ext_get(v, "iterations").as_u64() == .Some(1u64)
+        assert t_ext_get(v, "results").is_array()
+        assert t_ext_get(t_ext_get(v, "summary"), "pass").as_bool() == .Some(true)
+        assert t_ext_get(t_ext_get(v, "summary"), "cases").as_u64() == .Some(18u64)
+        assert t_ext_get(t_ext_get(v, "summary"), "failed").as_u64() == .Some(0u64)
+    }
+}
+
+test "bench text rendering shows engines and PASS" {
+    provide { std.sys.Clock.Live } {
+        let s = bench_text(1u64)
+        assert s.contains("engine")
+        assert s.contains("sb_compress")
+        assert s.contains("sbz1")
+        assert s.contains("token_estimator")
+        assert s.contains("fixture")
+        assert s.contains("aggregate:")
+        assert s.contains("bench: PASS (18/18 cases passed)")
+    }
+}
+
+test "selfcheck passes with all check families" {
+    provide { std.sys.Clock.Live } {
+        let rep = selfcheck_run()
+        assert rep.pass
+        assert rep.failed == 0u64
+        assert rep.checks.len() == 8u64
+        assert rep.passed == rep.checks.len()
+        let names: Vec<str> = Vec.new<str>()
+        loop (i: u64 = 0) {
+            if i >= rep.checks.len() { break }
+            assert rep.checks[i].ok
+            names.push(rep.checks[i].name.clone())
+            continue(i + 1)
+        }
+        assert t_ext_names_has(names, "sb_compress.verify")
+        assert t_ext_names_has(names, "sbz1.roundtrip")
+        assert t_ext_names_has(names, "token_estimator.invariants")
+        assert t_ext_names_has(names, "json.roundtrip")
+    }
+}
+
+test "selfcheck json and text renderers agree on PASS" {
+    provide { std.sys.Clock.Live } {
+        let rep = selfcheck_run()
+        let js = selfcheck_json_from(rep)
+        let txt = selfcheck_text_from(rep)
+        assert txt.contains("PASS sb_compress.verify")
+        assert txt.contains("PASS sbz1.roundtrip")
+        assert txt.contains("selfcheck: PASS (8/8 checks passed)")
+        let v = t_ext_parse(js)
+        assert t_ext_get(v, "command").as_str() is .Some("selfcheck")
+        assert t_ext_get(v, "pass").as_bool() == .Some(true)
+        assert t_ext_get(v, "passed").as_u64() == .Some(8u64)
+        assert t_ext_get(v, "failed").as_u64() == .Some(0u64)
+        assert t_ext_get(v, "checks").is_array()
+    }
+}
+
+test "snapshot renders sections and footer keys" {
+    let d = t_ext_dashboard()
+    let s = render_snapshot(d)
+    assert s.contains("switchboard dashboard (extras 0.1.0)")
+    assert s.contains("repo: /tmp/demo")
+    assert s.contains("files: 4  bytes: 2560 (2.5 KB)")
+    assert s.contains("languages (top 8):")
+    assert s.contains("Rust")
+    assert s.contains("Markdown")
+    assert s.contains("top dirs (top 8):")
+    assert s.contains("src")
+    assert s.contains("repo knowledge:")
+    assert s.contains("estimated tokens: 1234")
+    assert s.contains("sample: 100 bytes -> 50 -> 40 tokens (20.0% savings)")
+    assert s.contains("estimated token savings: 247 (20.0%)")
+    assert s.contains("engines (quick bench, 2 iteration):")
+    assert s.contains("sb_compress")
+    assert s.contains("50.00%")
+    assert s.contains("bench: PASS (3/3 cases)")
+    assert s.contains("keys: q quit  r refresh  j/k scroll  g/G top/bottom")
+    assert s.contains("help: extras bench --iterations N --json")
+    assert !s.contains("\t")
+}
+
+test "snapshot renders unreadable repo" {
+    let d = Dashboard {
+        repo: RepoSnapshot {
+            path: "/missing".clone(), files: 0u64, bytes: 0u64, languages: Vec.new<LangCount>(), top_dirs: Vec.new<DirCount>(),
+            estimated_tokens: 0u64, token_text_bytes: 0u64, sample_bytes: 0u64, sample_tokens_before: 0u64, sample_tokens_after: 0u64,
+            savings_percent: 0.0, estimated_tokens_saved: 0u64, truncated: false, ok: false, detail: "path is not a readable directory".clone(),
+        },
+        bench: t_ext_bench(),
+        version: EXTRAS_VERSION.clone(),
+    }
+    let s = render_snapshot(d)
+    assert s.contains("repo: /missing")
+    assert s.contains("status: unreadable (path is not a readable directory)")
+    assert s.contains("languages (top 8):")
+    assert s.contains("(none)")
+    assert s.contains("bench: PASS (3/3 cases)")
+}
+
+test "dashboard json parses with repo and engine sections" {
+    let d = t_ext_dashboard()
+    let js = dashboard_json(d)
+    let v = t_ext_parse(js)
+    assert t_ext_get(v, "command").as_str() is .Some("tui")
+    assert t_ext_get(v, "schema").as_str() is .Some("extras.dashboard.v1")
+    assert t_ext_get(t_ext_get(v, "repo"), "path").as_str() is .Some("/tmp/demo")
+    assert t_ext_get(t_ext_get(v, "repo"), "files").as_u64() == .Some(4u64)
+    assert t_ext_get(t_ext_get(v, "repo"), "estimatedTokens").as_u64() == .Some(1234u64)
+    assert t_ext_get(t_ext_get(v, "repo"), "languages").is_array()
+    assert t_ext_get(t_ext_get(v, "repo"), "topDirs").is_array()
+    assert t_ext_get(v, "engines").is_array()
+    assert t_ext_get(t_ext_at(t_ext_get(v, "engines"), 0u64), "engine").as_str() is .Some("sb_compress")
+    assert t_ext_get(t_ext_at(t_ext_get(v, "engines"), 1u64), "ratioPercent").as_f64() == .Some(40.0)
+    assert t_ext_get(t_ext_get(v, "bench"), "pass").as_bool() == .Some(true)
+}
+
+test "json string escaping and unicode" {
+    assert xb_jstr("a\"b") == "\"a\\\"b\""
+    assert xb_jstr("a\nb") == "\"a\\nb\""
+    assert xb_jstr("a\tb") == "\"a\\tb\""
+    assert xb_jstr("a\\b") == "\"a\\\\b\""
+    assert xb_jstr("压缩😀") == "\"压缩😀\""
+    let ctrl = xb_jstr("\u{0001}")
+    assert ctrl == "\"\\u0001\""
+}
+
+test "estimator monotonicity helper and empty input" {
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("hello world") > 0u64
+    let fixtures = bench_fixtures()
+    loop (i: u64 = 0) {
+        if i >= fixtures.len() { break }
+        assert estimator_monotonic(fixtures[i].data)
+        continue(i + 1)
+    }
+    assert estimator_monotonic("\u{1F600}")
+    assert estimate_tokens(bench_fixtures()[2].data) > estimate_tokens("hello world")
+}
+
+test "compress fixture details: json valid and prose savings" {
+    let fixtures = bench_fixtures()
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let jr = compress_prompt(fixtures[1].data, opts)
+    assert jr.verification.json_valid == .Some(true)
+    assert jr.compressed_bytes < jr.original_bytes
+    let pr = compress_prompt(fixtures[2].data, opts)
+    let pct = match pr.estimated_token_savings_percent {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+    assert pct > 0.0
+    assert pr.verification.anchors_preserved
+}
+
+test "bench and selfcheck CLI args" {
+    provide { std.sys.Host } {
+        assert bench_main(["--iterations".clone(), "0".clone()]) == 2u8
+        assert bench_main(["--iterations".clone(), "x".clone()]) == 2u8
+        assert bench_main(["--bogus".clone()]) == 2u8
+        assert bench_main(["--help".clone()]) == 0u8
+        assert selfcheck_main(["--bogus".clone()]) == 2u8
+        assert selfcheck_main(["--help".clone()]) == 0u8
+        assert selfcheck_main(["--json".clone()]) == 0u8
+    }
+}
+
+test "bench CLI --json succeeds with exit 0" {
+    provide { std.sys.Host } {
+        assert bench_main(["--iterations".clone(), "1".clone(), "--json".clone()]) == 0u8
+    }
+}
+
+test "repo scan missing path reports unreadable" {
+    provide { std.sys.SystemFs } {
+        let r = scan_repo("/nonexistent/extras-test-repo".clone())
+        assert !r.ok
+        assert r.files == 0u64
+        assert r.detail == "path is not a readable directory"
+        assert r.languages.len() == 0u64
+    }
+}
+
+test "repo scan counts temp files by language and dir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("extras-test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let src = std.path.join(root.clone(), "src".clone())
+        std.sys.Fs.create_dir(src)?
+        let f1 = std.path.join(src.clone(), "main.blood".clone())
+        let f2 = std.path.join(root.clone(), "README.md".clone())
+        let body = "pub fn main() -> u8 { 0u8 }\n// switchboard compression token test\npub fn helper() -> u64 { 42 }\n"
+        std.sys.write_text(f1.clone(), body)?
+        std.sys.write_text(f2.clone(), "# docs\n\nSome prose about compression, tokens and values like 42.\n")?
+        let r = scan_repo(root.clone())
+        assert r.ok
+        assert r.files == 2u64
+        assert r.bytes > 0u64
+        assert r.estimated_tokens > 0u64
+        assert r.savings_percent >= 0.0
+        let has_blood: bool = loop (i: u64 = 0) {
+            if i >= r.languages.len() { break false }
+            if r.languages[i].name == "Blood" && r.languages[i].files == 1u64 { break true }
+            continue(i + 1)
+        }
+        let has_md: bool = loop (i: u64 = 0) {
+            if i >= r.languages.len() { break false }
+            if r.languages[i].name == "Markdown" && r.languages[i].files == 1u64 { break true }
+            continue(i + 1)
+        }
+        let has_src: bool = loop (i: u64 = 0) {
+            if i >= r.top_dirs.len() { break false }
+            if r.top_dirs[i].name == "src" && r.top_dirs[i].files == 1u64 { break true }
+            continue(i + 1)
+        }
+        let has_root: bool = loop (i: u64 = 0) {
+            if i >= r.top_dirs.len() { break false }
+            if r.top_dirs[i].name == "(root)" && r.top_dirs[i].files == 1u64 { break true }
+            continue(i + 1)
+        }
+        assert has_blood
+        assert has_md
+        assert has_src
+        assert has_root
+    }
+}

@@ -1,0 +1,513 @@
+namespace switchboard
+
+// Port of switchboard-core compression/huffman.rs.
+// Canonical Huffman coding over the fixed LZ token alphabet:
+//   0..=255 literals, 256..=511 match lengths 3..=258, 512 EOS.
+// Matches serialize as a length symbol followed by a raw 16-bit distance.
+// The code table travels as (symbol u16 LE, length u8) pairs; bit packing is
+// most-significant-bit first.
+
+pub const LITERAL_SYMBOLS: u64 = 256
+pub const LENGTH_SYMBOLS: u64 = 256
+pub const SYMBOL_COUNT: u64 = 512
+pub const EOS_SYMBOL: u64 = 512
+pub const ALPHABET: u64 = 513
+pub const MAX_CODE_LEN: u64 = 15
+
+@derive(Copy)
+pub struct HeapItem {
+    pub w: u64
+    pub id: u64
+}
+
+@derive(Copy)
+pub struct Child {
+    pub left: u64
+    pub right: u64
+}
+
+@derive(Copy)
+pub struct Active {
+    pub w: u64
+    pub sym: u64
+}
+
+@derive(Copy)
+pub struct Code {
+    pub code: u64
+    pub len: u64
+}
+
+@derive(Copy)
+pub struct CodeEntry {
+    pub code: u64
+    pub sym: u64
+}
+
+@derive(Copy)
+pub struct NodeDepth {
+    pub node: u64
+    pub depth: u64
+}
+
+priv fn heap_lt(a: HeapItem, b: HeapItem) -> bool {
+    a.w < b.w || (a.w == b.w && a.id < b.id)
+}
+
+priv fn heap_push(mut heap: Vec<HeapItem>, item: HeapItem) {
+    heap.push(item)
+    let idx: u64 = heap.len() - 1
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if !heap_lt(heap[idx], heap[parent]) { break }
+        let tmp = heap[parent]
+        heap[parent] = heap[idx]
+        heap[idx] = tmp
+        idx = parent
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapItem>) -> Option<HeapItem> {
+    if heap.len() == 0 { return .None }
+    let last = heap.len() - 1
+    let tmp = heap[0]
+    heap[0] = heap[last]
+    heap[last] = tmp
+    let out = heap.pop() ?? HeapItem { w: 0, id: 0 }
+    if heap.len() > 0 {
+        let idx: u64 = 0
+        while idx < heap.len() {
+            let left = idx * 2 + 1
+            let right = left + 1
+            let smallest = idx
+            if left < heap.len() && heap_lt(heap[left], heap[smallest]) { smallest = left }
+            if right < heap.len() && heap_lt(heap[right], heap[smallest]) { smallest = right }
+            if smallest == idx { break }
+            let t2 = heap[idx]
+            heap[idx] = heap[smallest]
+            heap[smallest] = t2
+            idx = smallest
+        }
+    }
+    .Some(out)
+}
+
+// Builds code lengths for the alphabet from symbol frequencies.
+pub fn build_lengths(freqs: [u64]) -> Option<Vec<u64>> {
+    let active = Vec.new<Active>()
+    let sym: u64 = 0
+    while sym < ALPHABET {
+        if freqs[sym] > 0 { active.push(Active { w: freqs[sym], sym: sym }) }
+        sym += 1
+    }
+    if active.len() == 0 { return .None }
+
+    let lengths: Vec<u64> = Vec.filled(ALPHABET, 0)
+    if active.len() == 1 {
+        lengths[active[0].sym] = 1
+        return .Some(lengths)
+    }
+
+    // Deterministic leaf order: weight, then symbol index.
+    active.sort_by(|a: Active, b: Active| -> Ordering {
+        if a.w < b.w { .Less }
+        else if a.w > b.w { .Greater }
+        else if a.sym < b.sym { .Less }
+        else if a.sym > b.sym { .Greater }
+        else { .Equal }
+    })
+
+    let alen = active.len()
+    let children = Vec.with_capacity<Child>(alen)
+    let heap = Vec.with_capacity<HeapItem>(alen * 2)
+    let leaf_idx: u64 = 0
+    while leaf_idx < alen {
+        heap_push(mut heap, HeapItem { w: active[leaf_idx].w, id: leaf_idx })
+        leaf_idx += 1
+    }
+
+    let next_id = alen
+    while heap.len() > 1 {
+        let o1 = heap_pop(mut heap)
+        let .Some(v1) = o1 else { break }
+        let o2 = heap_pop(mut heap)
+        let .Some(v2) = o2 else { break }
+        let id = next_id
+        next_id += 1
+        children.push(Child { left: v1.id, right: v2.id })
+        heap_push(mut heap, HeapItem { w: z1_sat_add(v1.w, v2.w), id: id })
+    }
+
+    let r_opt = heap_pop(mut heap)
+    if r_opt is .None { return .None }
+    let .Some(rooth) = r_opt else { return .None }
+    let root = rooth.id
+
+    let max_depth: u64 = 0
+    let stack = Vec.new<NodeDepth>()
+    stack.push(NodeDepth { node: root, depth: 0 })
+    while stack.len() > 0 {
+        let item = stack.pop() ?? NodeDepth { node: 0, depth: 0 }
+        let node = item.node
+        let depth = item.depth
+        if node < alen {
+            let s = active[node].sym
+            lengths[s] = max_u64(depth, 1)
+            if depth > max_depth { max_depth = depth }
+        } else {
+            let ci = node - alen
+            if ci < children.len() {
+                let ch = children[ci]
+                stack.push(NodeDepth { node: ch.left, depth: depth + 1 })
+                stack.push(NodeDepth { node: ch.right, depth: depth + 1 })
+            }
+        }
+    }
+
+    if max_depth > MAX_CODE_LEN { return .Some(balanced_lengths(freqs)) }
+    .Some(lengths)
+}
+
+// Balanced complete prefix code used only when a Huffman tree is too deep.
+pub fn balanced_lengths(freqs: [u64]) -> Vec<u64> {
+    let lengths: Vec<u64> = Vec.filled(ALPHABET, 0)
+    let kf = Vec.new<Active>()
+    let s: u64 = 0
+    while s < ALPHABET {
+        if freqs[s] > 0 { kf.push(Active { w: freqs[s], sym: s }) }
+        s += 1
+    }
+    // Most frequent first; ties resolved by symbol index for determinism.
+    kf.sort_by(|a: Active, b: Active| -> Ordering {
+        if a.w > b.w { .Less }
+        else if a.w < b.w { .Greater }
+        else if a.sym < b.sym { .Less }
+        else if a.sym > b.sym { .Greater }
+        else { .Equal }
+    })
+    let n = kf.len()
+    if n == 0 { return lengths }
+    if n == 1 {
+        lengths[kf[0].sym] = 1
+        return lengths
+    }
+    let k: u64 = 1
+    while (1u64 << k) < n { k += 1 }
+    let total = 1u64 << k
+    let short_count = total - n
+    let idx: u64 = 0
+    while idx < n {
+        let sym = kf[idx].sym
+        if idx < short_count {
+            lengths[sym] = max_u64(k - 1, 1)
+        } else {
+            lengths[sym] = k
+        }
+        idx += 1
+    }
+    lengths
+}
+
+// Canonical code assignment: returns (code, length) per symbol.
+pub fn canonical_codes(lengths: [u64]) -> Vec<Code> {
+    let out = Vec.new<Code>()
+    let z: u64 = 0
+    while z < ALPHABET {
+        out.push(Code { code: 0, len: 0 })
+        z += 1
+    }
+    let max_len: u64 = 0
+    let i: u64 = 0
+    while i < lengths.len() {
+        let l = lengths[i]
+        if l > max_len { max_len = l }
+        i += 1
+    }
+    let bl_count: Vec<u64> = Vec.filled(max_len + 1, 0)
+    i = 0
+    while i < lengths.len() {
+        let l = lengths[i]
+        if l > 0 { bl_count[l] += 1 }
+        i += 1
+    }
+    let next_code: Vec<u64> = Vec.filled(max_len + 2, 0)
+    let code: u64 = 0
+    let bits: u64 = 1
+    while bits <= max_len {
+        code = (code + bl_count[bits - 1]) << 1
+        next_code[bits] = code
+        bits += 1
+    }
+    let sym: u64 = 0
+    while sym < ALPHABET {
+        let l = lengths[sym]
+        if l > 0 {
+            let c = next_code[l]
+            next_code[l] = c + 1
+            out[sym] = Code { code: c, len: l }
+        }
+        sym += 1
+    }
+    out
+}
+
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    pub current: u64,
+    pub nbits: u64,
+}
+
+pub fn bw_new() -> BitWriter {
+    BitWriter { out: Vec.new<u8>(), current: 0, nbits: 0 }
+}
+
+pub fn bw_write_bits(mut bw: BitWriter, value_in: u64, count_in: u64) {
+    let value = value_in
+    let count = count_in
+    while count > 0 {
+        let space = 8 - bw.nbits
+        let take = if count < space { count } else { space }
+        let shift = count - take
+        let mask = (1u64 << take) - 1
+        let chunk = (value >> shift) & mask
+        bw.current = (bw.current << take) | chunk
+        bw.nbits += take
+        if bw.nbits == 8 {
+            bw.out.push_byte(bw.current.to_u8())
+            bw.current = 0
+            bw.nbits = 0
+        }
+        if shift >= 32 {
+            value = 0
+        } else {
+            value = value & ((1u64 << shift) - 1)
+        }
+        count -= take
+    }
+}
+
+pub fn bw_finish(move bw: BitWriter) -> Vec<u8> {
+    if bw.nbits > 0 {
+        bw.current = bw.current << (8 - bw.nbits)
+        bw.out.push_byte(bw.current.to_u8())
+    }
+    bw.out
+}
+
+pub fn length_symbol(len: u64) -> u64 {
+    let clamped = clamp_u64(len, MIN_MATCH_LEN, MAX_MATCH_LEN)
+    LITERAL_SYMBOLS + (clamped - MIN_MATCH_LEN)
+}
+
+pub fn symbol_length(sym: u64) -> Option<u64> {
+    if sym >= LITERAL_SYMBOLS && sym < SYMBOL_COUNT {
+        .Some(sym - LITERAL_SYMBOLS + MIN_MATCH_LEN)
+    } else {
+        .None
+    }
+}
+
+// Encodes a token stream into the compressed payload (no stream header).
+pub fn encode_tokens(tokens: [Token]) -> Vec<u8> {
+    let freqs: Vec<u64> = Vec.filled(ALPHABET, 0)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind == 0u8 {
+            freqs[t.literal.to_u64()] += 1
+        } else {
+            let sym = length_symbol(t.len)
+            freqs[sym] += 1
+        }
+        i += 1
+    }
+    freqs[EOS_SYMBOL] += 1
+
+    let lengths0 = build_lengths(freqs) ?? balanced_lengths(freqs)
+    let lengths = if lengths0[EOS_SYMBOL] == 0 {
+        let alt = balanced_lengths(freqs)
+        if alt[EOS_SYMBOL] == 0 { alt[EOS_SYMBOL] = 1 }
+        alt
+    } else {
+        lengths0
+    }
+    let codes = canonical_codes(lengths)
+
+    let out = Vec.new<u8>()
+    let table_len: u64 = 0
+    let sym: u64 = 0
+    while sym < ALPHABET {
+        if lengths[sym] > 0 { table_len += 1 }
+        sym += 1
+    }
+    out.push_u16_le(table_len.to_u16())
+    sym = 0
+    while sym < ALPHABET {
+        if lengths[sym] > 0 {
+            out.push_u16_le(sym.to_u16())
+            out.push_byte(lengths[sym].to_u8())
+        }
+        sym += 1
+    }
+
+    let bw = bw_new()
+    i = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind == 0u8 {
+            let c = codes[t.literal.to_u64()]
+            bw_write_bits(mut bw, c.code, c.len)
+        } else {
+            let s = length_symbol(t.len)
+            let c = codes[s]
+            bw_write_bits(mut bw, c.code, c.len)
+            bw_write_bits(mut bw, t.distance, 16)
+        }
+        i += 1
+    }
+    let eos = codes[EOS_SYMBOL]
+    bw_write_bits(mut bw, eos.code, eos.len)
+    let packed = bw_finish(move bw)
+    out.push_bytes(packed.view_of())
+    out
+}
+
+priv fn read_bit(data: [u8], base: u64, total_bits: u64, mut bit_pos: u64) -> u64 fails { CompressionError } {
+    if bit_pos >= total_bits { fail .UnexpectedEof }
+    let byte_idx = base + bit_pos / 8
+    let bit_idx = 7 - (bit_pos % 8)
+    if byte_idx >= data.len() { fail .UnexpectedEof }
+    let byte = data[byte_idx]
+    bit_pos += 1
+    let shifted = byte >> bit_idx.to_u8()
+    shifted.to_u64() & 1u64
+}
+
+priv fn read_bits(data: [u8], base: u64, total_bits: u64, mut bit_pos: u64, count: u64) -> u64 fails { CompressionError } {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let bit = read_bit(data, base, total_bits, mut bit_pos)?
+        acc = (acc << 1) | bit
+        i += 1
+    }
+    acc
+}
+
+priv fn bucket_find(bucket: [CodeEntry], code: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = bucket.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = bucket[mid].code
+        if c < code {
+            lo = mid + 1
+        } else if c > code {
+            hi = mid
+        } else {
+            return .Some(bucket[mid].sym)
+        }
+    }
+    .None
+}
+
+priv fn decode_symbol(payload: [u8], base: u64, total_bits: u64, mut bit_pos: u64, buckets: [Vec<CodeEntry>]) -> u64 fails { CompressionError } {
+    let code: u64 = 0
+    let len: u64 = 1
+    while len <= MAX_CODE_LEN {
+        let bit = read_bit(payload, base, total_bits, mut bit_pos)?
+        code = (code << 1) | bit
+        let found = bucket_find(buckets[len], code)
+        if found is .Some(s) { return s }
+        len += 1
+    }
+    fail .Malformed
+}
+
+pub fn decode_payload(payload: [u8], expected_len: u64) -> Result<Vec<u8>, CompressionError> {
+    try {
+        .Ok(decode_payload_inner(payload, expected_len)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn decode_payload_inner(payload: [u8], expected_len: u64) -> Vec<u8> fails { CompressionError } {
+    if payload.len() < 2 { fail .UnexpectedEof }
+    let table_len: u64 = payload[0].to_u64() | (payload[1].to_u64() << 8)
+    let table_bytes = table_len * 3
+    let header_end = 2 + table_bytes
+    if header_end > payload.len() { fail .UnexpectedEof }
+
+    let lengths: Vec<u64> = Vec.filled(ALPHABET, 0)
+    let offset: u64 = 2
+    let i: u64 = 0
+    while i < table_len {
+        let sym: u64 = payload[offset].to_u64() | (payload[offset + 1].to_u64() << 8)
+        let l: u64 = payload[offset + 2].to_u64()
+        offset += 3
+        if sym >= ALPHABET || l == 0 || l > MAX_CODE_LEN { fail .InvalidCodeTable }
+        if lengths[sym] != 0 { fail .InvalidCodeTable }
+        lengths[sym] = l
+        i += 1
+    }
+    if lengths[EOS_SYMBOL] == 0 { fail .InvalidCodeTable }
+
+    let buckets = Vec.new<Vec<CodeEntry>>()
+    let dl: u64 = 0
+    while dl <= MAX_CODE_LEN {
+        buckets.push(Vec.new<CodeEntry>())
+        dl += 1
+    }
+    let codes = canonical_codes(lengths)
+    let si: u64 = 0
+    while si < ALPHABET {
+        let c = codes[si]
+        if c.len > 0 { buckets[c.len].push(CodeEntry { code: c.code, sym: si }) }
+        si += 1
+    }
+    let sl: u64 = 0
+    while sl <= MAX_CODE_LEN {
+        buckets[sl].sort_by(|a: CodeEntry, b: CodeEntry| -> Ordering {
+            if a.code < b.code { .Less }
+            else if a.code > b.code { .Greater }
+            else { .Equal }
+        })
+        sl += 1
+    }
+
+    let total_bits = (payload.len() - header_end) * 8
+    let bit_pos: u64 = 0
+    let out = Vec.with_capacity<u8>(min_u64(expected_len, 1048576))
+    let guard: u64 = 0
+    let guard_limit = z1_sat_add(expected_len, 2)
+
+    while true {
+        guard += 1
+        if guard > z1_sat_add(guard_limit, 1) { fail .Malformed }
+        let sym = decode_symbol(payload, header_end, total_bits, mut bit_pos, buckets)?
+        if sym == EOS_SYMBOL {
+            break
+        } else if sym < LITERAL_SYMBOLS {
+            if out.len() >= expected_len { fail .LengthMismatch }
+            out.push_byte(sym.to_u8())
+        } else {
+            let slen = symbol_length(sym)
+            if slen is .None { fail .InvalidMatchLength }
+            let .Some(len) = slen else { fail .InvalidMatchLength }
+            let distance = read_bits(payload, header_end, total_bits, mut bit_pos, 16)?
+            if distance == 0 || distance > out.len() { fail .InvalidDistance }
+            if out.len() > expected_len || len > expected_len - out.len() { fail .InvalidMatchLength }
+            let k: u64 = 0
+            while k < len {
+                let src = out.len() - distance
+                let b = out[src]
+                out.push_byte(b)
+                k += 1
+            }
+        }
+    }
+
+    if out.len() != expected_len { fail .LengthMismatch }
+    out
+}

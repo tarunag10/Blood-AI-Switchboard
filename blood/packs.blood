@@ -319,6 +319,9 @@ pub fn build_pack(files: [FileSig], included: [u64], id: str, title: str, purpos
         files: out,
         compressed: false,
         compression: .None,
+        budget_tokens: .None,
+        budget_task: .None,
+        omitted_file_count: 0,
     }
 }
 
@@ -516,6 +519,14 @@ pub fn format_single_pack_markdown(s: Summary, pack: Pack) -> str needs { std.sy
     let avoided = if s.estimated_full_scan_tokens > pack.estimated_tokens { s.estimated_full_scan_tokens - pack.estimated_tokens } else { 0 }
     lines.push("Estimated tokens avoided: ${fmt_commas(avoided)}")
     lines.push("Estimated savings vs full scan: ${tenths_fixed1(pack.savings_tenths)}%")
+    if pack.budget_tokens is .Some(bt) {
+        if bt > 0 {
+            lines.push("Budget: ${fmt_commas(bt)} tokens")
+            let btask = match pack.budget_task { .Some(t) => t.clone(), .None => "bounded context".clone() }
+            lines.push("Budget task: ${btask}")
+            lines.push("Files omitted by budget: ${fmt_commas(pack.omitted_file_count)}")
+        }
+    }
     lines.push("")
     lines.push(format_graph_markdown(s))
     lines.push("")

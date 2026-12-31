@@ -1,0 +1,341 @@
+namespace switchboard
+
+// Dashboard: engine quick-bench summary + repo knowledge snapshot. Interactive
+// on a terminal via pkg/tui + pkg/terminal; a plain (or JSON) snapshot otherwise.
+
+pub struct Dashboard {
+    pub repo: RepoSnapshot,
+    pub bench: BenchReport,
+    pub version: str,
+}
+
+pub fn build_dashboard(repo_path: str) -> Dashboard needs { std.sys.Fs, std.sys.Clock } {
+    let repo = scan_repo(repo_path)
+    let bench = bench_run(1u64)
+    Dashboard { repo: repo, bench: bench, version: EXTRAS_VERSION.clone() }
+}
+
+fn xb_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn xb_dash_repo_json(mut out: std.bytes.Bytes, r: RepoSnapshot) {
+    out.push_str("{\"path\":")
+    xb_push_jstr(mut out, r.path)
+    out.push_str(",\"ok\":")
+    xb_push_bool(mut out, r.ok)
+    out.push_str(",\"detail\":")
+    xb_push_jstr(mut out, r.detail)
+    out.push_str(",\"files\":")
+    xb_push_num(mut out, r.files)
+    out.push_str(",\"bytes\":")
+    xb_push_num(mut out, r.bytes)
+    out.push_str(",\"estimatedTokens\":")
+    xb_push_num(mut out, r.estimated_tokens)
+    out.push_str(",\"tokenTextBytes\":")
+    xb_push_num(mut out, r.token_text_bytes)
+    out.push_str(",\"sampleBytes\":")
+    xb_push_num(mut out, r.sample_bytes)
+    out.push_str(",\"sampleTokensBefore\":")
+    xb_push_num(mut out, r.sample_tokens_before)
+    out.push_str(",\"sampleTokensAfter\":")
+    xb_push_num(mut out, r.sample_tokens_after)
+    out.push_str(",\"savingsPercent\":")
+    xb_push_fixed(mut out, r.savings_percent, 1)
+    out.push_str(",\"estimatedTokensSaved\":")
+    xb_push_num(mut out, r.estimated_tokens_saved)
+    out.push_str(",\"truncated\":")
+    xb_push_bool(mut out, r.truncated)
+    out.push_str(",\"languages\":[")
+    loop (i: u64 = 0) {
+        if i >= r.languages.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        out.push_str("{\"name\":")
+        xb_push_jstr(mut out, r.languages[i].name)
+        out.push_str(",\"files\":")
+        xb_push_num(mut out, r.languages[i].files)
+        out.push_str(",\"bytes\":")
+        xb_push_num(mut out, r.languages[i].bytes)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("],\"topDirs\":[")
+    loop (i: u64 = 0) {
+        if i >= r.top_dirs.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        out.push_str("{\"name\":")
+        xb_push_jstr(mut out, r.top_dirs[i].name)
+        out.push_str(",\"files\":")
+        xb_push_num(mut out, r.top_dirs[i].files)
+        out.push_str(",\"bytes\":")
+        xb_push_num(mut out, r.top_dirs[i].bytes)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("]}")
+}
+
+/// Deterministic JSON dashboard document.
+pub fn dashboard_json(d: Dashboard) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"command\":\"tui\",\"schema\":\"extras.dashboard.v1\",\"version\":")
+    xb_push_jstr(mut out, d.version)
+    out.push_str(",\"repo\":")
+    xb_dash_repo_json(mut out, d.repo)
+    out.push_str(",\"engines\":[")
+    loop (i: u64 = 0) {
+        if i >= d.bench.aggs.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        let a = d.bench.aggs[i]
+        out.push_str("{\"engine\":")
+        xb_push_jstr(mut out, a.engine)
+        out.push_str(",\"inputBytes\":")
+        xb_push_num(mut out, a.input_bytes)
+        out.push_str(",\"outputBytes\":")
+        xb_push_num(mut out, a.output_bytes)
+        out.push_str(",\"ratioPercent\":")
+        xb_push_fixed(mut out, a.ratio, 2)
+        out.push_str(",\"ms\":")
+        xb_push_fixed(mut out, a.ms, 3)
+        out.push_str(",\"mbps\":")
+        xb_push_fixed(mut out, a.mbps, 2)
+        out.push_str(",\"ok\":")
+        xb_push_bool(mut out, a.ok)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("],\"bench\":{\"iterations\":")
+    xb_push_num(mut out, d.bench.iterations)
+    out.push_str(",\"cases\":")
+    xb_push_num(mut out, d.bench.cases.len())
+    out.push_str(",\"passed\":")
+    xb_push_num(mut out, d.bench.passed)
+    out.push_str(",\"failed\":")
+    xb_push_num(mut out, d.bench.failed)
+    out.push_str(",\"pass\":")
+    xb_push_bool(mut out, d.bench.pass)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+/// Plain-text dashboard snapshot (also the body painted by the interactive view).
+pub fn render_snapshot(d: Dashboard) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("switchboard dashboard (extras ${d.version})\n")
+    out.push_str("repo: ${d.repo.path}\n")
+    if !d.repo.ok {
+        out.push_str("  status: unreadable (${d.repo.detail})\n")
+        out.push_str("  files: 0  bytes: 0\n")
+    } else {
+        out.push_str("  files: ${d.repo.files}  bytes: ${d.repo.bytes} (${xb_size(d.repo.bytes)})  status: ${d.repo.detail}\n")
+    }
+    let limit: u64 = 8
+    out.push_str("languages (top ${limit}):\n")
+    if d.repo.languages.len() == 0 {
+        out.push_str("  (none)\n")
+    } else {
+        let n = xb_min_u64(d.repo.languages.len(), limit)
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let l = d.repo.languages[i]
+            out.push_str("  ${xb_pad_right(l.name, 14)} ${xb_pad_left("${l.files}", 6)} files ${xb_pad_left(xb_size(l.bytes), 10)}\n")
+            continue(i + 1)
+        }
+        if d.repo.languages.len() > n {
+            out.push_str("  ... ${d.repo.languages.len() - n} more languages\n")
+        }
+    }
+    out.push_str("top dirs (top ${limit}):\n")
+    if d.repo.top_dirs.len() == 0 {
+        out.push_str("  (none)\n")
+    } else {
+        let n = xb_min_u64(d.repo.top_dirs.len(), limit)
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            let t = d.repo.top_dirs[i]
+            out.push_str("  ${xb_pad_right(t.name, 14)} ${xb_pad_left("${t.files}", 6)} files ${xb_pad_left(xb_size(t.bytes), 10)}\n")
+            continue(i + 1)
+        }
+        if d.repo.top_dirs.len() > n {
+            out.push_str("  ... ${d.repo.top_dirs.len() - n} more directories\n")
+        }
+    }
+    out.push_str("repo knowledge:\n")
+    out.push_str("  estimated tokens: ${d.repo.estimated_tokens} (from ${d.repo.token_text_bytes} bytes of text)\n")
+    out.push_str("  sample: ${d.repo.sample_bytes} bytes -> ${d.repo.sample_tokens_before} -> ${d.repo.sample_tokens_after} tokens (${xb_fixed(d.repo.savings_percent, 1)}% savings)\n")
+    out.push_str("  estimated token savings: ${d.repo.estimated_tokens_saved} (${xb_fixed(d.repo.savings_percent, 1)}%)\n")
+    out.push_str("engines (quick bench, ${d.bench.iterations} iteration):\n")
+    loop (i: u64 = 0) {
+        if i >= d.bench.aggs.len() { break }
+        let a = d.bench.aggs[i]
+        let status: str = if a.ok { "PASS".clone() } else { "FAIL".clone() }
+        out.push_str("  ${xb_pad_right(a.engine, 16)} ratio=${xb_pad_left("${xb_fixed(a.ratio, 2)}%", 8)} ms=${xb_pad_left(xb_fixed(a.ms, 3), 8)} MB/s=${xb_pad_left(xb_fixed(a.mbps, 2), 8)} ${status}\n")
+        continue(i + 1)
+    }
+    let bstatus: str = if d.bench.pass { "PASS".clone() } else { "FAIL".clone() }
+    out.push_str("  bench: ${bstatus} (${d.bench.passed}/${d.bench.cases.len()} cases)\n")
+    out.push_str("keys: q quit  r refresh  j/k scroll  g/G top/bottom\n")
+    out.push_str("help: extras bench --iterations N --json | extras selfcheck --json | extras tui [REPO]\n")
+    out.to_str() ?? ""
+}
+
+// ---------------- interactive view (pkg/tui + pkg/terminal) ----------------
+
+fn xb_plain_style() -> terminal.Style {
+    terminal.Style { fg: terminal.Color.Default, bg: terminal.Color.Default, attr: terminal.ATTR_NONE }
+}
+
+fn xb_paint_grid(mut g: terminal.Grid, text: str, scroll: u64) {
+    let lines: Vec<str> = text.lines()
+    let rows: u64 = g.rows
+    let cols: u64 = g.cols
+    let style = xb_plain_style()
+    terminal.clear(mut g)
+    let max_scroll: u64 = if lines.len() > rows { lines.len() - rows } else { 0u64 }
+    let sc: u64 = if scroll > max_scroll { max_scroll } else { scroll }
+    loop (r: u64 = 0) {
+        if r >= rows { break }
+        let idx = sc + r
+        if idx >= lines.len() { break }
+        let _ = terminal.put_str_clipped(mut g, 0u64, r, cols, lines[idx], style)
+        continue(r + 1)
+    }
+}
+
+pub fn tui_config() -> tui.RunConfig {
+    tui.RunConfig {
+        alt_screen: true, inline_rows: 0u16, mouse: false, kitty: false, probes: true, tick_ms: 0u64, title: "switchboard dashboard".clone(), init_cap: 0u64,
+    }
+}
+
+fn xb_tui_loop(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let cfg = tui_config()
+    let host: terminal.Host = tui.open_host(cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        let snap = build_dashboard(repo_path)
+        let text = render_snapshot(snap)
+        if xb_emit("${text}\n") { return 0u8 }
+        return 1u8
+    }
+    let ws: terminal.Winsize = host.size()
+    let caps: terminal.Caps = terminal.caps_from_env()
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+    let snap_text: str = render_snapshot(build_dashboard(repo_path))
+    let scroll: u64 = 0u64
+    let dirty: bool = true
+    let quit: bool = false
+    let buf: [u8; 256] = [0u8; 256]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
+    loop {
+        if !host.is_tty() { break }
+        if rt.modes.want != 0u8 {
+            if !host.apply(mut rt.modes) { break }
+        }
+        if dirty {
+            let painted: str = snap_text.clone()
+            let at: u64 = scroll
+            rt.render_with_canvas(host.now(), |mut v| {
+                v.col(.fill()) { v =>
+                    v.canvas("switchboard")
+                }
+            }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+                xb_paint_grid(mut g, painted, at)
+            })
+            if !rt.flush(mut host) { break }
+            dirty = false
+        }
+        let kd: u64 = rt.keys.deadline
+        let wait: u64 = if kd != 0u64 { kd } else { 250_000_000u64 }
+        host.sync_input_deadline(kd)
+        let got: i64 = host.read(wait, mut buf)
+        if got < 0 { break }
+        let is_report: bool = got > 0 && host.last_read_was_report()
+        let slice: [u8] = if got > 0 { buf[0..got.to_u64()] } else { [] }
+        events.clear()
+        rt.step_host_bytes(slice, is_report, host.now(), mut events)
+        if events.len() > 0 { dirty = true }
+        loop (ei: u64 = 0) {
+            if ei >= events.len() { break }
+            let ev = events[ei]
+            let _ = rt.route_event(ev)
+            if rt.is_dirty() { dirty = true }
+            if ev is terminal.Event.Key { code, mods, kind, .. } {
+                if kind != terminal.KEY_RELEASE {
+                    if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3) {
+                        quit = true
+                    } else if code == 'q' {
+                        quit = true
+                    } else if code == 'r' {
+                        snap_text = render_snapshot(build_dashboard(repo_path))
+                        scroll = 0u64
+                    } else if code == 'j' || code == terminal.KEY_DOWN {
+                        scroll = scroll.saturating_add(1u64)
+                    } else if code == 'k' || code == terminal.KEY_UP {
+                        if scroll > 0u64 { scroll -= 1u64 }
+                    } else if code == ' ' || code == terminal.KEY_PAGE_DOWN {
+                        scroll = scroll.saturating_add(rt.rows.to_u64())
+                    } else if code == terminal.KEY_PAGE_UP {
+                        let page = rt.rows.to_u64()
+                        if scroll > page { scroll -= page } else { scroll = 0u64 }
+                    } else if code == 'g' || code == terminal.KEY_HOME {
+                        scroll = 0u64
+                    } else if code == 'G' || code == terminal.KEY_END {
+                        scroll = 9_999_999u64
+                    }
+                }
+            }
+            continue(ei + 1)
+        }
+        if quit { break }
+    }
+    terminal.Host.close(move host).to_u8()
+}
+
+pub const TUI_USAGE: str = "tui - Switchboard dashboard (engines + repo knowledge)\n\nUsage:\n  extras tui [REPO] [--json] [--plain]\n  extras tui --repo PATH [--json]\n\nOn a terminal: interactive view (q quit, r refresh, j/k scroll, g/G top/bottom).\nStdout not a terminal (or --plain / --json): print one snapshot and exit 0.\nExit: 0 on success, 1 on write failure, 2 on usage errors.\n"
+
+pub fn tui_main(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let repo: str = ".".clone()
+    let repo_set: bool = false
+    let want_json: bool = false
+    let want_plain: bool = false
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            if xb_emit("${TUI_USAGE}\n") { return 0u8 }
+            return 1u8
+        } else if a == "--json" {
+            want_json = true
+        } else if a == "--plain" || a == "--once" {
+            want_plain = true
+        } else if a == "--repo" {
+            if i + 1 >= n {
+                xb_err("tui: --repo needs a path")
+                return 2u8
+            }
+            repo = args[i + 1].clone()
+            repo_set = true
+            i += 1
+        } else if a.starts_with("-") {
+            xb_err("tui: unknown argument '${a}' (see `extras tui --help`)")
+            return 2u8
+        } else {
+            repo = a.clone()
+            repo_set = true
+        }
+        continue(i + 1)
+    }
+    let interactive: bool = !want_json && !want_plain && std.sys.Stdio.is_tty(1)
+    if interactive {
+        return xb_tui_loop(repo)
+    }
+    let d = build_dashboard(repo)
+    let out_s: str = if want_json { dashboard_json(d) } else { render_snapshot(d) }
+    if !xb_emit("${out_s}\n") { return 1u8 }
+    0u8
+}

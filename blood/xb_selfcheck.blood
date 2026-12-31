@@ -1,0 +1,273 @@
+namespace switchboard
+
+// Self-check: deterministic, offline engine self-tests. Exit 0 only when every
+// check passes. No network, no repository writes, fixed fixtures only.
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ScJson {
+    pub name: str,
+    pub count: u64,
+    pub ok: bool,
+}
+
+pub struct CheckResult {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+}
+
+pub struct SelfCheckReport {
+    pub checks: Vec<CheckResult>,
+    pub passed: u64,
+    pub failed: u64,
+    pub pass: bool,
+}
+
+fn xb_vec_has(items: Vec<str>, needle: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= items.len() { break false }
+        if items[i] == needle { break true }
+        continue(i + 1)
+    }
+}
+
+fn xb_check(name: str, ok: bool, detail: str) -> CheckResult {
+    CheckResult { name: name.clone(), ok: ok, detail: detail.clone() }
+}
+
+fn xb_sc_compress_verify() -> CheckResult {
+    let fixtures = bench_fixtures()
+    let total: u64 = 0
+    let bad: u64 = 0
+    loop (fi: u64 = 0) {
+        if fi >= fixtures.len() { break }
+        loop (m: u64 = 0) {
+            if m >= 3 { break }
+            let mode: Mode = if m == 0 { Mode.Lossless } else if m == 1 { Mode.Balanced } else { Mode.Aggressive }
+            let opts = Options { mode: mode, token_budget: .None, keep_phrases: Vec.new<str>() }
+            let r = compress_prompt(fixtures[fi].data, opts)
+            total += 1
+            let jf = xb_json_flag(r.verification.json_valid)
+            let v_ok = r.verification.anchors_preserved && r.verification.numbers_preserved && r.verification.identifiers_preserved && jf != 0
+            let json_ok = if fixtures[fi].kind == "json" { jf == 1 } else { true }
+            let bounded = r.compressed_bytes <= fixtures[fi].data.len()
+            if !v_ok || !json_ok || !bounded { bad += 1 }
+            continue(m + 1)
+        }
+        continue(fi + 1)
+    }
+    let ok = bad == 0 && total > 0
+    xb_check("sb_compress.verify".clone(), ok, "${total} fixture x mode runs verified, ${bad} failed")
+}
+
+fn xb_sc_compress_json() -> CheckResult {
+    let fixtures = bench_fixtures()
+    let json = fixtures[1].data
+    let opts = Options { mode: Mode.Balanced, token_budget: .None, keep_phrases: Vec.new<str>() }
+    let r = compress_prompt(json, opts)
+    let has_minify = xb_vec_has(r.passes_applied, "json_minify")
+    let valid = match r.verification.json_valid {
+        .Some(v) => v,
+        .None => false,
+    }
+    let smaller = r.compressed_bytes < json.len()
+    xb_check("sb_compress.json_minify".clone(), has_minify && valid && smaller, "minify=${has_minify} jsonValid=${valid} smaller=${smaller}")
+}
+
+fn xb_sc_sbz1_roundtrip() -> CheckResult {
+    let fixtures = bench_fixtures()
+    let total: u64 = 0
+    let bad: u64 = 0
+    loop (fi: u64 = 0) {
+        if fi >= fixtures.len() { break }
+        let input_bytes = std.bytes.of_str(fixtures[fi].data)
+        loop (lv: u64 = 0) {
+            if lv >= 3 { break }
+            let level: CompressionLevel = if lv == 0 { CompressionLevel.Fast } else if lv == 1 { CompressionLevel.Default } else { CompressionLevel.Best }
+            let opts = level_options(level)
+            let c = compress_with(input_bytes.view_of(), opts)
+            total += 1
+            let rt_ok: bool = match decompress(c.bytes.view_of()) {
+                .Ok(v) => xb_bytes_eq(v.view_of(), input_bytes.view_of()),
+                .Err(e) => false,
+            }
+            let bounded = c.bytes.len() <= input_bytes.len() + HEADER_LEN
+            if !rt_ok || !bounded { bad += 1 }
+            continue(lv + 1)
+        }
+        continue(fi + 1)
+    }
+    let ok = bad == 0 && total > 0
+    xb_check("sbz1.roundtrip".clone(), ok, "${total} fixture x level runs, ${bad} failed")
+}
+
+fn xb_sc_sbz1_errors() -> CheckResult {
+    let bad_magic: Vec<u8> = std.bytes.of_str("NOPE01234")
+    let truncated: Vec<u8> = [83u8, 66u8]
+    let unknown: Vec<u8> = [83u8, 66u8, 90u8, 49u8, 9u8, 0u8, 0u8, 0u8, 0u8]
+    let mismatch: Vec<u8> = [83u8, 66u8, 90u8, 49u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8]
+    let e1 = match decompress(bad_magic.view_of()) {
+        .Ok(v) => "none".clone(),
+        .Err(e) => error_name(e),
+    }
+    let e2 = match decompress(truncated.view_of()) {
+        .Ok(v) => "none".clone(),
+        .Err(e) => error_name(e),
+    }
+    let e3 = match decompress(unknown.view_of()) {
+        .Ok(v) => "none".clone(),
+        .Err(e) => error_name(e),
+    }
+    let e4 = match decompress(mismatch.view_of()) {
+        .Ok(v) => "none".clone(),
+        .Err(e) => error_name(e),
+    }
+    let ok = e1 == "bad_magic" && e2 == "truncated_header" && e3 == "unknown_method" && e4 == "length_mismatch"
+    xb_check("sbz1.errors".clone(), ok, "error names: ${e1}, ${e2}, ${e3}, ${e4}")
+}
+
+fn xb_sc_estimator() -> CheckResult {
+    let fixtures = bench_fixtures()
+    let bad: u64 = 0
+    loop (fi: u64 = 0) {
+        if fi >= fixtures.len() { break }
+        let s = fixtures[fi].data
+        let t = estimate_tokens(s)
+        let t2 = estimate_tokens(s)
+        let mono = estimator_monotonic(s)
+        let det = t == t2
+        let range_ok = if s.len() == 0 { t == 0 } else { t > 0 }
+        if !mono || !det || !range_ok { bad += 1 }
+        continue(fi + 1)
+    }
+    let grows = estimate_tokens(bench_fixtures()[2].data) > estimate_tokens("hello world")
+    let ok = bad == 0 && grows
+    xb_check("token_estimator.invariants".clone(), ok, "monotonic+deterministic+range on ${fixtures.len()} fixtures, ${bad} failed; grows=${grows}")
+}
+
+fn xb_sc_json_roundtrip() -> CheckResult {
+    let doc = ScJson { name: "switchboard".clone(), count: 42u64, ok: true }
+    let encoded = std.json.encode(doc)
+    let back: Option<ScJson> = try {
+        .Some(std.json.decode<ScJson>(encoded)?)
+    } catch {
+        e => .None
+    }
+    let decoded_ok: bool = match back {
+        .Some(d) => d.name == "switchboard" && d.count == 42u64 && d.ok,
+        .None => false,
+    }
+    let shape = encoded.contains("\"name\":\"switchboard\"") && encoded.contains("\"count\":42")
+    let ok = decoded_ok && shape
+    xb_check("json.roundtrip".clone(), ok, "encode/decode roundtrip=${decoded_ok} shape=${shape}")
+}
+
+fn xb_sc_json_malformed() -> CheckResult {
+    let bad: Option<ScJson> = try {
+        .Some(std.json.decode<ScJson>("{\"name\":\"x\"")?)
+    } catch {
+        e => .None
+    }
+    let extra: Option<ScJson> = try {
+        .Some(std.json.decode<ScJson>("{\"name\":\"x\",\"count\":1,\"ok\":true,\"extra\":1}")?)
+    } catch {
+        e => .None
+    }
+    let ok = bad is .None && extra is .None
+    xb_check("json.malformed".clone(), ok, "truncated rejected=${bad is .None} unknown_field rejected=${extra is .None}")
+}
+
+fn xb_sc_bench() -> CheckResult needs { std.sys.Clock } {
+    let rep = bench_run(1u64)
+    xb_check("bench.selfcheck".clone(), rep.pass, "${rep.passed}/${rep.cases.len()} bench cases passed")
+}
+
+/// Runs every self-check and returns the report.
+pub fn selfcheck_run() -> SelfCheckReport needs { std.sys.Clock } {
+    let checks: Vec<CheckResult> = Vec.new<CheckResult>()
+    checks.push(xb_sc_compress_verify())
+    checks.push(xb_sc_compress_json())
+    checks.push(xb_sc_sbz1_roundtrip())
+    checks.push(xb_sc_sbz1_errors())
+    checks.push(xb_sc_estimator())
+    checks.push(xb_sc_json_roundtrip())
+    checks.push(xb_sc_json_malformed())
+    checks.push(xb_sc_bench())
+    let passed: u64 = 0
+    let failed: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= checks.len() { break }
+        if checks[i].ok { passed += 1 } else { failed += 1 }
+        continue(i + 1)
+    }
+    let pass = failed == 0
+    SelfCheckReport { checks: checks, passed: passed, failed: failed, pass: pass }
+}
+
+pub fn selfcheck_json_from(rep: SelfCheckReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"command\":\"selfcheck\",\"schema\":\"extras.selfcheck.v1\",\"version\":")
+    xb_push_jstr(mut out, EXTRAS_VERSION)
+    out.push_str(",\"checks\":[")
+    loop (i: u64 = 0) {
+        if i >= rep.checks.len() { break }
+        if i > 0 { out.push_byte(44u8) }
+        let c = rep.checks[i]
+        out.push_str("{\"name\":")
+        xb_push_jstr(mut out, c.name)
+        out.push_str(",\"ok\":")
+        xb_push_bool(mut out, c.ok)
+        out.push_str(",\"detail\":")
+        xb_push_jstr(mut out, c.detail)
+        out.push_str("}")
+        continue(i + 1)
+    }
+    out.push_str("],\"passed\":")
+    xb_push_num(mut out, rep.passed)
+    out.push_str(",\"failed\":")
+    xb_push_num(mut out, rep.failed)
+    out.push_str(",\"pass\":")
+    xb_push_bool(mut out, rep.pass)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+pub fn selfcheck_text_from(rep: SelfCheckReport) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= rep.checks.len() { break }
+        let c = rep.checks[i]
+        let tag = if c.ok { "PASS".clone() } else { "FAIL".clone() }
+        out.push_str("${tag} ${c.name}: ${c.detail}\n")
+        continue(i + 1)
+    }
+    let tag = if rep.pass { "PASS".clone() } else { "FAIL".clone() }
+    out.push_str("selfcheck: ${tag} (${rep.passed}/${rep.checks.len()} checks passed)")
+    out.to_str() ?? ""
+}
+
+pub const SELFCHECK_USAGE: str = "selfcheck - verify the Switchboard Blood engines end-to-end\n\nUsage:\n  extras selfcheck [--json]\n\nChecks: SB-Compress verification on fixtures, SB-Compress JSON minify,\n        SBZ1 encode/decode roundtrip, SBZ1 error codes, token estimator\n        monotonicity/determinism, std.json encode/decode roundtrip,\n        malformed JSON rejection, bench self-check.\nExit: 0 when all checks pass, 1 otherwise, 2 on usage errors.\n"
+
+pub fn selfcheck_main(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let want_json = false
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            if xb_emit("${SELFCHECK_USAGE}\n") { return 0u8 }
+            return 1u8
+        } else if a == "--json" {
+            want_json = true
+        } else {
+            xb_err("selfcheck: unknown argument '${a}' (see `extras selfcheck --help`)")
+            return 2u8
+        }
+        continue(i + 1)
+    }
+    let rep = selfcheck_run()
+    let s = if want_json { selfcheck_json_from(rep) } else { selfcheck_text_from(rep) }
+    if !xb_emit("${s}\n") { return 1u8 }
+    if rep.pass { 0u8 } else { 1u8 }
+}

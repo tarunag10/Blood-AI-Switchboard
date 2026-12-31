@@ -1,0 +1,137 @@
+namespace switchboard
+
+// Pure-logic port of src-tauri/src/lmcache_promotion_gate.rs.
+// Benchmark-only gate: native prefix caching is the mandatory baseline and
+// live promotion is never granted.
+
+pub const LMCACHE_SOURCE_REVISION: str = "LMCache/LMCache@e8f938189d42875abf469f25a34765659e0f9c2d"
+pub const LMCACHE_SOURCE_DATE: str = "2026-08-16T00:51:19Z"
+
+pub struct LmceArm {
+    pub measured: bool,
+    pub sample_count: u64,
+    pub native_prefix_cache_enabled: bool,
+    pub median_ttft_micros: u64,
+    pub gpu_prefill_millis: u64,
+    pub successful_task_cost_microusd: u64,
+    pub task_success_rate_basis_points: u64,
+    pub operational_complexity_score: u64,
+}
+
+pub struct LmceEvidence {
+    pub evidence_version: str,
+    pub source_revision: str,
+    pub baseline: LmceArm,
+    pub candidate: LmceArm,
+}
+
+pub struct LmcePolicy {
+    pub minimum_samples_per_arm: u64,
+    pub minimum_ttft_gain_basis_points: u64,
+    pub minimum_gpu_prefill_gain_basis_points: u64,
+    pub minimum_successful_task_cost_gain_basis_points: u64,
+    pub maximum_task_success_regression_basis_points: u64,
+    pub maximum_operational_complexity_score: u64,
+    pub maximum_operational_complexity_increase: u64,
+}
+
+pub fn lmce_default_policy() -> LmcePolicy {
+    LmcePolicy {
+        minimum_samples_per_arm: 100u64,
+        minimum_ttft_gain_basis_points: 1_500u64,
+        minimum_gpu_prefill_gain_basis_points: 1_000u64,
+        minimum_successful_task_cost_gain_basis_points: 1_000u64,
+        maximum_task_success_regression_basis_points: 50u64,
+        maximum_operational_complexity_score: 50u64,
+        maximum_operational_complexity_increase: 20u64,
+    }
+}
+
+pub struct LmceDecision {
+    pub eligible_benchmark_only: bool,
+    pub eligible_live: bool,
+    pub ttft_gain_basis_points: Option<u64>,
+    pub gpu_prefill_gain_basis_points: Option<u64>,
+    pub successful_task_cost_gain_basis_points: Option<u64>,
+    pub reasons: Vec<str>,
+}
+
+fn lmce_gain_basis_points(baseline: u64, candidate: u64) -> Option<u64> {
+    if baseline == 0u64 {
+        return .None
+    }
+    if candidate >= baseline {
+        return .Some(0u64)
+    }
+    let diff = baseline - candidate
+    let v = (diff * 10_000u64) / baseline
+    if v > 10_000u64 { v = 10_000u64 }
+    .Some(v)
+}
+
+fn lmce_below(gain: Option<u64>, threshold: u64) -> bool {
+    match gain {
+        .Some(g) => g < threshold
+        .None => true,
+    }
+}
+
+pub fn lmce_evaluate(evidence: LmceEvidence, policy: LmcePolicy) -> LmceDecision {
+    let b = evidence.baseline
+    let c = evidence.candidate
+    let reasons: Vec<str> = Vec.new<str>()
+    if evidence.source_revision != LMCACHE_SOURCE_REVISION {
+        reasons.push("unpinned_lmcache_source".clone())
+    }
+    if !b.measured || !c.measured {
+        reasons.push("paired_benchmark_not_measured".clone())
+    }
+    if !b.native_prefix_cache_enabled || !c.native_prefix_cache_enabled {
+        reasons.push("native_prefix_cache_baseline_required".clone())
+    }
+    if b.sample_count < policy.minimum_samples_per_arm || c.sample_count < policy.minimum_samples_per_arm {
+        reasons.push("insufficient_paired_samples".clone())
+    }
+    let ttft = lmce_gain_basis_points(b.median_ttft_micros, c.median_ttft_micros)
+    let gpu = lmce_gain_basis_points(b.gpu_prefill_millis, c.gpu_prefill_millis)
+    let cost = lmce_gain_basis_points(b.successful_task_cost_microusd, c.successful_task_cost_microusd)
+    if lmce_below(ttft, policy.minimum_ttft_gain_basis_points) {
+        reasons.push("ttft_gain_not_meaningful".clone())
+    }
+    if lmce_below(gpu, policy.minimum_gpu_prefill_gain_basis_points) {
+        reasons.push("gpu_prefill_gain_not_meaningful".clone())
+    }
+    if lmce_below(cost, policy.minimum_successful_task_cost_gain_basis_points) {
+        reasons.push("successful_task_cost_gain_not_meaningful".clone())
+    }
+    let regression = 0u64
+    if b.task_success_rate_basis_points > c.task_success_rate_basis_points {
+        regression = b.task_success_rate_basis_points - c.task_success_rate_basis_points
+    }
+    if regression > policy.maximum_task_success_regression_basis_points {
+        reasons.push("task_success_regression_exceeds_limit".clone())
+    }
+    if c.operational_complexity_score > policy.maximum_operational_complexity_score {
+        reasons.push("operational_complexity_exceeds_limit".clone())
+    }
+    let complexity_increase = 0u64
+    if c.operational_complexity_score > b.operational_complexity_score {
+        complexity_increase = c.operational_complexity_score - b.operational_complexity_score
+    }
+    if complexity_increase > policy.maximum_operational_complexity_increase {
+        reasons.push("operational_complexity_increase_exceeds_limit".clone())
+    }
+    let eligible = reasons.len() == 0
+    if eligible {
+        reasons.push("paired_benchmark_gate_passed".clone())
+        reasons.push("benchmark_only_no_live_promotion".clone())
+    }
+    LmceDecision {
+        eligible_benchmark_only: eligible,
+        eligible_live: false,
+        ttft_gain_basis_points: ttft,
+        gpu_prefill_gain_basis_points: gpu,
+        successful_task_cost_gain_basis_points: cost,
+        reasons: reasons,
+    }
+}
