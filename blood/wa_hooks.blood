@@ -1,10 +1,9 @@
 namespace switchboard
-
 // Hook script and nudge text builders (Rust client_shell_setup / client_integrations).
 
 pub fn wa_build_rtk_codex_nudge(rtk_path: str) -> str {
     let bin = rtk_path
-    "## Token-saving shell commands (Headroom RTK)\nRun shell commands through RTK to get compact, token-optimized output:\nprefix the command with `${bin}` (for example `${bin} git status`,\n`${bin} ls -la`, `${bin} cargo build`). RTK passes through anything it\ndoes not optimize, so it is safe to use as a prefix for any command."
+    "## Token-saving shell commands (Headroom RTK)\nRun shell commands through RTK to get compact, token-optimized output:\nprefix the command with `${bin} ` (for example `${bin} git status`,\n`${bin} ls -la`, `${bin} cargo build`). RTK passes through anything it\ndoes not optimize, so it is safe to use as a prefix for any command."
 }
 
 pub fn wa_build_markitdown_office_nudge(shim_path: str) -> str {

@@ -6,6 +6,12 @@ fn td(s: str) -> WeJVal {
     we_json_parse(s) ?? WeJVal.Null
 }
 
+fn brief(d: WeJVal, ev: Vec<WeJVal>, now: str, day: str, tz: str) -> WeJVal needs { std.sys.Clock } {
+
+    we_build_briefing(d, ev, now, day, tz)
+}
+
+
 fn astr(items: Vec<WeJVal>) -> str {
     we_jpretty(WeJVal.Arr(items.clone()))
 }
@@ -82,44 +88,50 @@ fn base_brief() -> WeJVal {
 }
 
 test "briefing_insufficient_data_when_empty" {
-    let b = we_build_briefing(base_brief(), Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    assert we_s_or(b.clone(), "completeness".clone(), "") == "insufficient_data"
-    let totals = match we_jfield(b.clone(), "totals".clone()) { .Some(t) => t, .None => WeJVal.Null }
-    assert we_u64(totals.clone(), "requests".clone()) == 0u64
-    assert we_u64(totals, "activeAgents".clone()) == 0u64
-    let cov = match we_jfield(b, "evidenceCoverage".clone()) { .Some(c) => c, .None => WeJVal.Null }
-    assert we_u64(cov, "unavailableMetrics".clone()) == 1u64
+    provide { std.sys.Clock.Live } {
+        let b = brief(base_brief(), Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        assert we_s_or(b.clone(), "completeness".clone(), "") == "insufficient_data"
+        let totals = match we_jfield(b.clone(), "totals".clone()) { .Some(t) => t, .None => WeJVal.Null }
+        assert we_u64(totals.clone(), "requests".clone()) == 0u64
+        assert we_u64(totals, "activeAgents".clone()) == 0u64
+        let cov = match we_jfield(b, "evidenceCoverage".clone()) { .Some(c) => c, .None => WeJVal.Null }
+        assert we_u64(cov, "unavailableMetrics".clone()) == 1u64
+    }
 }
 
 test "briefing_partial_and_complete_cost_metric" {
-    let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":10,\"estimatedOutputTokens\":2,\"outcome\":\"success\"}],\"attribution\":[],\"dailySavings\":[],\"tools\":[],\"insights\":[]}")
-    let b1 = we_build_briefing(d.clone(), Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    assert we_s_or(b1.clone(), "completeness".clone(), "") == "partial"
-    let d2 = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":10,\"estimatedOutputTokens\":2,\"outcome\":\"success\"}],\"attribution\":[],\"dailySavings\":[{\"date\":\"2026-12-31\",\"actualCostUsd\":0.25}],\"tools\":[],\"insights\":[]}")
-    let totals = match we_jfield(d2, "dailySavings".clone()) { .Some(WeJVal.Arr(xs)) => xs, _ => Vec.new<WeJVal>() }
-    let b = we_build_briefing(base_brief(), Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    let _ = totals
-    assert we_s_or(b, "completeness".clone(), "") == "insufficient_data"
+    provide { std.sys.Clock.Live } {
+        let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":10,\"estimatedOutputTokens\":2,\"outcome\":\"success\"}],\"attribution\":[],\"dailySavings\":[],\"tools\":[],\"insights\":[]}")
+        let b1 = brief(d.clone(), Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        assert we_s_or(b1.clone(), "completeness".clone(), "") == "partial"
+        let d2 = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":10,\"estimatedOutputTokens\":2,\"outcome\":\"success\"}],\"attribution\":[],\"dailySavings\":[{\"date\":\"2026-12-31\",\"actualCostUsd\":0.25}],\"tools\":[],\"insights\":[]}")
+        let totals = match we_jfield(d2, "dailySavings".clone()) { .Some(WeJVal.Arr(xs)) => xs, _ => Vec.new<WeJVal>() }
+        let b = brief(base_brief(), Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        let _ = totals
+        assert we_s_or(b, "completeness".clone(), "") == "insufficient_data"
+    }
 }
 
 test "briefing_repeated_failures_and_degraded_tool_recommendations" {
-    let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"A\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":50000,\"outcome\":\"error\"},{\"id\":\"u2\",\"timestamp\":\"2026-12-31T09:10:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":10,\"outcome\":\"error\"}],\"attribution\":[],\"dailySavings\":[],\"tools\":[{\"id\":\"t1\",\"name\":\"RTK\",\"enabled\":true,\"status\":\"degraded\"},{\"id\":\"t2\",\"name\":\"Off\",\"enabled\":false,\"status\":\"degraded\"}],\"insights\":[{\"id\":\"i1\",\"severity\":\"info\",\"title\":\"Info\",\"recommendation\":\"r\",\"evidence\":\"e\"},{\"id\":\"i2\",\"severity\":\"critical\",\"title\":\"Crit\",\"recommendation\":\"fix\",\"evidence\":\"ev\"}]}")
-    let b = we_build_briefing(d, Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    let recs = we_str_or_arr(b.clone(), "recommendations".clone())
-    assert recs.len() == 3u64
-    assert rec_ids(recs.clone()) == "repeated-route-failure,runtime-degraded,low-savings-high-volume"
-    let attn = we_str_or_arr(b.clone(), "attentionItems".clone())
-    assert attn.len() == 3u64
-    assert we_s_or(attn[0].clone(), "id".clone(), "") == "i2"
-    assert we_s_or(attn[0].clone(), "severity".clone(), "") == "critical"
-    assert we_s_or(attn[0].clone(), "detail".clone(), "") == "fix"
-    assert we_s_or(attn[1].clone(), "id".clone(), "") == "repeated-route-failure"
-    assert we_s_or(attn[2].clone(), "id".clone(), "") == "runtime-degraded:t1"
-    let agents = we_str_or_arr(b.clone(), "agents".clone())
-    assert agents.len() == 1u64
-    assert we_s_or(agents[0].clone(), "id".clone(), "") == "A"
-    assert we_u64(agents[0].clone(), "requests".clone()) == 2u64
-    assert we_u64(agents[0].clone(), "failures".clone()) == 2u64
+    provide { std.sys.Clock.Live } {
+        let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"A\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":50000,\"outcome\":\"error\"},{\"id\":\"u2\",\"timestamp\":\"2026-12-31T09:10:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":10,\"outcome\":\"error\"}],\"attribution\":[],\"dailySavings\":[],\"tools\":[{\"id\":\"t1\",\"name\":\"RTK\",\"enabled\":true,\"status\":\"degraded\"},{\"id\":\"t2\",\"name\":\"Off\",\"enabled\":false,\"status\":\"degraded\"}],\"insights\":[{\"id\":\"i1\",\"severity\":\"info\",\"title\":\"Info\",\"recommendation\":\"r\",\"evidence\":\"e\"},{\"id\":\"i2\",\"severity\":\"critical\",\"title\":\"Crit\",\"recommendation\":\"fix\",\"evidence\":\"ev\"}]}")
+        let b = brief(d, Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        let recs = we_str_or_arr(b.clone(), "recommendations".clone())
+        assert recs.len() == 3u64
+        assert rec_ids(recs.clone()) == "repeated-route-failure,runtime-degraded,low-savings-high-volume"
+        let attn = we_str_or_arr(b.clone(), "attentionItems".clone())
+        assert attn.len() == 3u64
+        assert we_s_or(attn[0].clone(), "id".clone(), "") == "i2"
+        assert we_s_or(attn[0].clone(), "severity".clone(), "") == "critical"
+        assert we_s_or(attn[0].clone(), "detail".clone(), "") == "fix"
+        assert we_s_or(attn[1].clone(), "id".clone(), "") == "repeated-route-failure"
+        assert we_s_or(attn[2].clone(), "id".clone(), "") == "runtime-degraded:t1"
+        let agents = we_str_or_arr(b.clone(), "agents".clone())
+        assert agents.len() == 1u64
+        assert we_s_or(agents[0].clone(), "id".clone(), "") == "A"
+        assert we_u64(agents[0].clone(), "requests".clone()) == 2u64
+        assert we_u64(agents[0].clone(), "failures".clone()) == 2u64
+    }
 }
 
 fn we_str_or_arr(v: WeJVal, key: str) -> Vec<WeJVal> {
@@ -130,55 +142,61 @@ fn we_str_or_arr(v: WeJVal, key: str) -> Vec<WeJVal> {
 }
 
 test "briefing_low_savings_boundary" {
-    let base = "{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":50000,\"outcome\":\"success\"}],\"dailySavings\":[],\"tools\":[],\"insights\":[],\"attribution\":[ATTR]}"
-    let a4999 = "\"{\\\"id\\\":\\\"x\\\",\\\"observedAt\\\":\\\"2026-12-31T09:00:00Z\\\",\\\"source\\\":\\\"rtk\\\",\\\"confidence\\\":\\\"measured\\\",\\\"deltaTokensSaved\\\":4999}\""
-    let d = td("${base}".replace("ATTR".clone(), a4999.clone()))
-    let b = we_build_briefing(d, Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    // attribution passed separately in build_briefing, fixture field unused
-    let recs = we_str_or_arr(b, "recommendations".clone())
-    assert recs.len() == 1u64
-    let att = td("{\"id\":\"x\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":4999,\"deltaUsd\":0.1}")
-    let d2 = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":50000,\"outcome\":\"success\"}],\"dailySavings\":[],\"tools\":[],\"insights\":[]}")
-    let ev1: Vec<WeJVal> = Vec.new<WeJVal>()
-    ev1.push(att)
-    let b1 = we_build_briefing(d2.clone(), ev1, "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    assert we_str_or_arr(b1.clone(), "recommendations".clone()).len() == 1u64
-    let att2 = td("{\"id\":\"x\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":5000,\"deltaUsd\":0.1}")
-    let ev2: Vec<WeJVal> = Vec.new<WeJVal>()
-    ev2.push(att2)
-    let b2 = we_build_briefing(d2, ev2, "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    assert we_str_or_arr(b2, "recommendations".clone()).len() == 0u64
+    provide { std.sys.Clock.Live } {
+        let base = "{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":50000,\"outcome\":\"success\"}],\"dailySavings\":[],\"tools\":[],\"insights\":[],\"attribution\":[ATTR]}"
+        let a4999 = "\"{\\\"id\\\":\\\"x\\\",\\\"observedAt\\\":\\\"2026-12-31T09:00:00Z\\\",\\\"source\\\":\\\"rtk\\\",\\\"confidence\\\":\\\"measured\\\",\\\"deltaTokensSaved\\\":4999}\""
+        let d = td("${base}".replace("ATTR".clone(), a4999.clone()))
+        let b = brief(d, Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        // attribution passed separately in build_briefing, fixture field unused
+        let recs = we_str_or_arr(b, "recommendations".clone())
+        assert recs.len() == 1u64
+        let att = td("{\"id\":\"x\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":4999,\"deltaUsd\":0.1}")
+        let d2 = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":50000,\"outcome\":\"success\"}],\"dailySavings\":[],\"tools\":[],\"insights\":[]}")
+        let ev1: Vec<WeJVal> = Vec.new<WeJVal>()
+        ev1.push(att)
+        let b1 = brief(d2.clone(), ev1, "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        assert we_str_or_arr(b1.clone(), "recommendations".clone()).len() == 1u64
+        let att2 = td("{\"id\":\"x\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":5000,\"deltaUsd\":0.1}")
+        let ev2: Vec<WeJVal> = Vec.new<WeJVal>()
+        ev2.push(att2)
+        let b2 = brief(d2, ev2, "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        assert we_str_or_arr(b2, "recommendations".clone()).len() == 0u64
+    }
 }
 
 test "briefing_dedupe_attribution_and_repo_avoided" {
-    let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[],\"dailySavings\":[],\"tools\":[],\"insights\":[]}")
-    let a1 = td("{\"id\":\"same\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":10,\"deltaUsd\":0.1}")
-    let a2 = td("{\"id\":\"same\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":10,\"deltaUsd\":0.1}")
-    let a3 = td("{\"id\":\"repo\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"repo_intelligence\",\"confidence\":\"estimated\",\"deltaTokensSaved\":30,\"deltaUsd\":0.0}")
-    let ev: Vec<WeJVal> = Vec.new<WeJVal>()
-    ev.push(a1); ev.push(a2); ev.push(a3)
-    let b = we_build_briefing(d, ev, "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    let totals = match we_jfield(b.clone(), "totals".clone()) { .Some(t) => t, .None => WeJVal.Null }
-    let saved = match we_jfield(totals.clone(), "savedTokens".clone()) { .Some(m) => m, .None => WeJVal.Null }
-    let avoided = match we_jfield(totals.clone(), "avoidedTokens".clone()) { .Some(m) => m, .None => WeJVal.Null }
-    assert we_opt_f(saved, "value".clone()) == Option<f64>.Some(10.0)
-    assert we_opt_f(avoided, "value".clone()) == Option<f64>.Some(30.0)
-    let cov = match we_jfield(b, "evidenceCoverage".clone()) { .Some(c) => c, .None => WeJVal.Null }
-    assert we_u64(cov.clone(), "measuredSources".clone()) == 1u64
-    assert we_u64(cov.clone(), "estimatedSources".clone()) == 1u64
-    assert we_u64(cov.clone(), "inferredSources".clone()) == 0u64
+    provide { std.sys.Clock.Live } {
+        let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[],\"dailySavings\":[],\"tools\":[],\"insights\":[]}")
+        let a1 = td("{\"id\":\"same\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":10,\"deltaUsd\":0.1}")
+        let a2 = td("{\"id\":\"same\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"rtk\",\"confidence\":\"measured\",\"deltaTokensSaved\":10,\"deltaUsd\":0.1}")
+        let a3 = td("{\"id\":\"repo\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"source\":\"repo_intelligence\",\"confidence\":\"estimated\",\"deltaTokensSaved\":30,\"deltaUsd\":0.0}")
+        let ev: Vec<WeJVal> = Vec.new<WeJVal>()
+        ev.push(a1); ev.push(a2); ev.push(a3)
+        let b = brief(d, ev, "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        let totals = match we_jfield(b.clone(), "totals".clone()) { .Some(t) => t, .None => WeJVal.Null }
+        let saved = match we_jfield(totals.clone(), "savedTokens".clone()) { .Some(m) => m, .None => WeJVal.Null }
+        let avoided = match we_jfield(totals.clone(), "avoidedTokens".clone()) { .Some(m) => m, .None => WeJVal.Null }
+        assert we_opt_f(saved, "value".clone()) == Option<f64>.Some(10.0)
+        assert we_opt_f(avoided, "value".clone()) == Option<f64>.Some(30.0)
+        let cov = match we_jfield(b, "evidenceCoverage".clone()) { .Some(c) => c, .None => WeJVal.Null }
+        assert we_u64(cov.clone(), "measuredSources".clone()) == 1u64
+        assert we_u64(cov.clone(), "estimatedSources".clone()) == 1u64
+        assert we_u64(cov.clone(), "inferredSources".clone()) == 0u64
+    }
 }
 
 test "briefing_export_markdown_content_free_and_markers" {
-    let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":100,\"estimatedOutputTokens\":20,\"outcome\":\"error\"},{\"id\":\"u2\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":100,\"estimatedOutputTokens\":20,\"outcome\":\"error\"}],\"dailySavings\":[{\"date\":\"2026-12-31\",\"actualCostUsd\":0.5}],\"tools\":[],\"insights\":[]}")
-    let b = we_build_briefing(d, Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
-    let md = we_export_markdown(b)
-    assert md.contains("# Daily AI Usage Briefing — 2026-12-31".clone())
-    assert md.contains("Requests: 2 · Active agents: 1".clone())
-    assert md.contains("Input tokens: 200".clone())
-    assert md.contains("Estimated cost: $0.5000".clone())
-    assert md.contains("## Recommended next steps".clone())
-    assert md.contains("- Open Doctor: 2 requests failed today.".clone())
+    provide { std.sys.Clock.Live } {
+        let d = td("{\"now\":\"2026-12-31T10:00:00Z\",\"dayKey\":\"2026-12-31\",\"timezone\":\"UTC\",\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":100,\"estimatedOutputTokens\":20,\"outcome\":\"error\"},{\"id\":\"u2\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"client\":\"a\",\"upstreamTarget\":\"p\",\"estimatedInputTokens\":100,\"estimatedOutputTokens\":20,\"outcome\":\"error\"}],\"dailySavings\":[{\"date\":\"2026-12-31\",\"actualCostUsd\":0.5}],\"tools\":[],\"insights\":[]}")
+        let b = brief(d, Vec.new<WeJVal>(), "2026-12-31T10:00:00Z".clone(), "2026-12-31".clone(), "UTC".clone())
+        let md = we_export_markdown(b)
+        assert md.contains("# Daily AI Usage Briefing — 2026-12-31".clone())
+        assert md.contains("Requests: 2 · Active agents: 1".clone())
+        assert md.contains("Input tokens: 200".clone())
+        assert md.contains("Estimated cost: $0.5000".clone())
+        assert md.contains("## Recommended next steps".clone())
+        assert md.contains("- Open Doctor: 2 requests failed today.".clone())
+    }
 }
 
 // ---------- analytics_store pure ----------
@@ -704,4 +722,561 @@ test "activity_tile_thresholds_and_rotation" {
     let _ = we_af_observe_transformation(mut af, e5, "2026-12-31T09:20:00Z".clone(), "2026-12-31T09:20:00Z".clone())
     let t5 = snap_field(af, "transformation".clone())
     assert we_s_or(t5, "requestId".clone(), "") == "r5"
+}
+
+// ---------- local time keys ----------
+
+fn test_root(name: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp".clone()
+    "${base}/${name}"
+}
+
+fn jget(v: WeJVal, key: str) -> WeJVal {
+    match we_jfield(v, key) { .Some(x) => x, .None => WeJVal.Null }
+}
+
+fn we_t_jstr(v: WeJVal) -> str {
+    match v { .Str(x) => x.clone(), _ => "".clone() }
+}
+
+test "local_offset_pure_day_hour_keys" {
+    let epoch = we_ts_secs("2026-03-01T23:30:00Z".clone())
+    assert we_day_key_at_offset(epoch, 0i64) == "2026-03-01"
+    assert we_day_key_at_offset(epoch, 19800i64) == "2026-03-02"
+    assert we_hour_key_at_offset(epoch, 19800i64) == "2026-03-02T05:00"
+    assert we_day_key_at_offset(epoch, 0i64 - 18000i64) == "2026-03-01"
+    assert we_hour_key_at_offset(epoch, 0i64 - 18000i64) == "2026-03-01T18:00"
+    let early = we_ts_secs("2026-01-01T00:00:00Z".clone())
+    assert we_day_key_at_offset(early, 0i64 - 18000i64) == "2025-12-31"
+    assert we_day_key_at_offset(early, 19800i64) == "2026-01-01"
+}
+
+test "local_offset_label_format" {
+    assert we_offset_label(0i64) == "+00:00"
+    assert we_offset_label(19800i64) == "+05:30"
+    assert we_offset_label(0i64 - 18000i64) == "-05:00"
+    assert we_offset_label(0i64 - 12600i64) == "-03:30"
+    assert we_offset_label(20700i64) == "+05:45"
+}
+
+test "ts_secs_parses_numeric_offsets" {
+    let z = we_ts_secs("2026-03-01T23:30:00Z".clone())
+    assert z == we_ts_secs("2026-03-02T05:00:00+05:30".clone())
+    assert z == we_ts_secs("2026-03-01T18:30:00-05:00".clone())
+    assert z == we_ts_secs("2026-03-02T05:00:00.000+05:30".clone())
+    assert we_ts_day_key("2026-03-02T05:00:00+05:30".clone()) == "2026-03-01"
+    assert we_ts_day_key("2026-03-01T23:30:00Z".clone()) == "2026-03-01"
+    assert we_ts_day_key("2025-12-31T20:00:00-05:00".clone()) == "2026-01-01"
+}
+
+test "local_keys_cli_op_matches_clock_helpers" {
+    provide { std.sys.Host } {
+        let doc = td("{\"op\":\"local_keys\",\"now\":\"2026-03-01T23:30:00Z\",\"timestamps\":[\"2026-03-01T23:30:00Z\",\"2026-03-01T18:30:00-05:00\",\"2026-01-01T00:00:00+05:30\"]}")
+        let out = we_state_op_json(doc)
+        let now_ts = "2026-03-01T23:30:00Z".clone()
+        assert we_s_or(out.clone(), "dayKey".clone(), "") == we_local_day_key_now(we_ts_secs(now_ts.clone()))
+        assert we_s_or(out.clone(), "hourKey".clone(), "") == we_local_hour_key_now(we_ts_secs(now_ts.clone()))
+        assert we_s_or(out.clone(), "timezone".clone(), "") == we_ts_local_timezone_label(now_ts.clone())
+        let days = we_str_or_arr(out.clone(), "timestampDayKeys".clone())
+        let hours = we_str_or_arr(out, "timestampHourKeys".clone())
+        assert days.len() == 3u64
+        assert hours.len() == 3u64
+        assert we_jpretty(days[0].clone()) == we_jpretty(WeJVal.Str(we_ts_local_day_key("2026-03-01T23:30:00Z".clone())))
+        assert we_ts_local_day_key("2026-03-01T23:30:00Z".clone()) == we_ts_local_day_key("2026-03-01T18:30:00-05:00".clone())
+    }
+}
+
+test "local_day_key_now_offset_consistency" {
+    provide { std.sys.Host } {
+        let ts = "2026-07-01T12:00:00Z".clone()
+        assert we_ts_local_day_key(ts.clone()) == we_local_day_key_now(we_ts_secs(ts.clone()))
+        assert we_ts_local_hour_key(ts.clone()) == we_local_hour_key_now(we_ts_secs(ts))
+    }
+}
+
+// ---------- dashboard shaping ----------
+
+test "dashboard_empty_defaults" {
+    provide { std.sys.Host } {
+        let out = we_state_op_json(td("{}"))
+        assert we_s_or(out.clone(), "appVersion".clone(), "") == "0.0.0"
+        assert we_s_or(out.clone(), "launchExperience".clone(), "") == "dashboard"
+        assert we_b(out.clone(), "bootstrapComplete".clone(), true) == false
+        assert we_b(out.clone(), "pythonRuntimeInstalled".clone(), true) == false
+        assert we_u64(out.clone(), "lifetimeRequests".clone()) == 0u64
+        assert we_u64(out.clone(), "requiredTermsVersion".clone()) == 2u64
+        assert we_u64(out.clone(), "acceptedTermsVersion".clone()) == 0u64
+        assert we_s_or(out.clone(), "termsUrl".clone(), "x") == ""
+        assert we_b(out.clone(), "savingsHistoryLoaded".clone(), true) == false
+        assert we_jpretty(jget(out.clone(), "outputReduction".clone())).contains("null".clone())
+        let ins = we_arr(out, "insights".clone())
+        assert ins.len() == 4u64
+        assert item_ids(ins) == "savings-0,workflow-cadence,runtime-missing,clients-missing"
+    }
+}
+
+test "dashboard_insights_with_python_and_clients" {
+    provide { std.sys.Host } {
+        let doc = td("{\"pythonRuntimeInstalled\":true,\"clients\":[{\"id\":\"c1\",\"name\":\"C\",\"installed\":true,\"configured\":true,\"health\":\"healthy\",\"notes\":[]}]}")
+        let out = we_state_op_json(doc)
+        let ins = we_arr(out.clone(), "insights".clone())
+        assert ins.len() == 2u64
+        assert item_ids(ins) == "savings-0,workflow-cadence"
+        assert we_u64(jget(out, "lifetimeRequests".clone()), "x".clone()) == 0u64
+    }
+}
+
+test "dashboard_stats_session_and_output_reduction" {
+    provide { std.sys.Host } {
+        let doc = td("{\"now\":\"2026-12-31T10:00:00Z\",\"pythonRuntimeInstalled\":true,\"clients\":[{\"id\":\"c1\",\"installed\":true}],\"tracker\":{\"sessionRequests\":4,\"sessionEstimatedSavingsUsd\":1.5,\"sessionEstimatedTokensSaved\":1500,\"sessionSavingsPct\":12.5,\"lifetimeRequests\":10,\"lifetimeEstimatedSavingsUsd\":2.5,\"lifetimeEstimatedTokensSaved\":2500},\"stats\":{\"sessionRequests\":7,\"sessionEstimatedSavingsUsd\":3.25,\"sessionEstimatedTokensSaved\":3250,\"sessionSavingsPct\":20.0,\"outputReduction\":{\"method\":\"measured\",\"reductionPercent\":11.5,\"ciLowPercent\":9.0,\"ciHighPercent\":14.0,\"requests\":4}}}")
+        let out = we_state_op_json(doc)
+        assert we_u64(out.clone(), "sessionRequests".clone()) == 7u64
+        assert we_f(out.clone(), "sessionEstimatedSavingsUsd".clone()) == 3.25
+        assert we_u64(out.clone(), "sessionEstimatedTokensSaved".clone()) == 3250u64
+        assert we_f(out.clone(), "sessionSavingsPct".clone()) == 20.0
+        assert we_u64(out.clone(), "lifetimeRequests".clone()) == 10u64
+        let orv = jget(out, "outputReduction".clone())
+        assert we_s_or(orv.clone(), "method".clone(), "") == "measured"
+        assert we_f(orv.clone(), "reductionPercent".clone()) == 11.5
+        assert we_f(orv.clone(), "ciLowPercent".clone()) == 9.0
+        assert we_f(orv.clone(), "ciHighPercent".clone()) == 14.0
+        assert we_u64(orv, "requests".clone()) == 4u64
+    }
+}
+
+test "dashboard_stats_output_reduction_null" {
+    provide { std.sys.Host } {
+        let doc = td("{\"pythonRuntimeInstalled\":true,\"clients\":[{\"installed\":true}],\"stats\":{\"outputReduction\":null}}")
+        let out = we_state_op_json(doc)
+        assert we_jpretty(jget(out.clone(), "outputReduction".clone())) == "null"
+        assert we_u64(out, "sessionRequests".clone()) == 0u64
+    }
+}
+
+test "dashboard_tracker_snapshot_baseline" {
+    provide { std.sys.Host } {
+        let doc = td("{\"pythonRuntimeInstalled\":true,\"clients\":[{\"installed\":true}],\"tracker\":{\"sessionRequests\":10,\"sessionEstimatedSavingsUsd\":4.0,\"sessionEstimatedTokensSaved\":4000,\"sessionSavingsPct\":50.0,\"baseline\":{\"sessionRequests\":3,\"sessionEstimatedSavingsUsd\":1.25,\"sessionEstimatedTokensSaved\":1000,\"sessionTotalTokensSent\":2000},\"lastObservationTotalTokensSent\":10000}}")
+        let out = we_state_op_json(doc)
+        assert we_u64(out.clone(), "sessionRequests".clone()) == 7u64
+        assert we_f(out.clone(), "sessionEstimatedSavingsUsd".clone()) == 2.75
+        assert we_u64(out.clone(), "sessionEstimatedTokensSaved".clone()) == 3000u64
+        // 3000 / (3000 + 8000) * 100
+        assert we_fixed(we_f(out, "sessionSavingsPct".clone()), 4u64) == "27.2727"
+    }
+}
+
+test "dashboard_history_merge_daily_pre_post_cutoff" {
+    provide { std.sys.Host } {
+        let doc = td("{\"pythonRuntimeInstalled\":true,\"clients\":[{\"installed\":true}],\"cutoffDate\":\"2026-12-20\",\"tracker\":{\"dailySavings\":[{\"date\":\"2026-12-31\",\"estimatedSavingsUsd\":0.2,\"estimatedTokensSaved\":200,\"actualCostUsd\":0.0,\"totalTokensSent\":10},{\"date\":\"2026-12-01\",\"estimatedSavingsUsd\":0.9,\"estimatedTokensSaved\":900,\"actualCostUsd\":0.1,\"totalTokensSent\":2000}]},\"history\":{\"daily\":[{\"timestamp\":\"2026-12-28T10:00:00Z\",\"tokensSaved\":100,\"compressionSavingsUsdDelta\":0.1,\"totalInputTokensDelta\":500,\"totalInputCostUsdDelta\":0.05},{\"timestamp\":\"2026-12-31T10:00:00Z\",\"tokensSaved\":700,\"compressionSavingsUsdDelta\":0.7,\"totalInputTokensDelta\":3000,\"totalInputCostUsdDelta\":0.35}]}}")
+        let out = we_state_op_json(doc)
+        let daily = we_arr(out.clone(), "dailySavings".clone())
+        assert daily.len() == 3u64
+        assert we_s_or(daily[0].clone(), "date".clone(), "") == "2026-12-01"
+        assert we_f(daily[0].clone(), "estimatedSavingsUsd".clone()) == 0.9
+        assert we_s_or(daily[1].clone(), "date".clone(), "") == "2026-12-28"
+        assert we_u64(daily[1].clone(), "estimatedTokensSaved".clone()) == 100u64
+        assert we_s_or(daily[2].clone(), "date".clone(), "") == "2026-12-31"
+        assert we_f(daily[2].clone(), "estimatedSavingsUsd".clone()) == 0.7
+        assert we_u64(daily[2].clone(), "totalTokensSent".clone()) == 3000u64
+        assert we_b(out, "savingsHistoryLoaded".clone(), false) == true
+    }
+}
+
+test "dashboard_history_hourly_by_provider" {
+    provide { std.sys.Host } {
+        let doc = td("{\"pythonRuntimeInstalled\":true,\"clients\":[{\"installed\":true}],\"cutoffDate\":\"2026-12-20\",\"history\":{\"lifetimeEstimatedSavingsUsd\":9.75,\"lifetimeEstimatedTokensSaved\":9750,\"hourly\":[{\"timestamp\":\"2026-12-31T10:00:00Z\",\"tokensSaved\":700,\"compressionSavingsUsdDelta\":0.7,\"totalInputTokensDelta\":3000,\"totalInputCostUsdDelta\":0.35,\"byProvider\":[{\"provider\":\"anthropic\",\"tokensSaved\":500,\"compressionSavingsUsdDelta\":0.5,\"totalInputTokensDelta\":2000,\"totalInputCostUsdDelta\":0.2},{\"provider\":\"openai\",\"tokensSaved\":200,\"compressionSavingsUsdDelta\":0.2,\"totalInputTokensDelta\":1000,\"totalInputCostUsdDelta\":0.15}]}]}}")
+        let out = we_state_op_json(doc)
+        let hourly = we_arr(out.clone(), "hourlySavings".clone())
+        assert hourly.len() == 1u64
+        let bp = we_arr(hourly[0].clone(), "byProvider".clone())
+        assert bp.len() == 2u64
+        assert we_s_or(bp[0].clone(), "provider".clone(), "") == "anthropic"
+        assert we_u64(bp[0].clone(), "estimatedTokensSaved".clone()) == 500u64
+        assert we_s_or(bp[1].clone(), "provider".clone(), "") == "openai"
+        assert we_f(out.clone(), "lifetimeEstimatedSavingsUsd".clone()) == 9.75
+        assert we_u64(out.clone(), "lifetimeEstimatedTokensSaved".clone()) == 9750u64
+    }
+}
+
+test "dashboard_launch_experience_aliases" {
+    provide { std.sys.Host } {
+        let a = we_state_op_json(td("{\"pythonRuntimeInstalled\":true,\"clients\":[{\"installed\":true}],\"launchProfile\":{\"launchExperience\":\"resumed\",\"acceptedTermsVersion\":3}}"))
+        assert we_s_or(a.clone(), "launchExperience".clone(), "") == "resume"
+        assert we_u64(a, "acceptedTermsVersion".clone()) == 3u64
+        let b = we_state_op_json(td("{\"launchProfile\":{\"launchExperience\":\"first_run\"}}"))
+        assert we_s_or(b, "launchExperience".clone(), "") == "first_run"
+        let c = we_state_op_json(td("{\"launchProfile\":{\"launchExperience\":\"bogus\"}}"))
+        assert we_s_or(c, "launchExperience".clone(), "") == "dashboard"
+    }
+}
+
+test "dashboard_canon_tool_client_usage_defaults" {
+    provide { std.sys.Host } {
+        let doc = td("{\"pythonRuntimeInstalled\":true,\"tools\":[{\"id\":\"t1\",\"name\":\"T\"}],\"clients\":[{\"id\":\"c1\",\"installed\":true}],\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"outcome\":\"error\"}]}")
+        let out = we_state_op_json(doc)
+        let tools = we_arr(out.clone(), "tools".clone())
+        assert tools.len() == 1u64
+        assert we_s_or(tools[0].clone(), "status".clone(), "") == "not_installed"
+        assert we_s_or(tools[0].clone(), "description".clone(), "x") == ""
+        assert we_jpretty(jget(tools[0].clone(), "checksum".clone())).contains("null".clone())
+        let clients = we_arr(out.clone(), "clients".clone())
+        assert we_s_or(clients[0].clone(), "health".clone(), "") == "not_detected"
+        let usage = we_arr(out, "recentUsage".clone())
+        assert usage.len() == 1u64
+        assert we_s_or(usage[0].clone(), "outcome".clone(), "") == "error"
+        assert we_arr(usage[0].clone(), "stages".clone()).len() == 0u64
+    }
+}
+
+// ---------- weekly totals / milestones ----------
+
+test "weekly_totals_op_boundaries_and_active_days" {
+    provide { std.sys.Clock.Live } {
+        let doc = td("{\"op\":\"weekly_totals\",\"start\":\"2026-04-20\",\"end\":\"2026-04-26\",\"daily\":[{\"date\":\"2026-04-19\",\"estimatedTokensSaved\":100,\"estimatedSavingsUsd\":1.0},{\"date\":\"2026-04-20\",\"estimatedTokensSaved\":500,\"estimatedSavingsUsd\":0.5},{\"date\":\"2026-04-22\",\"estimatedTokensSaved\":0,\"estimatedSavingsUsd\":0.0},{\"date\":\"2026-04-26\",\"estimatedTokensSaved\":250,\"estimatedSavingsUsd\":0.25},{\"date\":\"2026-04-27\",\"estimatedTokensSaved\":999,\"estimatedSavingsUsd\":9.0}]}")
+        let out = we_state_op_json(doc)
+        assert we_u64(out.clone(), "totalTokensSaved".clone()) == 750u64
+        assert we_f(out.clone(), "totalSavingsUsd".clone()) == 0.75
+        assert we_u64(out, "activeDays".clone()) == 2u64
+    }
+}
+
+test "weekly_totals_op_sorted_and_empty" {
+    provide { std.sys.Clock.Live } {
+        let doc = td("{\"op\":\"weekly_totals\",\"start\":\"2026-04-20\",\"end\":\"2026-04-26\",\"daily\":[{\"date\":\"2026-04-26\",\"estimatedTokensSaved\":250,\"estimatedSavingsUsd\":0.25},{\"date\":\"2026-04-20\",\"estimatedTokensSaved\":500,\"estimatedSavingsUsd\":0.5}]}")
+        let out = we_state_op_json(doc)
+        assert we_u64(out.clone(), "totalTokensSaved".clone()) == 750u64
+        assert we_u64(out, "activeDays".clone()) == 2u64
+        let empty = we_state_op_json(td("{\"op\":\"weekly_totals\",\"start\":\"2026-04-20\",\"end\":\"2026-04-26\",\"daily\":[]}"))
+        assert we_u64(empty.clone(), "totalTokensSaved".clone()) == 0u64
+        assert we_u64(empty, "activeDays".clone()) == 0u64
+    }
+}
+
+test "milestones_usd_crossing_rules" {
+    provide { std.sys.Clock.Live } {
+        let a = we_state_op_json(td("{\"op\":\"milestones_usd\",\"previous\":0,\"current\":9.99}"))
+        assert arr_len(a) == 0u64
+        let b = we_state_op_json(td("{\"op\":\"milestones_usd\",\"previous\":9.99,\"current\":10.0}"))
+        assert we_jpretty(b) == "[\n  10\n]"
+        let c = we_state_op_json(td("{\"op\":\"milestones_usd\",\"previous\":0,\"current\":250.5}"))
+        assert we_jpretty(c) == "[\n  10,\n  50,\n  100,\n  200\n]"
+        let d = we_state_op_json(td("{\"op\":\"milestones_usd\",\"previous\":100.5,\"current\":99.0}"))
+        assert arr_len(d) == 0u64
+        let e = we_state_op_json(td("{\"op\":\"milestones_usd\",\"previous\":250.9,\"current\":300.0}"))
+        assert we_jpretty(e) == "[\n  300\n]"
+    }
+}
+
+test "milestones_tokens_crossing_rules" {
+    provide { std.sys.Clock.Live } {
+        let a = we_state_op_json(td("{\"op\":\"milestones_tokens\",\"previous\":0,\"current\":100000}"))
+        assert we_jpretty(a) == "[\n  100000\n]"
+        let b = we_state_op_json(td("{\"op\":\"milestones_tokens\",\"previous\":99999,\"current\":1000000}"))
+        assert we_jpretty(b) == "[\n  100000,\n  1000000\n]"
+        let c = we_state_op_json(td("{\"op\":\"milestones_tokens\",\"previous\":0,\"current\":25000000}"))
+        assert we_jpretty(c) == "[\n  100000,\n  1000000,\n  5000000,\n  10000000,\n  20000000\n]"
+        let d = we_state_op_json(td("{\"op\":\"milestones_tokens\",\"previous\":5000000,\"current\":5000000}"))
+        assert arr_len(d) == 0u64
+    }
+}
+
+test "most_recent_monday_op" {
+    provide { std.sys.Clock.Live } {
+        let a = we_state_op_json(td("{\"op\":\"monday\",\"day\":\"2026-04-27\"}"))
+        assert we_jpretty(a) == "\"2026-04-27\""
+        let b = we_state_op_json(td("{\"op\":\"monday\",\"day\":\"2026-04-26\"}"))
+        assert we_jpretty(b) == "\"2026-04-20\""
+        let c = we_state_op_json(td("{\"op\":\"monday\",\"day\":\"2026-01-01\"}"))
+        assert we_jpretty(c) == "\"2025-12-29\""
+        let d = we_state_op_json(td("{\"op\":\"monday\",\"day\":\"2024-02-29\"}"))
+        assert we_jpretty(d) == "\"2024-02-26\""
+    }
+}
+
+test "merge_daily_and_hourly_ops" {
+    provide { std.sys.Clock.Live } {
+        let d = we_state_op_json(td("{\"op\":\"merge_daily\",\"cutoffDate\":\"2026-12-20\",\"tracker\":[{\"date\":\"2026-12-01\",\"estimatedTokensSaved\":1},{\"date\":\"2026-12-31\",\"estimatedTokensSaved\":2}],\"history\":[{\"date\":\"2026-12-31\",\"estimatedTokensSaved\":3},{\"date\":\"2026-12-28\",\"estimatedTokensSaved\":4}]}"))
+        let items = we_arr_val(d)
+        assert items.len() == 3u64
+        assert we_s_or(items[0].clone(), "date".clone(), "") == "2026-12-01"
+        assert we_s_or(items[1].clone(), "date".clone(), "") == "2026-12-28"
+        assert we_u64(items[2].clone(), "estimatedTokensSaved".clone()) == 3u64
+        let h = we_state_op_json(td("{\"op\":\"merge_hourly\",\"cutoffHour\":\"2026-12-20T00:00\",\"tracker\":[{\"hour\":\"2026-12-01T10:00\",\"estimatedTokensSaved\":1}],\"history\":[{\"hour\":\"2026-12-31T10:00\",\"estimatedTokensSaved\":3}]}"))
+        let hitems = we_arr_val(h)
+        assert hitems.len() == 2u64
+        assert we_s_or(hitems[0].clone(), "hour".clone(), "") == "2026-12-01T10:00"
+        assert we_s_or(hitems[1].clone(), "hour".clone(), "") == "2026-12-31T10:00"
+    }
+}
+
+// ---------- analytics_store filesystem I/O ----------
+
+fn simple_briefing(day: str) -> WeJVal {
+    td("{\"schemaVersion\":1,\"dayKey\":\"${day}\",\"timezone\":\"UTC\",\"generatedAt\":\"2026-07-11T00:00:00Z\",\"completeness\":\"insufficient_data\",\"totals\":{\"requests\":0,\"activeAgents\":0,\"inputTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"outputTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"savedTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"avoidedTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"estimatedCostUsd\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"estimatedSavingsUsd\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"}},\"agents\":[],\"providers\":[],\"attentionItems\":[],\"recommendations\":[],\"evidenceCoverage\":{\"measuredSources\":0,\"estimatedSources\":0,\"inferredSources\":0,\"unavailableMetrics\":8,\"notes\":[]}}")
+}
+
+fn simple_event(eid: str, occurred: str) -> WeJVal {
+    td("{\"schemaVersion\":1,\"id\":\"${eid}\",\"occurredAt\":\"${occurred}\",\"kind\":\"usage\",\"label\":\"Agent request\",\"confidence\":\"estimated\",\"inputTokens\":1,\"outputTokens\":0,\"savedTokens\":0,\"avoidedTokens\":0,\"requestCount\":1,\"latencyMs\":null,\"outcome\":null,\"source\":\"recent_usage\"}")
+}
+
+test "store_snapshot_roundtrip_and_listing" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-a".clone())
+        let now = we_ts_secs("2026-07-11T12:00:00Z".clone())
+        assert we_store_save_snapshot(root.clone(), simple_briefing("2026-07-11".clone()), now) == true
+        assert we_store_save_snapshot(root.clone(), simple_briefing("2026-07-10".clone()), now) == true
+        let days = we_store_list_snapshot_days(root.clone())
+        assert days.len() == 2u64
+        assert days[0] == "2026-07-11"
+        assert days[1] == "2026-07-10"
+        assert we_store_exists("${root}/analytics/daily-briefings/2026-07-11.json".clone()) == true
+        assert we_store_exists("${root}/analytics/daily-briefings/2026-07-11.json.tmp".clone()) == false
+        let snap = jget(we_store_list_snapshots(root.clone())[0].clone(), "dayKey".clone())
+        assert we_t_jstr(snap) == "2026-07-11"
+        let p = we_store_preview(root)
+        assert we_u64(p.clone(), "briefingCount".clone()) == 2u64
+        assert we_u64(p.clone(), "eventCount".clone()) == 0u64
+        assert we_s_or(p, "scope".clone(), "") == "daily_usage_briefing_snapshots_and_normalized_events"
+    }
+}
+
+test "store_events_paths_and_listing_order" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-b".clone())
+        let now = we_ts_secs("2026-07-11T12:00:00Z".clone())
+        let evs: Vec<WeJVal> = Vec.new<WeJVal>()
+        evs.push(simple_event("e-1".clone(), "2026-07-11T01:00:00Z".clone()))
+        evs.push(simple_event("e-2".clone(), "2026-07-11T02:00:00Z".clone()))
+        evs.push(simple_event("e-0".clone(), "2026-07-10T02:00:00Z".clone()))
+        assert we_store_save_events(root.clone(), evs, now) == true
+        assert we_store_exists("${root}/analytics/events/2026-07-11/e-1.json".clone()) == true
+        assert we_store_exists("${root}/analytics/events/2026-07-10/e-0.json".clone()) == true
+        let listed = we_store_list_events(root.clone())
+        assert listed.len() == 3u64
+        assert we_s_or(listed[0].clone(), "id".clone(), "") == "e-2"
+        assert we_s_or(listed[1].clone(), "id".clone(), "") == "e-1"
+        assert we_s_or(listed[2].clone(), "id".clone(), "") == "e-0"
+        let p = we_store_preview(root)
+        assert we_u64(p.clone(), "eventCount".clone()) == 3u64
+        assert we_u64(p, "briefingCount".clone()) == 0u64
+    }
+}
+
+test "store_prune_expired_boundaries" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-c".clone())
+        let now = we_ts_secs("2027-01-01T12:00:00Z".clone())
+        assert we_store_save_snapshot(root.clone(), simple_briefing("2026-01-01".clone()), now) == true
+        assert we_store_save_snapshot(root.clone(), simple_briefing("2025-12-31".clone()), now) == true
+        let days = we_store_list_snapshot_days(root.clone())
+        assert days.len() == 1u64
+        assert days[0] == "2026-01-01"
+        let evs: Vec<WeJVal> = Vec.new<WeJVal>()
+        evs.push(simple_event("e-31".clone(), "2026-12-01T10:00:00Z".clone()))
+        evs.push(simple_event("e-30".clone(), "2026-12-02T10:00:00Z".clone()))
+        assert we_store_save_events(root.clone(), evs, now) == true
+        let listed = we_store_list_events(root.clone())
+        assert listed.len() == 1u64
+        assert we_s_or(listed[0].clone(), "id".clone(), "") == "e-30"
+        assert we_store_exists("${root}/analytics/events/2026-12-01".clone()) == false
+    }
+}
+
+test "store_clear_and_preview" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-d".clone())
+        let now = we_ts_secs("2026-07-11T12:00:00Z".clone())
+        assert we_store_save_snapshot(root.clone(), simple_briefing("2026-07-11".clone()), now) == true
+        let evs: Vec<WeJVal> = Vec.new<WeJVal>()
+        evs.push(simple_event("e-1".clone(), "2026-07-11T01:00:00Z".clone()))
+        assert we_store_save_events(root.clone(), evs, now) == true
+        let p = we_store_clear(root.clone())
+        assert we_u64(p.clone(), "briefingCount".clone()) == 1u64
+        assert we_u64(p.clone(), "eventCount".clone()) == 1u64
+        let days = we_store_list_snapshot_days(root.clone())
+        assert days.len() == 0u64
+        assert we_store_list_events(root.clone()).len() == 0u64
+        let after = we_store_preview(root)
+        assert we_u64(after.clone(), "briefingCount".clone()) == 0u64
+        assert we_u64(after, "eventCount".clone()) == 0u64
+    }
+}
+
+test "store_retention_json_config" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-e".clone())
+        std.sys.Fs.make_dir_all("${root}/analytics".clone())?
+        std.sys.write_text("${root}/analytics/retention.json".clone(), "{\"dailyRetentionDays\":5,\"eventRetentionDays\":2,\"maxPersistedEvents\":2}".clone())?
+        let r = we_store_retention(root.clone())
+        assert r.daily_days == 5i64
+        assert r.event_days == 2i64
+        assert r.max_events == 2u64
+        let now = we_ts_secs("2027-01-01T12:00:00Z".clone())
+        assert we_store_save_snapshot(root.clone(), simple_briefing("2026-12-20".clone()), now) == true
+        let days = we_store_list_snapshot_days(root)
+        assert days.len() == 0u64
+    }
+}
+
+test "store_max_persisted_events_cap" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-f".clone())
+        std.sys.Fs.make_dir_all("${root}/analytics".clone())?
+        std.sys.write_text("${root}/analytics/retention.json".clone(), "{\"maxPersistedEvents\":1}".clone())?
+        let now = we_ts_secs("2026-07-11T12:00:00Z".clone())
+        let evs: Vec<WeJVal> = Vec.new<WeJVal>()
+        evs.push(simple_event("e-1".clone(), "2026-07-11T01:00:00Z".clone()))
+        evs.push(simple_event("e-2".clone(), "2026-07-11T02:00:00Z".clone()))
+        assert we_store_save_events(root.clone(), evs, now) == true
+        let listed = we_store_list_events(root)
+        assert listed.len() == 1u64
+    }
+}
+
+test "store_op_json_cli_bridge" {
+    provide { std.sys.Host } {
+        let root = test_root("we-store-g".clone())
+        let now = we_ts_secs("2026-07-11T12:00:00Z".clone())
+        let save = we_store_op_json(td("{\"op\":\"save_snapshot\",\"root\":\"${root}\",\"briefing\":{\"schemaVersion\":1,\"dayKey\":\"2026-07-11\",\"timezone\":\"UTC\",\"generatedAt\":\"2026-07-11T00:00:00Z\",\"completeness\":\"insufficient_data\",\"totals\":{\"requests\":0,\"activeAgents\":0,\"inputTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"outputTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"savedTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"avoidedTokens\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"estimatedCostUsd\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"},\"estimatedSavingsUsd\":{\"value\":null,\"confidence\":\"unavailable\",\"source\":\"fixture\",\"observedAt\":null,\"caveat\":\"c\"}},\"agents\":[],\"providers\":[],\"attentionItems\":[],\"recommendations\":[],\"evidenceCoverage\":{\"measuredSources\":0,\"estimatedSources\":0,\"inferredSources\":0,\"unavailableMetrics\":8,\"notes\":[]}}}".clone()), now)
+        assert we_bool_val(save) == true
+        let days = we_store_op_json(td("{\"op\":\"list_snapshot_days\",\"root\":\"${root}\"}".clone()), now)
+        assert we_jpretty(days) == "[\n  \"2026-07-11\"\n]"
+        let p = we_store_op_json(td("{\"op\":\"preview\",\"root\":\"${root}\"}".clone()), now)
+        assert we_u64(p, "briefingCount".clone()) == 1u64
+    }
+}
+
+fn we_bool_val(v: WeJVal) -> bool {
+    match v { .Bool(b) => b, _ => false }
+}
+
+// ---------- activity_facts persistence ----------
+
+fn facts_doc(base: str, op: str, extra_actions: str) -> WeJVal {
+    td("{\"baseDir\":\"${base}\",\"op\":\"${op}\",\"now\":\"2026-12-31T00:00:00Z\",\"actions\":${extra_actions}}")
+}
+
+test "facts_empty_save_no_file_when_clean" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-a".clone())
+        let out = we_facts_op_json(facts_doc(base.clone(), "run".clone(), "[]".clone()))
+        assert we_b(out.clone(), "fileExists".clone(), true) == false
+        assert we_jpretty(jget(out, "saved".clone())) == "null"
+    }
+}
+
+test "facts_roundtrip_across_reopen" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-b".clone())
+        let acts = "[{\"op\":\"transformation\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"now\":\"2026-12-31T09:00:00Z\",\"event\":{\"requestId\":\"r1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"provider\":\"p\",\"model\":\"m\",\"inputTokensOriginal\":100,\"inputTokensOptimized\":50,\"tokensSaved\":2000,\"savingsPercent\":60.0,\"transformsApplied\":[\"kompress\"],\"workspace\":null,\"turnId\":null,\"requestMessages\":null,\"compressedMessages\":null}},{\"op\":\"learnings\",\"observedAt\":\"2026-12-31T10:00:00Z\",\"patternsToday\":2,\"activeProjectPath\":\"/p\",\"projectInputs\":[{\"projectPath\":\"/p\",\"projectDisplayName\":\"P\",\"claudeMdBullets\":[\"a\",\"b\"],\"memoryMdBullets\":[\"m\"]}]},{\"op\":\"trainSuggestions\",\"observedAt\":\"2026-12-31T10:00:00Z\",\"projects\":[{\"id\":\"c1\",\"projectPath\":\"/x/demo\",\"displayName\":\"Demo\",\"lastWorkedAt\":\"2026-12-31T09:00:00Z\",\"sessionCount\":5,\"sessionsToday\":0,\"lastLearnRanAt\":null,\"hasPersistedLearnings\":false,\"activeDaysSinceLastLearn\":0,\"lastLearnPatternCount\":null}]},{\"op\":\"weeklyRecap\",\"observedAt\":\"2026-04-27T10:00:00Z\",\"recapMonday\":\"2026-04-27\",\"totals\":{\"totalTokensSaved\":1000,\"totalSavingsUsd\":1.5,\"activeDays\":3}}]".clone()
+        let out = we_facts_op_json(facts_doc(base, "run".clone(), acts))
+        assert we_b(out.clone(), "fileExists".clone(), false) == true
+        let saved = jget(out.clone(), "saved".clone())
+        assert we_u64(saved.clone(), "schemaVersion".clone()) == 5u64
+        assert we_u64(saved.clone(), "allTimeRecordTokens".clone()) == 2000u64
+        assert we_t_jstr(jget(jget(saved.clone(), "lastTransformation".clone()), "requestId".clone())) == "r1"
+        assert we_t_jstr(jget(jget(saved.clone(), "lastWeeklyRecap".clone()), "weekStart".clone())) == "2026-04-20"
+        assert we_t_jstr(jget(jget(saved.clone(), "lastTrainSuggestion".clone()), "kind".clone())) == "never_trained"
+        assert we_t_jstr(jget(jget(saved.clone(), "lastLearningsMilestone".clone()), "projectPath".clone())) == "/p"
+        assert we_u64(jget(saved.clone(), "dailyRecord".clone()), "tokensSaved".clone()) == 2000u64
+        assert we_jpretty(jget(saved, "staleTrainSuggestionsFiredAt".clone())).contains("{".clone())
+        let re = jget(out, "reloadedSnapshot".clone())
+        assert we_s_or(jget(re.clone(), "transformation".clone()), "requestId".clone(), "") == "r1"
+        assert we_s_or(jget(re.clone(), "record".clone()), "observedAt".clone(), "") == "2026-12-31T09:00:00Z"
+        assert we_u64(jget(re.clone(), "weeklyRecap".clone()), "activeDays".clone()) == 3u64
+        assert we_s_or(jget(re.clone(), "trainSuggestion".clone()), "kind".clone(), "") == "never_trained"
+        assert we_s_or(jget(re, "learningsMilestone".clone()), "projectPath".clone(), "") == "/p"
+    }
+}
+
+test "facts_trim_512k_slot_drops_messages" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-c".clone())
+        let buf = std.bytes.Bytes.new()
+        loop (i: u64 = 0) {
+            if i >= 530000u64 { break }
+            buf.push_byte(120u8)
+            continue(i + 1)
+        }
+        let big = we_bt(buf)
+        let acts = "[{\"op\":\"transformation\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"now\":\"2026-12-31T09:00:00Z\",\"event\":{\"requestId\":\"r1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"provider\":\"p\",\"model\":\"m\",\"inputTokensOriginal\":100,\"inputTokensOptimized\":50,\"tokensSaved\":2000,\"savingsPercent\":60.0,\"transformsApplied\":[],\"workspace\":null,\"turnId\":null,\"requestMessages\":[{\"role\":\"user\",\"content\":\"${big}\"}],\"compressedMessages\":null}}]".clone()
+        let out = we_facts_op_json(facts_doc(base, "run".clone(), acts))
+        let saved = jget(out.clone(), "saved".clone())
+        let lt = jget(saved, "lastTransformation".clone())
+        assert we_jpretty(jget(lt.clone(), "requestMessages".clone())) == "null"
+        assert we_jpretty(jget(lt, "compressedMessages".clone())) == "null"
+        let snap_t = jget(on_snap(out), "transformation".clone())
+        assert we_jpretty(jget(snap_t, "requestMessages".clone())).contains("role".clone())
+    }
+}
+
+fn on_snap(v: WeJVal) -> WeJVal {
+    jget(v, "snapshot".clone())
+}
+
+test "facts_purge_resets_and_removes_file" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-d".clone())
+        let acts = "[{\"op\":\"transformation\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"now\":\"2026-12-31T09:00:00Z\",\"event\":{\"requestId\":\"r1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"provider\":\"p\",\"model\":\"m\",\"inputTokensOriginal\":100,\"inputTokensOptimized\":50,\"tokensSaved\":2000,\"savingsPercent\":60.0,\"transformsApplied\":[],\"workspace\":null,\"turnId\":null,\"requestMessages\":null,\"compressedMessages\":null}}]".clone()
+        let out = we_facts_op_json(facts_doc(base, "purge".clone(), acts))
+        assert we_b(out.clone(), "fileExists".clone(), true) == false
+        assert we_u64(jget(out.clone(), "saved".clone()), "allTimeRecordTokens".clone()) == 2000u64
+        let re = jget(out, "reloadedSnapshot".clone())
+        assert we_jpretty(jget(re.clone(), "transformation".clone())) == "null"
+        assert we_jpretty(jget(re, "record".clone())) == "null"
+    }
+}
+
+test "facts_schema_mismatch_resets_and_removes" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-e".clone())
+        let out = we_facts_op_json(td("{\"baseDir\":\"${base}\",\"op\":\"run\",\"raw\":\"{\\\"schemaVersion\\\":4,\\\"allTimeRecordTokens\\\":99}\",\"actions\":[]}"))
+        assert we_b(out.clone(), "fileExists".clone(), true) == false
+        assert we_jpretty(jget(out.clone(), "saved".clone())) == "null"
+        assert we_jpretty(jget(jget(out, "reloadedSnapshot".clone()), "transformation".clone())) == "null"
+    }
+}
+
+test "facts_oversize_file_resets" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-f".clone())
+        let out = we_facts_op_json(td("{\"baseDir\":\"${base}\",\"op\":\"run\",\"rawSize\":3145729,\"actions\":[]}"))
+        assert we_b(out.clone(), "fileExists".clone(), true) == false
+        assert we_jpretty(jget(out, "saved".clone())) == "null"
+    }
+}
+
+test "facts_tolerant_slot_load_drops_bad_slot_keeps_siblings" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-g".clone())
+        std.sys.Fs.make_dir_all("${base}/config".clone())?
+        let raw = "{\"schemaVersion\":5,\"allTimeRecordTokens\":123,\"dailyRecord\":null,\"lastWeeklyRecapWeekKey\":null,\"learningsSnapshotDay\":null,\"learningsSnapshots\":{},\"allTimeRecordEmittedAt\":null,\"dailyRecordEmittedAt\":null,\"lastWeeklyRecapCheckAt\":null,\"trainSuggestionsFired\":[],\"staleTrainSuggestionsFiredAt\":{},\"lastTransformation\":null,\"lastRecord\":{\"observedAt\":5},\"lastLearningsMilestone\":null,\"lastWeeklyRecap\":{\"observedAt\":\"2026-04-27T10:00:00Z\",\"weekStart\":\"2026-04-20\",\"weekEnd\":\"2026-04-26\",\"totalTokensSaved\":1000,\"totalSavingsUsd\":1.5,\"activeDays\":3},\"lastTrainSuggestion\":null}".clone()
+        std.sys.write_text("${base}/config/activity-facts.json".clone(), raw)?
+        let out = we_facts_op_json(td("{\"baseDir\":\"${base}\",\"op\":\"run\",\"actions\":[]}"))
+        assert we_b(out.clone(), "fileExists".clone(), false) == true
+        let saved = jget(out.clone(), "saved".clone())
+        assert we_u64(saved, "allTimeRecordTokens".clone()) == 123u64
+        let re = jget(out, "reloadedSnapshot".clone())
+        assert we_jpretty(jget(re.clone(), "record".clone())) == "null"
+        assert we_u64(jget(re, "weeklyRecap".clone()), "activeDays".clone()) == 3u64
+    }
+}
+
+test "facts_persisted_json_canonical_fields" {
+    provide { std.sys.Host } {
+        let base = test_root("we-facts-h".clone())
+        let acts = "[{\"op\":\"transformation\",\"observedAt\":\"2026-12-31T09:00:00Z\",\"now\":\"2026-12-31T09:00:00Z\",\"event\":{\"requestId\":\"r1\",\"timestamp\":\"2026-12-31T09:00:00Z\",\"provider\":\"p\",\"model\":\"m\",\"inputTokensOriginal\":100,\"inputTokensOptimized\":50,\"tokensSaved\":2000,\"savingsPercent\":60.0,\"transformsApplied\":[\"kompress\"],\"workspace\":\"/w\",\"turnId\":null,\"requestMessages\":null,\"compressedMessages\":null}}]".clone()
+        let out = we_facts_op_json(facts_doc(base, "run".clone(), acts))
+        let saved = jget(out, "saved".clone())
+        let lt = jget(saved.clone(), "lastTransformation".clone())
+        assert we_s_or(lt.clone(), "requestId".clone(), "") == "r1"
+        assert we_s_or(lt.clone(), "workspace".clone(), "") == "/w"
+        assert item_ids(we_arr(lt, "transformsApplied".clone())) == ""
+        assert we_jpretty(WeJVal.Arr(we_arr(saved.clone(), "trainSuggestionsFired".clone()))) == "[]"
+        let lr = jget(saved.clone(), "lastRecord".clone())
+        assert we_jpretty(jget(lr.clone(), "tags".clone())).contains("\"allTime\"".clone())
+        assert we_u64(lr.clone(), "tokensSaved".clone()) == 2000u64
+        assert we_jpretty(jget(lr, "requestMessages".clone())) == "null"
+        assert we_jpretty(jget(saved, "learningsSnapshots".clone())) == "{}"
+    }
 }

@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Pure doctor-check evaluation surface used for differential parity with the
 // Rust oracle harness (parity/doctor_oracle) and for scripting.
 
@@ -170,6 +169,52 @@ pub fn wd_eval_doctor_pure(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.En
             .Some(p) => return p,
             .None => return "null".clone(),
         }
+    }
+    if op == "proc-probe" {
+        let root = if args.len() >= 3u64 { args[2].clone() } else { "/proc".clone() }
+        return wd_proc_probe_json(wd_proc_probe(root))
+    }
+    if op == "proc-ports" {
+        let root = args[2].clone()
+        let ports = wd_proc_listening_ports(root)
+        let out: Vec<WdJVal> = Vec.new<WdJVal>()
+        let i: u64 = 0
+        loop { if i >= ports.len() { break }; out.push(WdJVal.Num("${ports[i]}".clone())); i += 1u64 }
+        return wd_jpretty(WdJVal.Arr(out))
+    }
+    if op == "json-file-get" {
+        let v = wd_read_json(args[2].clone())
+        let out = match v {
+            .None => "NOJSON".clone(),
+            .Some(root) => {
+                let hr = match wd_jget(root.clone(), "provider".clone()) { .Some(p1) => match wd_jget(p1, "headroom".clone()) { .Some(h) => h, .None => WdJVal.Null }, .None => WdJVal.Null }
+                let np = wd_jget_str(hr.clone(), "npm".clone()) ?? "NONPM".clone()
+                let nm = wd_jget_str(hr.clone(), "name".clone()) ?? "NONAME".clone()
+                let base = wd_json_nested_str(hr.clone(), "options".clone(), "baseURL".clone()) ?? "NOBASE".clone()
+                let model = match wd_jget(hr.clone(), "models".clone()) { .Some(ms) => match wd_jget(ms, "headroom".clone()) { .Some(h) => wd_jget_str(h, "name".clone()) ?? "NOMNAME".clone(), .None => "NOMHEAD".clone() }, .None => "NOMODELS".clone() }
+                "${np}|${nm}|${base}|${model}"
+            }
+        }
+        return out
+    }
+    if op == "opencode-match" {
+        return wd_bool01(wd_opencode_matches(args[2].clone()))
+    }
+    if op == "connector-verify" {
+        return wd_bool01(wd_connector_matches(args[2].clone()))
+    }
+    if op == "connector-meta" {
+        return wd_manifest_meta_json(args[2].clone())
+    }
+    if op == "connector-detect" {
+        let root = args[2].clone()
+        let d = wd_connector_detect(args[3].clone())
+        let _ = root
+        let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+        wd_jm_push(mut ms, "installed", WdJVal.Bool(d.installed))
+        wd_jm_push(mut ms, "evidence", wd_jstrs(d.evidence))
+        wd_jm_push(mut ms, "configSurfaces", wd_jstrs(d.config_surfaces))
+        return wd_jpretty(WdJVal.Obj(ms))
     }
     if op == "platform" {
         return wd_eval_issue_list(wd_linux_platform_issues())

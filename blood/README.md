@@ -88,7 +88,7 @@ implementations:
      `extras.selfcheck.v1`; exit 0 only when all pass.
    - `bench`/`tui`/`selfcheck --help` reproduce the extras usage text.
 
-7. **Client cleanup / host-mutating flags** (wave-a, Rust `cli_entry.rs` order)
+7. **Client cleanup, apply/configure, Codex SQLite retag** (wave-a, Rust `cli_entry.rs` order)
    - `--disable-routing` — `clear_client_setups()` across shell markers, Claude
      env/hooks, Codex TOML/AGENTS.md, OpenCode/Windsurf/Zed/Grok JSON,
      Continue/Aider/Goose YAML, planned sidecars; preserves snapshot in
@@ -99,33 +99,77 @@ implementations:
    - `--uninstall-managed-config` — full cleanup; prints JSON removed paths.
    - `--purge-logs`, `--doctor-reset` (absorbing the earlier partial engine
      implementations without changing engine parity).
+   - `--restore-codex-thread-db-backup PATH` — restore a
+     `*.switchboard-backup-*` Codex thread DB backup, print `restoredPath` /
+     `backupPath` JSON.
+   - `apply <client>` — managed client apply (`claude_code`, `vscode`, `codex`,
+     `gemini_cli`, `opencode`, `grok_cli`, `goose`, `continue`, `aider`,
+     `windsurf`, `zed_ai`, sidecar clients `cursor`/`qwen_code`/`amazon_q`, ...)
+     with backups, state write, verification and `apply_client_setup` JSON.
+   - `verify <client>` — verification JSON; `disable <client>` — per-client
+     disable with malformed-file error propagation.
+   - `configure rtk|markitdown|caveman on|off [level]` and
+     `configure codex-retag ask|enabled|disabled` — addon toggles and Codex
+     retag mode; `retag-codex-threads <from> <to>` — Codex SQLite thread-provider
+     retag report.
+   - JSON5/YAML config rewrites (comments, trailing commas, single quotes,
+     block/flow scalars, anchors, number formatting), legacy
+     `Headroom`/`Mac AI Switchboard` storage migration, and Rust log-prose parity.
 
 8. **Analytics / cache engines** (wave-b)
-   - `--print-token-xray [--input PATH]` — deterministic `TokenXraySnapshotV1`
-     JSON from a fixture (default `<app-data>/analytics/token-xray-input.json`).
+   - `--print-token-xray [--input PATH | --dashboard-state FILE]` —
+     deterministic `TokenXraySnapshotV1` JSON from a legacy fixture or a
+     validated camelCase `DashboardState` file (default
+     `<app-data>/analytics/token-xray-input.json`).
+   - `--xray-live (--input PATH | --dashboard-state FILE) [--revision N]
+     [--state FILE]` — live projection plus update coalescer with persisted
+     fingerprint state file.
+   - `--semantic-quality-gate FILE` — quality benchmark + promotion verdict JSON.
+   - `--local-day-key TIMESTAMP [--day-key KEY]` — local-zone day key /
+     `isToday` helpers (`std.time.local`, UTC fallback).
    - `--semantic-cache-experiment FILE` — single/batch deterministic lookup
      decision JSON.
    - `--key-hash FILE` — exact-cache gating + SHA-256 key hash JSON.
    - `--exact-cache-inspect DB [--now SECS]` — SQLite exact-cache inspection
      (via pure-Blood `bsqlite` dependency).
-   - Library API in `wb_exact.blood`: exact response-cache schema, TTL/purge,
-     insert/get/invalidate, namespace stats, clear receipt, diagnostic ids.
+   - `--exact-cache-service SCENARIO` — service scenarios against
+     `semantic-cache.json` (state v2, legacy `semanticV2Enabled` migration,
+     persisted counters), SQLite exact store, status/stats/diagnostics/clear.
+   - Library API in `wb_exact.blood` and `wb_service.blood`: exact response-cache
+     schema, TTL/purge, insert/get/invalidate, namespace stats, clear receipt,
+     diagnostic ids, service state helpers.
 
-9. **Promotion gates + Repo Memory MCP management** (wave-c)
+9. **Promotion gates + Repo Memory MCP management/transports** (wave-c)
    - `gate lmcache|plugin|gateway|semantic [FILE|-]` (also `--gate-*`,
      `--gate <name>`) — deterministic compact JSON verdicts, exit 0/1/2.
+     Gateway uses a real loopback TCP connect probe (`std.sys.Net`) unless
+     `probeReachable` overrides it; ISO `scannedAt` via
+     `std.time.format_rfc3339`; serde-JSON-compatible parse-error notes.
    - `mcp print|install|uninstall|verify|registry [--home DIR] ...` (aliases
      `--mcp-print`, `--mcp-install`, `--mcp-uninstall`, `--mcp-verify`,
      `--mcp-registry`) — read-only repo-memory server config generation/merge,
      install/uninstall with backups/restore, verify status, redacted registry.
+   - `mcp-serve [--repo PATH]` (`--mcp-serve`) — stdio JSON-RPC read-only Repo
+     Memory server (6 tools; reuses the package repo-intel/MCP modules).
+   - `mcp-http [--port N] [--repo PATH] [--max-requests N]` (`--mcp-http`) —
+     loopback-only (`127.0.0.1`) HTTP MCP transport: `POST /mcp` JSON-RPC
+     byte-identical to stdio, `GET /mcp` SSE ready event, `GET /health`, 403
+     guards for non-loopback Host / browser Origin.
 
 10. **Doctor + Rollback Center** (wave-d)
-    - `doctor [--json] [--home DIR] [--repair] [--dry-run] [--mode off|rtk|headroom|full]`
-      — human/JSON diagnostics report, repair plan, deterministic file repairs.
-    - `doctor-pure <op> ...` — pure doctor check evaluation surface.
+    - `doctor [--json] [--home DIR] [--repair] [--dry-run] [--proc-root DIR]
+      [--mode off|rtk|headroom|full]` — human/JSON diagnostics report, repair
+      plan, deterministic/procedural file repairs; live Linux `/proc`
+      tcp/tcp6 LISTEN + cmdline probing (injectable proc root).
+    - `doctor-probe [--proc-root DIR] [--json]` — raw `/proc` probe output.
+    - `doctor-pure <op> ...` — pure doctor check evaluation surface (including
+      `proc-probe`, connector metadata, platform/autostart checks).
     - `rollback inventory|plan|execution-previews|exec-preview|undo-all-preview|native-undo-all-preview|preview|dedicated-preview|execute|dedicated-execute|undo-all|block-apply|block-remove|diff-preview|apply-plan`
-      — TS-protocol inventory/plans/previews plus native/sidecar/dedicated
-      preview, dry-run contracts, block helpers, confirmed execute/undo-all.
+      — TS-protocol inventory/plans/previews (with `--platform macos|linux`)
+      plus native/sidecar/dedicated preview, dry-run contracts, block helpers,
+      confirmed execute/undo-all; full YAML parser marker matching, Gemini
+      native cleanup, Linux file-store keychain, Ponytail legacy migration,
+      connector detection and expanded deterministic repairs.
 
 11. **Insights, daily briefing, savings ledger, activity analytics** (wave-e)
     - `switchboard insights [FILE] [--json]` — recommendation/insight JSON or
@@ -140,6 +184,17 @@ implementations:
     - `switchboard activity [FILE] [--json]` — deterministic `ActivityFacts`
       state-machine replay (records/debounce, learnings, train suggestions,
       weekly recap, milestones, weekly totals, snapshot).
+    - `switchboard dashboard [FILE] [--json]` — `DashboardState` builder
+      (insights, tracker snapshot/baseline, stats session overrides, output
+      reduction, history daily/hourly merge + cutoffs, launch profile, weekly
+      totals, USD/token milestones, Monday helper, local day/hour keys) whose
+      JSON validates as `--print-token-xray --dashboard-state` input.
+    - `switchboard store [FILE] [--json]` — real analytics-store filesystem I/O
+      (`save_snapshot`/`save_events` via tmp+rename, listing, preview, clear,
+      prune/prune_expired, optional `retention.json`) under fixture `root`/`now`.
+    - `switchboard facts [FILE] [--json]` — `activity-facts.json` schema v5
+      persistence (load/save, tolerant slots, 3 MiB guard, 512 KiB slot trim,
+      purge reset) under fixture `baseDir`.
 
 Also includes pure-logic ports of the desktop engine policies (no dedicated CLI
 surface in the original engine package): `cache_compression_policy` four-variant
@@ -192,37 +247,60 @@ registry/pressure bands/labels/freshness/ids.
   `xb_selfcheck.blood` (8 check families, `selfcheck_main`), plus
   `extras_tests.blood` (21) and `tui_tests.blood` (5 headless tests). Uses the
   existing `engine`/`sbz1` modules; duplicates of those modules are not copied.
-- **Wave-a client cleanup modules:** `wa_main.blood` (`wa_main` dispatch +
-  `WA_USAGE`), `wa_json.blood`, `wa_yaml.blood`, `wa_util.blood`,
-  `wa_files.blood`, `wa_state.blood`, `wa_clients.blood`, `wa_providers.blood`,
-  `wa_cleanup.blood`, `wa_hooks.blood`.
+- **Wave-a client cleanup/apply modules:** `wa_main.blood` (`wa_main` dispatch +
+  `WA_USAGE`), `wa_json.blood`, `wa_serde.blood` (serde_json syntax-error
+  parity), `wa_yaml.blood`, `wa_util.blood` (paths/env/RFC3339/UUID/legacy
+  storage migration), `wa_files.blood`, `wa_state.blood`, `wa_clients.blood`,
+  `wa_providers.blood`, `wa_cleanup.blood`, `wa_apply.blood` (apply/configure
+  transforms, verify, sidecars), `wa_addons.blood` (RTK/MarkItDown/Caveman
+  toggles + codex retag mode), `wa_codex_db.blood` (Codex SQLite retag/restore
+  over `bsqlite`), `wa_hooks.blood`, `wa_log.blood` (file logger).
 - **Wave-b analytics/cache modules:** `wb_main.blood` (`wb_main` dispatch),
-  `wb_xray.blood` (Token X-Ray), `wb_sem.blood` (semantic experiment/gating),
-  `wb_exact.blood` (exact cache over `bsqlite`), `wb_json.blood` (JSON
-  parser/writer).
+  `wb_xray.blood` (Token X-Ray + DashboardState/live/day-key),
+  `wb_sem.blood` (semantic experiment/gating/quality gate), `wb_exact.blood`
+  (exact cache SQLite store over `bsqlite`), `wb_service.blood`
+  (`ExactResponseCacheService` state v2/counters/status/clear),
+  `wb_json.blood` (JSON parser/writer).
 - **Wave-c gate/MCP modules:** `wc_main.blood` (`wc_main` dispatch),
-  `wc_json.blood`, `wc_lmcache.blood`, `wc_plugin.blood`, `wc_gateway.blood`,
-  `wc_semantic.blood`, `wc_mcp.blood`.
+  `wc_json.blood`, `wc_serde_err.blood` (serde_json parse-error detail),
+  `wc_lmcache.blood`, `wc_plugin.blood`, `wc_gateway.blood` (real loopback TCP
+  probe), `wc_semantic.blood`, `wc_mcp.blood`, `wc_mcp_http.blood` (loopback
+  HTTP MCP transport). Repo Memory stdio/HTTP reuses the existing repo-intel
+  and `mcp_server.blood` modules (wave-c's duplicate `wc_ri` port copies were
+  reconciled onto them instead of duplicated).
 - **Wave-d doctor/rollback modules:** `wd_main.blood` (`wd_main` dispatch +
   `WD_USAGE`), `wd_json.blood`, `wd_util.blood`, `wd_files.blood`,
   `wd_doctor.blood`, `wd_doctor_cli.blood`, `wd_eval.blood`,
-  `wd_inventory.blood`, `wd_contracts.blood`, `wd_rollback.blood`.
-- **Wave-e insights/briefing/savings/activity modules:** `we_main.blood`
-  (`we_main` dispatch + `WE_USAGE`), `we_json.blood` (JSON DOM/parser/pretty
-  printer, `WeJVal`/`WeJMember`), `we_util.blood`, `we_access.blood` (JSON
-  accessors, ryu-compatible float + Intl formatting, UTC civil time helpers),
-  `we_insights.blood` (insights, daily briefing build/markdown, analytics
+  `wd_inventory.blood`, `wd_contracts.blood`, `wd_rollback.blood`,
+  `wd_proc.blood` (`/proc` probing), `wd_connectors.blood` (connector
+  metadata/detection), `wd_yaml.blood` (YAML parser reuse), `wd_keychain.blood`
+  (Linux 0600 file-store keychain), `wd_repairs.blood` (repair execution),
+  `wd_ponytail.blood` (bundled guidance/receipts/legacy migration).
+- **Wave-e insights/briefing/savings/activity/dashboard/store/facts modules:**
+  `we_main.blood` (`we_main` dispatch + `WE_USAGE`), `we_json.blood` (JSON
+  DOM/parser/pretty printer, `WeJVal`/`WeJMember`), `we_util.blood`,
+  `we_access.blood` (JSON accessors, ryu-compatible float + Intl formatting,
+  offset-aware civil time helpers), `we_local.blood` (local-timezone day/hour
+  keys, numeric offset label, pure offset math over `std.time.local`),
+  `we_insights.blood` (insights incl. `build_insights` runtime/clients rules,
+  daily briefing build/markdown with local day keys, analytics
   normalization/path/retention/preview), `we_savings.blood` (savings calculator
-  display/ledger), `we_activity.blood` (activity facts state machine).
+  display/ledger), `we_activity.blood` (activity facts state machine, weekly
+  totals/milestones), `we_state.blood` (`DashboardState` builder/tracker
+  baseline/stats overrides/history merge/milestones/monday), `we_store.blood`
+  (analytics store filesystem I/O, prune/clear/retention), `we_facts.blood`
+  (activity-facts v5 persistence, tolerant slots, 3 MiB guard, 512 KiB trim,
+  purge reset).
 - **Tests:** `compress_tests.blood` (25), `core_tests.blood` (23),
   `repo_intel_tests.blood` (20), `basic_tests.blood` (2),
   `exports_tests.blood` (28), `sbz1_tests.blood` (18),
   `mcp_tests.blood` (20), `mcp_basic_tests.blood` (2),
   `mcp_server_tests.blood` (8), `engines_tests.blood` (34),
   `extras_tests.blood` (21), `tui_tests.blood` (5),
-  `wave_a_tests.blood` (24), `wave_b_tests.blood` (37),
-  `wave_c_tests.blood` (34), `wave_d_tests.blood` (53),
-  `wave_e_tests.blood` (40) — **394 total**
+  `wave_a_tests.blood` (24) + `wa_new_tests.blood` (35) = 59,
+  `wave_b_tests.blood` (37) + `wave_b_gap_tests.blood` (29) = 66,
+  `wave_c_tests.blood` (58), `wave_d_tests.blood` (79),
+  `wave_e_tests.blood` (75) — **543 total**
 - **Parity scripts:** `parity/difftest.py` (compress vs Rust, 67),
   `parity/diff_test.py` (router/workbench/CLI vs Rust, 378),
   `parity/repo_intel_difftest.py` (repo-intel vs Node, 123),
@@ -232,15 +310,18 @@ registry/pressure bands/labels/freshness/ids.
   Node, 53 cases / 188 lines), `parity/engines_difftest.py` (engine flags vs
   desktop release, 82 cases + 12 side-effect checks), `parity/fuzzdiff.py`
   (randomized compress differential fuzzer, 200), `parity/wave_a_difftest.py`
-  (client cleanup flags vs desktop oracle, 45), `parity/wave_b_difftest.py`
-  (token xray/semantic/key-hash/exact inspect vs Rust/Python oracles, 119),
-  `parity/wave_c_difftest.py` (gates + MCP management vs Rust oracle, 132),
-  `parity/wave_d_difftest.py` (doctor + rollback vs TS/Rust oracles, 278),
-  `parity/wave_e_difftest.py` (insights/briefing/savings/activity vs real
-  Rust + TS oracles, 137).
+  (client flags + apply vectors vs desktop/vector oracles, 80),
+  `parity/wave_b_difftest.py` (token xray/DashboardState/live/semantic/
+  quality/key-hash/exact/store/service vs Rust/Python oracles, 254),
+  `parity/wave_c_difftest.py` (gates + MCP management/transports vs Rust
+  oracle, 176), `parity/wave_d_difftest.py` (doctor/rollback/proc/connectors
+  vs TS/Rust oracles, 318),
+  `parity/wave_e_difftest.py` (insights/briefing/savings/activity/dashboard/
+  store/facts vs real Rust + TS oracles, 207).
   Wave oracle sources live in `parity/semantic_oracle`, `parity/xray_oracle`,
-  `parity/oracle`, `parity/tauri_shim`, `parity/doctor_oracle`,
-  `parity/rust_oracle`, `parity/ts_oracle.ts`, and `parity/ts_oracle.mjs`.
+  `parity/exact_oracle`, `parity/vector_oracle`, `parity/oracle`,
+  `parity/tauri_shim`, `parity/doctor_oracle`, `parity/rust_oracle`,
+  `parity/ts_oracle.ts`, and `parity/ts_oracle.mjs`.
 - `README.md` — this file
 
 ## Build and verify
@@ -251,12 +332,12 @@ Requires Clang 18 and the Blood toolchain (v0.0.28):
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$HOME/.local/clang18/bin/clang
 cd /home/tarun/work/Blood-AI-Switchboard/blood
-blood test                       # 394 passed
+blood test                       # 543 passed
 blood check                      # ok
-blood lint                       # exit 1 (advisory warnings only)
+blood lint                       # exit 0 (advice only; allowed by blood-lint.json)
 blood build                      # -> ./switchboard
-blood --db /tmp/merge2-db check  # clean-store check ok
-blood --db /tmp/merge2-db build -o /tmp/merge2-sw  # clean-store build ok
+blood --db /tmp/m4-db check      # clean-store check ok
+blood --db /tmp/m4-db build -o /tmp/m4-sw  # clean-store build ok
 ./switchboard selfcheck --json   # exit 0, 8/8 checks pass
 ./switchboard bench --iterations 3 --json
 ./switchboard tui . --plain      # short plain snapshot
@@ -268,11 +349,11 @@ python3 parity/sbz1_parity.py          # encode 51/51, decode 51/51, inspect 51/
 python3 parity/mcp_difftest.py         # cases 53/53 passed, lines 188/188 byte-identical
 python3 parity/engines_difftest.py     # cases=82 match=82, side-effect checks=12 match=12
 python3 parity/fuzzdiff.py 7 200       # FUZZ TOTAL=200 MATCH=200
-python3 parity/wave_a_difftest.py      # 45/45 cases matched
-python3 parity/wave_b_difftest.py      # cases=119 match=119 mismatches=0
-python3 parity/wave_c_difftest.py      # total=132 passed=132 failed=0
-python3 parity/wave_d_difftest.py      # parity cases=278 passed=278 failed=0
-python3 parity/wave_e_difftest.py      # cases=137 match=137 mismatches=0
+python3 parity/wave_a_difftest.py      # 80/80 cases matched
+python3 parity/wave_b_difftest.py      # cases=254 match=254 mismatches=0
+python3 parity/wave_c_difftest.py      # total=176 passed=176 failed=0
+python3 parity/wave_d_difftest.py      # parity cases=318 passed=318 failed=0
+python3 parity/wave_e_difftest.py      # cases=207 match=207 mismatches=0
 ```
 
 Oracles used by the differential scripts:
@@ -294,9 +375,9 @@ Oracles used by the differential scripts:
 
 ## Parity evidence
 
-- Blood unit tests: **394/394** passing (25 compress, 23 core, 22 repo-intel,
-  28 exports, 18 sbz1, 30 mcp, 34 engines, 21 extras, 5 tui, 24 wave-a,
-  37 wave-b, 34 wave-c, 53 wave-d, 40 wave-e).
+- Blood unit tests: **543/543** passing (25 compress, 23 core, 22 repo-intel,
+  28 exports, 18 sbz1, 30 mcp, 34 engines, 21 extras, 5 tui, 59 wave-a,
+  66 wave-b, 58 wave-c, 79 wave-d, 75 wave-e).
 - `parity/difftest.py`: **67/67** byte-exact match (compress inputs, error
   cases, CLI args/help).
 - `parity/diff_test.py`: **378/378** byte-exact match (132 router, 228
@@ -314,28 +395,41 @@ Oracles used by the differential scripts:
   (stdout lines, stderr, exit code) across fixtures + real-repo sweep.
 - `parity/engines_difftest.py`: **82/82** cases stdout+exit+stderr byte-identical
   and **12/12** filesystem side-effect checks match (isolated HOME per run).
-- `parity/wave_a_difftest.py`: **45/45** flag x fixture cases match (exit code,
-  stdout, stderr, resulting file tree with normalized backup timestamps/UUIDs,
-  log timestamps and isolated HOME; Rust oracle run with isolated HOME).
-- `parity/wave_b_difftest.py`: **119/119** match (41 Token X-Ray vs real Rust
-  builder, 48 semantic experiment single/batch vs real Rust, 27 key-hash/gating
-  vs Python SHA-256 mirror, 3 exact-cache inspect vs Python sqlite3).
-- `parity/wave_c_difftest.py`: **132/132** match (26 lmcache, 59 plugin,
-  15 gateway, 17 semantic, 15 MCP management/registry vs real Rust oracle).
-- `parity/wave_d_difftest.py`: **278/278** match (115 TS inventory/plan/preview/
-  block/diff cases vs Node oracle, 163 doctor/connector/platform pure checks vs
-  real Rust cargo harness).
-- `parity/wave_e_difftest.py`: **137/137** match (60 savings cases vs real
-  `savingsCalculator.ts`, 4 insights vs real Rust, 16 briefing JSON+markdown
-  vs real Rust, 45 analytics-store checks vs real Rust, 12 activity cases vs
-  real `ActivityFacts`).
-- `blood check`: ok; `blood lint`: exit 1 with advisory warnings only
+- `parity/wave_a_difftest.py`: **80/80** cases match — 67 flag x fixture cases
+  against the desktop oracle (exit code, stdout, stderr, resulting file tree
+  with normalized backup timestamps/UUIDs, log timestamps, legacy migration and
+  Codex SQLite state; Rust oracle always run with isolated HOME) plus 13
+  apply/configure vector cases against the offline-built `parity/vector_oracle`
+  (stdout JSON contract, verification, state file, byte-exact transformed
+  files).
+- `parity/wave_b_difftest.py`: **254/254** match — Token X-Ray fixtures and
+  DashboardState-shaped state (including schema rejections and Rust-emitted
+  fixtures), live projection and coalescer state, local-day-key across
+  timezones, semantic quality gate, semantic experiment single/batch,
+  key-hash/gating mirror, exact-cache inspect, and exact-cache service state
+  scenarios vs real Rust/Python oracles.
+- `parity/wave_c_difftest.py`: **176/176** match (lmcache 26, plugin 59,
+  gateway 18 incl. real TCP loopback probe, semantic 17, MCP management and
+  registry 31 vs real Rust oracle, HTTP transport 25 incl. stdio-body parity,
+  SSE/health/403/404/405 and loopback-only binding).
+- `parity/wave_d_difftest.py`: **318/318** match (TS oracle inventory/plans/
+  previews/undo-all/block/diff cases, real Rust cargo doctor/connector/platform
+  pure-check harness, plus extended gap parity for `/proc` probing, connector
+  metadata, platform inventory and repairs).
+- `parity/wave_e_difftest.py`: **207/207** match (60 savings cases vs real
+  `savingsCalculator.ts`, 4 insights + 8 `build_insights` rule cases vs real
+  Rust, 16 briefing JSON+markdown vs real Rust, 45 analytics-store pure checks
+  vs real Rust, 12 activity cases vs real `ActivityFacts`, 11 dashboard
+  shaping cases vs real Rust `state_harness::build_dashboard`, 23 state ops
+  (weekly totals/milestones/monday), 5 local-key timezone runs, 17
+  analytics-store filesystem checks, 6 activity-facts persistence cases).
+- `blood check`: ok; `blood lint`: exit 0 with advice-only output
   (`silent_catch` in ported code; no errors).
 - Node wrapper equivalence spot-checks (`repo-intelligence`, `repo`,
   `intelligence`, `harness session`, `router`, `optimize`): stdout, stderr and
   exit codes match `node bin/switchboard.mjs` for the same arguments.
 
-Unified binary: `blood/switchboard`, **11,610,528 bytes** (~11.07 MiB).
+Unified binary: `blood/switchboard`, **12,913,056 bytes** (~12.31 MiB).
 
 ## Integration notes
 
@@ -390,96 +484,127 @@ Unified binary: `blood/switchboard`, **11,610,528 bytes** (~11.07 MiB).
   command dispatch. `gate`/`--gate*`/`mcp`/`--mcp-*` route to `wc_main`,
   `doctor`/`doctor-pure`/`rollback` route to `wd_main`, and wave-b flags route
   to `wb_main`.
-- **Waves A-D merge:** all files converted to `namespace switchboard`.
-  Wave-a/wave-d `USAGE` renamed `WA_USAGE`/`WD_USAGE`; wave-b main/CLI helpers
-  prefixed `wb_` (`wb_emit_line`, `wb_eprintln_err`, `wb_has_arg`,
-  `wb_arg_index`, `wb_env_opt`, `wb_home_dir`, `wb_data_local_dir`,
-  `wb_app_data_dir`, `wb_path_exists`, `wb_read_text_opt`, `wb_empty_xray_input`)
-  and test helper `wb_t_input`; wave-b/wave-c duplicated private JSON helpers
-  prefixed `wb_*`/`wc_*` (`parse_value`, `parse_string`, `parse_number`,
-  `parse_hex4`, `skip_ws`, `push_utf8`,
+- **Waves A-D merge + gap-closing update:** all files converted to
+  `namespace switchboard`. Wave-a/wave-d `USAGE` renamed `WA_USAGE`/`WD_USAGE`;
+  wave-b main/CLI helpers prefixed `wb_` (`wb_emit_line`, `wb_eprintln_err`,
+  `wb_has_arg`, `wb_arg_index`, `wb_env_opt`, `wb_home_dir`,
+  `wb_data_local_dir`, `wb_app_data_dir`, `wb_path_exists`,
+  `wb_read_text_opt`, `wb_empty_xray_input`) and test helpers `wb_t_input`
+  (in both `wave_b_tests.blood` and `wave_b_gap_tests.blood`); wave-b/wave-c
+  duplicated private JSON helpers prefixed `wb_*`/`wc_*` (`parse_value`,
+  `parse_string`, `parse_number`, `parse_hex4`, `skip_ws`, `push_utf8`,
   `push_compact`, `push_pretty`, `push_indent`, `hex_lower`, `is_digit_b`,
-  `starts_at`); wave-b module files renamed `wb_xray/wb_sem/wb_exact/wb_json.blood`
-  to avoid the existing `json.blood`; wave-b test name collision with
-  `engines_tests.blood` suffixed `(wave_b)`. Per-wave `main()` wrappers were
-  replaced by `wa_main`/`wb_main`/`wc_main`/`wd_main`; the unified entry
-  dispatches to them. `bsqlite` dependency merged (`source: .Blood`,
-  `caps: [.Clock, .Fs, .Random, .Stdio]`) and `package.lock` regenerated
-  (8 deps). `--purge-logs`/`--doctor-reset` now use the more complete wave-a
-  implementation (`cmd_purge_logs` remains available for compatibility); all
-  existing `engines_difftest.py` cases, including side effects, still match.
-- **Wave-e merge:** all `we_*` modules, `we_main.blood`, and
+  `starts_at`); wave-b module files renamed `wb_xray/wb_sem/wb_exact/wb_json/
+  wb_service.blood` to avoid the existing `json.blood`; wave-b test name
+  collision with `engines_tests.blood` suffixed `(wave_b)`. Per-wave `main()`
+  wrappers were replaced by `wa_main`/`wb_main`/`wc_main`/`wd_main`; the
+  unified entry dispatches to them. Unified dispatch now also routes wave-a
+  `apply|verify|disable|configure|retag-codex-threads` and
+  `--restore-codex-thread-db-backup`; wave-b `--print-token-xray
+  [--dashboard-state]`, `--xray-live`, `--semantic-quality-gate`,
+  `--local-day-key`, `--exact-cache-service`; wave-c `mcp-http`/`mcp-serve`
+  (and `--mcp-http`/`--mcp-serve`) to `wc_main` and
+  `--gate-*`/`gate`/`mcp`; wave-d `doctor-probe` to `wd_main`. Wave-c's
+  duplicated repo-intel port modules (`wc_ri`) were not copied: call sites
+  (`wc_mcp_http.blood`, `wave_c_tests.blood`, `wc_main.blood`) use the
+  existing `switchboard` repo-intel/`mcp_server.blood` symbols
+  (`Summary`, `build_summary`, `mcp_handle_line`, `mcp_serve`), avoiding
+  duplicate definitions. `wa_codex_db.blood` restore copy-failure error text
+  was aligned to the desktop oracle (no extra suffix) so both wave-a and
+  engine parity stay exact. `bsqlite` dependency is already present
+  (`source: .Blood`, `caps: [.Clock, .Fs, .Random, .Stdio]`), `package.lock`
+  remains the 8 verified deps, and wave-c's loopback TCP/HTTP uses
+  `std.sys.Net` under the existing `std.sys.Host` entry provider.
+- **Wave-e merge (gap-closed update):** all `we_*` modules (`we_json`,
+  `we_util`, `we_access`, `we_local`, `we_insights`, `we_savings`,
+  `we_activity`, `we_state`, `we_store`, `we_facts`), `we_main.blood`, and
   `wave_e_tests.blood` converted from `namespace wave_e` to `namespace
-  switchboard`. No symbol collisions were found (wave-e already prefixed every
-  helper/type `we_`/`We*`; test helpers `td`, `astr`, `arr_len`, `item_ids`,
-  `rec_ids`, `base_brief`, `we_str_or_arr`, `sav_base`, `anomaly_opts`, `tev`,
-  `snap_field`, `tags_of`, `tproj` are unique in the package). `main.blood`
-  was renamed `we_main.blood`, its standalone `pub fn main()` removed, and
-  its `WE_USAGE` updated to `switchboard`; `insights`, `briefing`, `savings`,
-  `activity` dispatch in `main.blood` to `we_main(args)` after doctor/rollback
-  and before generic `--flag` handling, preserving wave-e arg parsing/exit
-  codes (0 ok, 1 fixture read/parse error, 2 missing command). `we_json.blood`
-  was kept verbatim (no clash with core `json.blood`/ri/wb/wc/wd JSON modules).
-  No new dependencies. `parity/rust_oracle` + `parity/ts_oracle.mjs` copied
-  into `blood/parity`; `parity/wave_e_difftest.py` defaults to the unified
-  `./switchboard` binary and resolves oracle paths relative to `blood/parity`.
+  switchboard`. One collision resolved: the new test helper `jstr` in
+  `wave_e_tests.blood` collided with `ex_json.blood`'s `jstr` and was renamed
+  `we_t_jstr` (other wave-e helpers/types already use `we_`/`We*` prefixes).
+  `main.blood` was renamed `we_main.blood`, its standalone `pub fn main()`
+  removed, its `WE_USAGE` updated to `switchboard`, and its entry requirements
+  extended with `std.sys.Clock`; `insights`, `briefing`,
+  `savings`, `activity`, `dashboard`, `store`, `facts` dispatch in
+  `main.blood` to `we_main(args)` after doctor/rollback and before generic
+  `--flag` handling, preserving wave-e arg parsing/exit codes (0 ok, 1 fixture
+  read/parse error, 2 missing command). `dashboard` output feeds
+  `--print-token-xray --dashboard-state` (end-to-end verified). `we_json.blood`
+  has no clash with core `json.blood`/ri/wb/wc/wd JSON modules. No new
+  dependencies. `parity/rust_oracle` (incl. `state_harness.rs`),
+  `parity/ts_oracle.mjs`, and `parity/wave_e_difftest.py` copied/updated in
+  `blood/parity`; the difftest defaults to the unified `./switchboard` binary
+  and resolves oracle paths relative to `blood/parity`.
 
 ## Not ported yet
 
 This package covers the portable CLI core, the repository-intelligence engine
 surface, the read-only MCP server, the SBZ1 codec CLI, the desktop headless
 export/engine/client-cleanup flags, the extras bench/dashboard/selfcheck
-commands, wave-b analytics/cache flags + exact-cache library, wave-c promotion
-gates + Repo Memory MCP management, wave-d doctor + rollback center,
-wave-e insights/briefing/savings/activity, and pure engine policy logic. It
-intentionally does not include:
+commands, wave-a client cleanup/apply + Codex SQLite retag, wave-b
+analytics/cache flags + exact-cache library, wave-c promotion gates + Repo
+Memory MCP management/transports, wave-d doctor + rollback center, wave-e
+insights/briefing/savings/activity/dashboard/store/facts, and pure engine
+policy logic. The only intentionally unported items are non-portable or
+host-coupled:
 
-- Tauri desktop app, Workbench UI, native desktop shell/surfaces, and the
-  macOS app lifecycle.
-- Remaining `src-tauri` application logic: live adapter/install management,
-  runtime state/process supervision, live provider transport, credential/secret
-  store, provider-routing execution, compression-profile runtime commands, and
-  host-coupled engine runtime lifecycle/process control (Headroom).
-- Wave-a gaps: full Rust log prose parity (only Codex retag INFO line + log
-  file creation), backup UUID format/readdir order normalization, macOS
-  launchctl/LaunchAgents/keychain and Codex SQLite thread-provider retagging,
-  legacy storage migration, JSON5/YAML subset limits, and apply/configure
-  paths (client configuration, RTK/MarkItDown/Caveman enabling), plus partial
-  malformed-file error-text parity.
-- Wave-b gaps: `analytics_normalization` `local_day_key`/`is_today`; Token
-  X-Ray takes fixture JSON instead of `DashboardState` and live projection/
-  coalescer is library-only; semantic quality benchmark/promotion gate is
-  library-only; exact-cache service state JSON (`semantic-cache.json`, legacy
-  migration), in-memory counters and Tauri command wrappers.
-- Wave-c gaps: gateway loopback TCP probe is pure (CLI takes `probeReachable`);
-  MCP install/uninstall for Codex/OpenCode and marker/backup/restore semantics
-  extend Rust (Claude JSON/receipt bytes match Rust); parse note detail after
-  `path:` normalized; CLI `scannedAt` is `--now` or empty (no chrono
-  formatter).
-- Wave-d gaps: doctor runtime state is file-derived (`doctor-state.json`
-  overrides; no live proxy/process/launchctl/keychain/Tauri probing); simplified
-  connector detection; repair execution covers deterministic file actions and
-  reports runtime/client/install/ponytail actions deferred; rollback YAML marker
-  matching is line/scalar (JSON parses via Blood parser); Gemini native execute
-  is cleanup subset; Ponytail legacy migration not ported; keychain delete is
-  no-op on Linux; managedChanges inventory retains literal macOS strings while
-  backend targets use Linux paths.
-- Wave-e gaps: `insights::build_insights` extra runtime-missing/clients-missing
-  rules are Blood-tested only (oracle covers `generate_daily_insights`);
-  `state.rs` dashboard shaping and the rest of `state/` not ported; briefing
-  uses UTC day keys from RFC3339 fixture strings/timezone rather than chrono
-  `Local`; `analytics_store.rs` filesystem I/O (snapshot/event writes,
-  `prune_expired` deletes) represented by pure retention/path/preview helpers;
-  `activity_facts.rs` persistence (`activity-facts.json` schema v5 load/save,
-  512 KiB slot trim, purge reset) not ported (fixtures carry state across
-  ordered actions in memory); weekly totals/milestones are JSON-list ports
-  covered by Blood tests only.
-- MCP non-stdio transports, and mutating MCP tools (server is read-only by
-  design).
-- ICU `localeCompare` parity in some collation edge cases, and Node-style
-  stack-trace text for certain malformed inputs.
-- Network, process start, and provider traffic (all surfaces remain read-only /
-  observe-only or local-file based).
+- Tauri desktop window shell, Workbench UI, native desktop surfaces, and the
+  macOS app lifecycle (LaunchAgents/launchctl, AppState cache, macOS
+  `~/Library` cleanup, keychain/`secret-tool` invocation — Linux uses the
+  deterministic 0600 file-store keychain instead).
+- Live host/process/network integration by design: live adapter/install
+  management, runtime process supervision/restart, provider transport and
+  credential/secret-store traffic, provider-routing execution, compression
+  profile runtime commands, host-coupled Headroom lifecycle, and outbound
+  network traffic. Everything remains read-only/observe-only or local-file
+  based; wave-c may perform a local loopback TCP connect probe and serve/accept
+  loopback HTTP MCP on 127.0.0.1 only.
+- MCP transports beyond stdio and loopback HTTP, and mutating MCP tools (the
+  server is read-only by design).
+- ICU `localeCompare` collation edge cases, Node-style stack-trace text for
+  certain malformed inputs, and serde-strict error prose where Blood reports
+  equivalent but non-byte-identical diagnostics (JSON5/YAML parse prose).
+- Desktop IPC/Tauri command wrappers (no IPC surface exists in this native
+  CLI).
+
+Residual approximations inside otherwise-ported engines:
+
+- Wave-a: JSON5/YAML parser subset (merge keys `<<`, complex keys, tags beyond
+  `!!str`, folded paragraphs with multiple blanks, multiline flow collections);
+  some permission/IO read errors collapse to unchanged/warn; Codex SQLite
+  handles store version 5 only; log timestamps compared normalized; apply
+  parity oracle is `parity/vector_oracle` (desktop binary has no apply flags).
+- Wave-b: persisted exact-cache service counters/state v2 are a Blood extension
+  (Rust keeps counters in memory and writes v1); Blood service functions take
+  explicit `now_secs` for determinism while Rust uses wall clock.
+- Wave-c: Codex/OpenCode MCP install/uninstall and marker/backup/restore are
+  Blood extensions (Rust only writes Claude JSON and receipt; output remains
+  readable by the Rust registry); script/node resolution uses PWD + self path
+  in Rust candidate order; `probeReachable` stays accepted as a pure override
+  while absent values use the real loopback TCP probe.
+- Wave-d: process-by-inode (`/proc/<pid>/fd`) ownership and socket permission
+  checks not modeled; `doctor-state.json` overrides take precedence over
+  probing; connector evidence wording condensed vs every Rust platform branch
+  (no `--version` probing/Windows/VS Code extension profiling); repair execution
+  has no live process restart/launchd/editor-extension side effects, semantic
+  cache writes marker state only, RTK runtime binary is a deterministic script
+  stub; YAML marker matching shares wave-a's parser subset; Ponytail cleans the
+  two documented hosts only; Gemini native cleanup is a subset; `--platform
+  linux` rewrites inventory paths while dedicated backend targets remain Linux
+  paths.
+- Wave-e: `SavingsTracker::observe`/`ingest_native_rollups` internal counter
+  state machine is supplied via fixture `tracker` (shaping, merges, stats
+  overrides and baseline math are ported and oracle-checked); the rest of
+  `state/` (ToolManager runtime/process/memory/pricing caches, `AppState`
+  lifecycle, launch-profile persistence) is not ported;
+  `savings_history_cutoff_date` uses the debug-build rule (local today) from
+  fixture `now` (pass `cutoffDate` to pin); optional `analytics/retention.json`
+  is a Blood-side extension with Rust's 365/30/20000 defaults;
+  `activity-facts.json` is written as sorted-key pretty JSON (semantic serde
+  parity, not byte-identical); activity-facts purge reset covers the facts file
+  (not wider message-log/telemetry purge); briefing timezone fallback is the
+  chrono `%Z`-equivalent numeric offset label; `analytics_local.rs` is a no-op
+  stub in Rust.
 
 ## CI and lint configuration
 

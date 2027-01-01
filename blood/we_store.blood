@@ -1,0 +1,457 @@
+namespace switchboard
+
+// Filesystem persistence for analytics_store.rs:
+//   - save_daily_snapshot: <root>/analytics/daily-briefings/<day>.json (tmp+rename, then prune)
+//   - save_events: <root>/analytics/events/<utc-day>/<id>.json (tmp+rename, then prune)
+//   - list_daily_snapshots / list_events orderings, preview_clear, clear
+//   - prune_expired: 365-day daily snapshot window (local day), 30-day event
+//     directory window (UTC day), 20k max persisted events
+// Optional Blood-side retention config (`analytics/retention.json` or
+// `retention.json` under root): {dailyRetentionDays, eventRetentionDays,
+// maxPersistedEvents}; defaults match the Rust constants.
+
+pub struct WeRetention {
+    pub daily_days: i64,
+    pub event_days: i64,
+    pub max_events: u64,
+}
+
+pub fn we_store_retention_default() -> WeRetention {
+    WeRetention { daily_days: 365i64, event_days: 30i64, max_events: 20_000u64 }
+}
+
+pub fn we_ret_int(v: WeJVal, key: str, fb: i64) -> i64 {
+    match we_jfield(v.clone(), key.clone()) {
+        .Some(WeJVal.Num(t)) => we_parse_i64_plain(t),
+        _ => fb,
+    }
+}
+
+pub fn we_ret_u64(v: WeJVal, key: str, fb: u64) -> u64 {
+    match we_jfield(v.clone(), key.clone()) {
+        .Some(WeJVal.Num(t)) => we_parse_u64(t),
+        _ => fb,
+    }
+}
+
+pub fn we_store_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option<str>.Some(std.sys.Fs.read_text(path)?) } catch { e => Option<str>.None }
+}
+
+pub fn we_store_read_json(path: str) -> Option<WeJVal> needs { std.sys.Fs } {
+    match we_store_read_text(path) {
+        .Some(t) => we_json_parse(t),
+        .None => Option<WeJVal>.None,
+    }
+}
+
+pub fn we_store_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { e => false }
+}
+
+pub fn we_store_mkdirs(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch { e => false }
+}
+
+pub fn we_store_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch { e => false }
+}
+
+pub fn we_store_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { e => false }
+}
+
+// Rust writes to a sibling `.json.tmp` then renames it over the target.
+pub fn we_store_write_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    try {
+        std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text))?
+        std.sys.Fs.rename(tmp.clone(), path.clone())?
+        true
+    } catch { e => false }
+}
+
+pub fn we_store_list_entries(dir: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(dir)?) } catch { e => Option<Vec<std.sys.DirEntry>>.None }
+}
+
+pub fn we_store_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    match we_store_list_entries(dir) {
+        .Some(entries) => {
+            loop (i: u64 = 0) {
+                if i >= entries.len() { break }
+                out.push(entries[i].name.clone())
+                continue(i + 1)
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn we_store_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match we_store_list_entries(path) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn we_store_daily_dir(root: str) -> str {
+    "${root}/analytics/daily-briefings"
+}
+
+pub fn we_store_events_dir(root: str) -> str {
+    "${root}/analytics/events"
+}
+
+pub fn we_store_retention(root: str) -> WeRetention needs { std.sys.Fs } {
+    let paths: Vec<str> = Vec.new<str>()
+    paths.push("${root}/analytics/retention.json".clone())
+    paths.push("${root}/retention.json".clone())
+    let cfg: Option<WeJVal> = loop (i: u64 = 0) {
+        if i >= paths.len() { break Option<WeJVal>.None }
+        match we_store_read_json(paths[i].clone()) {
+            .Some(v) => { if we_jis_obj(v.clone()) { break Option<WeJVal>.Some(v) } }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    let base = we_store_retention_default()
+    match cfg {
+        .Some(c) => WeRetention {
+            daily_days: we_ret_int(c.clone(), "dailyRetentionDays".clone(), base.daily_days),
+            event_days: we_ret_int(c.clone(), "eventRetentionDays".clone(), base.event_days),
+            max_events: we_ret_u64(c.clone(), "maxPersistedEvents".clone(), base.max_events),
+        },
+        .None => base,
+    }
+}
+
+pub fn we_store_daily_cutoff(now_day_key: str, days: i64) -> str {
+    we_add_days_key(now_day_key, 0i64 - days)
+}
+
+pub fn we_store_event_cutoff(now_secs: i64, days: i64) -> str {
+    let utc_day = we_day_from_days(we_floor_div(now_secs, 86400i64))
+    we_add_days_key(utc_day, 0i64 - days)
+}
+
+// prune_expired(root, now): removes expired snapshots and event day folders.
+pub fn we_store_prune(root: str, now_secs: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let ret = we_store_retention(root.clone())
+    let now_local_day = we_local_day_key_now(now_secs)
+    let daily_cutoff = we_store_daily_cutoff(now_local_day, ret.daily_days)
+    let mut_removed: u64 = 0u64
+    let snaps = we_store_list_snapshots(root.clone())
+    loop (i: u64 = 0) {
+        if i >= snaps.len() { break }
+        let day = we_s_or(snaps[i].clone(), "dayKey".clone(), "".clone())
+        if day < daily_cutoff {
+            match we_snapshot_path(root.clone(), day) {
+                .Some(p) => { if we_store_remove_file(p) { mut_removed = mut_removed + 1u64 } }
+                .None => {}
+            }
+        }
+        continue(i + 1)
+    }
+    let event_cutoff = we_store_event_cutoff(now_secs, ret.event_days)
+    let ev_dir = we_store_events_dir(root)
+    if we_store_exists(ev_dir.clone()) {
+        let names = we_store_dir_names(ev_dir.clone())
+        loop (j: u64 = 0) {
+            if j >= names.len() { break }
+            let name = names[j].clone()
+            if we_safe_day_key(name.clone()) && name < event_cutoff {
+                let full = "${ev_dir}/${name}"
+                if we_store_is_dir(full.clone()) {
+                    if we_store_remove_tree(full) { mut_removed = mut_removed + 1u64 }
+                }
+            }
+            continue(j + 1)
+        }
+    }
+    mut_removed
+}
+
+// save_daily_snapshot(root, briefing)
+pub fn we_store_save_snapshot(root: str, briefing: WeJVal, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let day_key = we_s_or(briefing.clone(), "dayKey".clone(), "".clone())
+    if !we_safe_day_key(day_key.clone()) { return false }
+    if !we_store_mkdirs(we_store_daily_dir(root.clone())) { return false }
+    let path = match we_snapshot_path(root.clone(), day_key) { .Some(p) => p, .None => return false }
+    if !we_store_write_atomic(path, we_jpretty(briefing)) { return false }
+    let _ = we_store_prune(root, now_secs)
+    true
+}
+
+// save_events(root, events)
+pub fn we_store_save_events(root: str, events: Vec<WeJVal>, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ret = we_store_retention(root.clone())
+    if events.len() == 0u64 {
+        let _ = we_store_prune(root, now_secs)
+        return true
+    }
+    if !we_store_mkdirs(we_store_events_dir(root.clone())) { return false }
+    let mut_count: u64 = 0u64
+    let mut_ok = true
+    loop (i: u64 = 0) {
+        if i >= events.len() || mut_count >= ret.max_events { break }
+        let ev = events[i].clone()
+        let id = we_s_or(ev.clone(), "id".clone(), "".clone())
+        let occurred = we_s_or(ev.clone(), "occurredAt".clone(), "".clone())
+        let path_opt = we_event_path(root.clone(), id.clone(), occurred.clone())
+        match path_opt {
+            .Some(path) => {
+                if !we_store_mkdirs(we_event_parent_dir(root.clone(), occurred.clone())) {
+                    mut_ok = false
+                } else if !we_store_write_atomic(path, we_jpretty(ev)) {
+                    mut_ok = false
+                }
+                mut_count = mut_count + 1u64
+            }
+            .None => { mut_ok = false }
+        }
+        continue(i + 1)
+    }
+    let _ = we_store_prune(root, now_secs)
+    mut_ok
+}
+
+pub fn we_event_parent_dir(root: str, occurred_at: str) -> str {
+    "${root}/analytics/events/${we_ts_day_key(occurred_at)}"
+}
+
+pub fn we_ends_with(s: str, suffix: str) -> bool {
+    let n = s.len()
+    let m = suffix.len()
+    if m > n { return false }
+    we_starts_at(s, n - m, suffix)
+}
+
+pub fn sort_snapshots_desc(items: Vec<WeJVal>) -> Vec<WeJVal> {
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        out.push(items[i].clone())
+        continue(i + 1)
+    }
+    out.sort_by(|a: WeJVal, b: WeJVal| -> Ordering {
+        let ka = we_s_or(a.clone(), "dayKey".clone(), "".clone())
+        let kb = we_s_or(b.clone(), "dayKey".clone(), "".clone())
+        if ka > kb { Ordering.Less }
+        else if ka < kb { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    out
+}
+
+// list_daily_snapshots(root): parsed snapshots sorted by dayKey descending
+pub fn we_store_list_snapshots(root: str) -> Vec<WeJVal> needs { std.sys.Fs } {
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    let dir = we_store_daily_dir(root)
+    if !we_store_exists(dir.clone()) { return out }
+    let names = we_store_dir_names(dir.clone())
+    loop (i: u64 = 0) {
+        if i >= names.len() { break }
+        let name = names[i].clone()
+        if !we_ends_with(name.clone(), ".json".clone()) { continue(i + 1) }
+        match we_store_read_json("${dir}/${name}") {
+            .Some(v) => {
+                if we_jis_obj(v.clone()) {
+                    let dk = we_s_or(v.clone(), "dayKey".clone(), "".clone())
+                    if we_safe_day_key(dk) { out.push(v) }
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    sort_snapshots_desc(out)
+}
+
+pub fn we_store_list_snapshot_days(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let snaps = we_store_list_snapshots(root)
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= snaps.len() { break }
+        out.push(we_s_or(snaps[i].clone(), "dayKey".clone(), "".clone()))
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn sort_events(items: Vec<WeJVal>, max_events: u64) -> Vec<WeJVal> {
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        out.push(items[i].clone())
+        continue(i + 1)
+    }
+    out.sort_by(|a: WeJVal, b: WeJVal| -> Ordering {
+        let ta = we_ts_secs(we_s_or(a.clone(), "occurredAt".clone(), "".clone()))
+        let tb = we_ts_secs(we_s_or(b.clone(), "occurredAt".clone(), "".clone()))
+        if ta > tb { return Ordering.Less }
+        if ta < tb { return Ordering.Greater }
+        let ia = we_s_or(a.clone(), "id".clone(), "".clone())
+        let ib = we_s_or(b.clone(), "id".clone(), "".clone())
+        if ia > ib { Ordering.Less }
+        else if ia < ib { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let truncated: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= out.len() || j >= max_events { break }
+        truncated.push(out[j].clone())
+        continue(j + 1)
+    }
+    truncated
+}
+
+// list_events(root): parsed events sorted occurredAt desc then id desc
+pub fn we_store_list_events(root: str) -> Vec<WeJVal> needs { std.sys.Fs } {
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    let dir = we_store_events_dir(root.clone())
+    if !we_store_exists(dir.clone()) { return out }
+    let day_names = we_store_dir_names(dir.clone())
+    loop (i: u64 = 0) {
+        if i >= day_names.len() { break }
+        let day_key = day_names[i].clone()
+        if !we_safe_day_key(day_key.clone()) { continue(i + 1) }
+        let day_path = "${dir}/${day_key}"
+        if !we_store_is_dir(day_path.clone()) { continue(i + 1) }
+        let files = we_store_dir_names(day_path.clone())
+        loop (j: u64 = 0) {
+            if j >= files.len() { break }
+            let fname = files[j].clone()
+            if !we_ends_with(fname.clone(), ".json".clone()) { continue(j + 1) }
+            match we_store_read_json("${day_path}/${fname}") {
+                .Some(v) => {
+                    if we_jis_obj(v.clone()) {
+                        let sv = we_u64(v.clone(), "schemaVersion".clone())
+                        let id = we_s_or(v.clone(), "id".clone(), "".clone())
+                        let occurred = we_s_or(v.clone(), "occurredAt".clone(), "".clone())
+                        if sv == 1u64 && we_safe_event_id(id) && we_ts_day_key(occurred) == day_key {
+                            out.push(v)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            continue(j + 1)
+        }
+        continue(i + 1)
+    }
+    sort_events(out, we_store_retention(root).max_events)
+}
+
+pub fn we_store_preview_json(briefing_count: u64, event_count: u64, day_keys: Vec<str>) -> WeJVal {
+    let dk: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= day_keys.len() { break }
+        dk.push(WeJVal.Str(day_keys[i].clone()))
+        continue(i + 1)
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "briefingCount".clone(), val: WeJVal.Num("${briefing_count}") })
+    f.push(WeJMember { key: "eventCount".clone(), val: WeJVal.Num("${event_count}") })
+    f.push(WeJMember { key: "dayKeys".clone(), val: WeJVal.Arr(dk) })
+    f.push(WeJMember { key: "scope".clone(), val: WeJVal.Str("daily_usage_briefing_snapshots_and_normalized_events".clone()) })
+    f.push(WeJMember { key: "detail".clone(), val: WeJVal.Str("Deletes content-free daily briefing snapshots and normalized analytics events only. Prompts, responses, credentials, and the savings attribution ledger are never included in this scope.".clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_store_preview(root: str) -> WeJVal needs { std.sys.Fs } {
+    let days = we_store_list_snapshot_days(root.clone())
+    let events = we_store_list_events(root)
+    we_store_preview_json(days.len(), events.len(), days)
+}
+
+pub fn we_store_clear(root: str) -> WeJVal needs { std.sys.Fs } {
+    let preview = we_store_preview(root.clone())
+    let daily = we_store_daily_dir(root.clone())
+    if we_store_exists(daily.clone()) { let _ = we_store_remove_tree(daily) }
+    let events = we_store_events_dir(root)
+    if we_store_exists(events.clone()) { let _ = we_store_remove_tree(events) }
+    preview
+}
+
+pub fn we_store_walk_files(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let names = we_store_dir_names(dir.clone())
+    loop (i: u64 = 0) {
+        if i >= names.len() { break }
+        let name = names[i].clone()
+        let full = "${dir}/${name}"
+        let sub = if prefix.len() == 0u64 { name.clone() } else { "${prefix}/${name}" }
+        match we_store_list_entries(full.clone()) {
+            .Some(_) => we_store_walk_files(full, sub, mut out),
+            .None => out.push(sub),
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn we_store_list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if !we_store_exists(root.clone()) { return out }
+    we_store_walk_files(root, "".clone(), mut out)
+    out.sort()
+    out
+}
+
+// ---------- CLI fixture ops ----------
+
+pub fn we_store_op_json(doc: WeJVal, now_secs: i64) -> WeJVal needs { std.sys.Fs, std.sys.Clock } {
+    let root = we_s_or(doc.clone(), "root".clone(), "/tmp/we-store".clone())
+    let op = we_s_or(doc.clone(), "op".clone(), "save_snapshot".clone())
+    if op == "save_snapshot" {
+        let briefing = match we_jfield(doc.clone(), "briefing".clone()) { .Some(b) => b, .None => WeJVal.Null }
+        let ok = we_store_save_snapshot(root, briefing, now_secs)
+        return WeJVal.Bool(ok)
+    }
+    if op == "save_events" {
+        let events = we_arr(doc.clone(), "events".clone())
+        let ok = we_store_save_events(root, events, now_secs)
+        return WeJVal.Bool(ok)
+    }
+    if op == "list_snapshots" {
+        return WeJVal.Arr(we_store_list_snapshots(root))
+    }
+    if op == "list_snapshot_days" {
+        return we_str_vec_json(we_store_list_snapshot_days(root))
+    }
+    if op == "list_events" {
+        return WeJVal.Arr(we_store_list_events(root))
+    }
+    if op == "list_files" {
+        return we_str_vec_json(we_store_list_files(root))
+    }
+    if op == "preview" {
+        return we_store_preview(root)
+    }
+    if op == "clear" {
+        return we_store_clear(root)
+    }
+    if op == "prune" {
+        let removed = we_store_prune(root, now_secs)
+        return WeJVal.Num("${removed}")
+    }
+    if op == "retention" {
+        let r = we_store_retention(root)
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "dailyRetentionDays".clone(), val: WeJVal.Num("${r.daily_days}") })
+        f.push(WeJMember { key: "eventRetentionDays".clone(), val: WeJVal.Num("${r.event_days}") })
+        f.push(WeJMember { key: "maxPersistedEvents".clone(), val: WeJVal.Num("${r.max_events}") })
+        return WeJVal.Obj(f)
+    }
+    WeJVal.Bool(false)
+}

@@ -1,0 +1,1625 @@
+namespace switchboard
+// Client setup apply/verify flows (client_setup_apply, client_setup_verify,
+// client_provider_configs, continue/aider/goose provider configs, sidecar).
+// Uses `fails { WaErr }` internally; public entry points return Result<T, str>.
+
+pub struct WaErr {
+    pub msg: str,
+}
+
+pub struct WaChanges {
+    pub changed: Vec<str>,
+    pub backups: Vec<str>,
+}
+
+pub fn wa_changes_empty() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    WaChanges { changed: Vec.new<str>(), backups: Vec.new<str>() }
+}
+
+pub fn wa_changes_merge(a: WaChanges, b: WaChanges) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let out = WaChanges { changed: Vec.new<str>(), backups: Vec.new<str>() }
+    loop (i: u64 = 0) {
+        if i >= a.changed.len() { break }
+        out.changed.push(a.changed[i].clone())
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= a.backups.len() { break }
+        out.backups.push(a.backups[i].clone())
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= b.changed.len() { break }
+        out.changed.push(b.changed[i].clone())
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= b.backups.len() { break }
+        out.backups.push(b.backups[i].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+// ---- paths ----
+
+pub fn wa_default_headroom_root_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wa_joinp(wa_app_data_dir(), "headroom")
+}
+
+pub fn wa_default_headroom_rtk_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wa_joinp(wa_joinp(wa_default_headroom_root_dir(), "bin"), "rtk")
+}
+
+pub fn wa_default_headroom_managed_python_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wa_joinp(wa_joinp(wa_joinp(wa_default_headroom_root_dir(), "runtime"), "venv"), "bin/python3")
+}
+
+pub fn wa_markitdown_entrypoint_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wa_joinp(wa_joinp(wa_joinp(wa_default_headroom_root_dir(), "runtime"), "venv"), "bin/markitdown")
+}
+
+pub fn wa_markitdown_shim_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wa_joinp(wa_joinp(wa_default_headroom_root_dir(), "bin"), "markitdown")
+}
+
+pub fn wa_resolve_default_shell_targets() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let ids: Vec<str> = Vec.new<str>()
+    ids.push("managed_rtk")
+    ids.push("claude_code")
+    let targets = wa_discover_managed_shell_targets(ids)
+    if targets.len() == 0u64 {
+        return wa_default_shell_targets_for_family(wa_detect_shell_family())
+    }
+    wa_dedupe_paths(targets)
+}
+
+// ---- JSON helpers ----
+
+pub fn wa_json_obj_load(path: str, empty_on_missing: bool) -> WaJVal needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    if !wa_path_exists(path.clone()) {
+        if empty_on_missing { return WaJVal.Obj(Vec.new<WaJMember>()) }
+        return WaJVal.Obj(Vec.new<WaJMember>())
+    }
+    let raw = match wa_read_text(path.clone()) {
+        .Some(r) => r,
+        .None => fail WaErr { msg: "reading ${path}" },
+    }
+    let parsed = match wa_json_parse(raw) {
+        .Some(v) => v,
+        .None => fail WaErr { msg: "parsing ${path} failed (JSON/JSON5); refusing to overwrite potentially valid user settings" },
+    }
+    if !wa_jis_obj(parsed.clone()) {
+        fail WaErr { msg: "${path} must contain a top-level JSON object" }
+    }
+    parsed
+}
+
+fn wa_json_write_pretty_checked(path: str, v: WaJVal) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    match wa_path_parent(path.clone()) {
+        .Some(par) => {
+            if !wa_make_dir_all(par) { fail WaErr { msg: "creating ${path} parent" } }
+        }
+        .None => {}
+    }
+    if !wa_write_json_pretty(path.clone(), v) {
+        fail WaErr { msg: "writing ${path}" }
+    }
+}
+
+// ---- Claude settings ----
+
+pub fn wa_configure_claude_settings_env(env_key: str, env_value: str) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let settings_path = wa_claude_settings_path()
+    let content = wa_json_obj_load(settings_path.clone(), true)?
+    let root0 = wa_jobj_members(wa_jclone(content.clone()))
+    let env_opt = wa_jm_get(root0.clone(), "env")
+    let env_val = match env_opt {
+        .Some(ev) => {
+            if wa_jis_obj(ev.clone()) { ev } else { WaJVal.Obj(Vec.new<WaJMember>()) }
+        }
+        .None => WaJVal.Obj(Vec.new<WaJMember>()),
+    }
+    let env_ms = wa_jobj_members(wa_jclone(env_val.clone()))
+    // compare existing string
+    let changed = true
+    match wa_jm_get(env_ms.clone(), env_key.clone()) {
+        .Some(existing) => {
+            match wa_jstr(existing) {
+                .Some(s) => { if s == env_value { changed = false } }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !changed { return wa_changes_empty() }
+    let _ = wa_jm_set(mut env_ms, env_key.clone(), WaJVal.Str(env_value.clone()))
+    let _ = wa_jm_set(mut root0, "env".clone(), WaJVal.Obj(env_ms))
+    match wa_path_parent(settings_path.clone()) {
+        .Some(par) => {
+            if !wa_make_dir_all(par) { fail WaErr { msg: "creating ${settings_path} parent" } }
+        }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(settings_path.clone())
+    wa_json_write_pretty_checked(settings_path.clone(), WaJVal.Obj(root0))?
+    let out = wa_changes_empty()
+    out.changed.push(settings_path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_ensure_claude_settings_hook(hook_path: str, matcher: str, marker: str) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let settings_path = wa_claude_settings_path()
+    let content = wa_json_obj_load(settings_path.clone(), true)?
+    if wa_claude_hook_present_in_value(content.clone(), hook_path.clone()) {
+        return wa_changes_empty()
+    }
+    let root0 = wa_jobj_members(wa_jclone(content.clone()))
+    let hooks_opt = wa_jm_get(root0.clone(), "hooks")
+    let hooks_val = match hooks_opt {
+        .Some(hv) => { if wa_jis_obj(hv.clone()) { hv } else { WaJVal.Obj(Vec.new<WaJMember>()) } }
+        .None => WaJVal.Obj(Vec.new<WaJMember>()),
+    }
+    let hooks_ms = wa_jobj_members(wa_jclone(hooks_val.clone()))
+    let pt_opt = wa_jm_get(hooks_ms.clone(), "PreToolUse")
+    let pt_arr = match pt_opt {
+        .Some(pv) => { if wa_jis_arr(pv.clone()) { wa_jarr(pv) } else { Vec.new<WaJVal>() } }
+        .None => Vec.new<WaJVal>(),
+    }
+    let kept: Vec<WaJVal> = Vec.new<WaJVal>()
+    loop (i: u64 = 0) {
+        if i >= pt_arr.len() { break }
+        if !wa_entry_contains_hook(pt_arr[i].clone(), marker.clone()) {
+            kept.push(move wa_jclone(pt_arr[i]))
+        }
+        continue(i + 1)
+    }
+    // entry {hooks:[{command, type}], matcher}
+    let hk: Vec<WaJMember> = Vec.new<WaJMember>()
+    hk.push(move WaJMember { key: "command".clone(), val: WaJVal.Str(hook_path.clone()) })
+    hk.push(move WaJMember { key: "type".clone(), val: WaJVal.Str("command".clone()) })
+    let hk_arr: Vec<WaJVal> = Vec.new<WaJVal>()
+    hk_arr.push(move WaJVal.Obj(hk))
+    let entry: Vec<WaJMember> = Vec.new<WaJMember>()
+    entry.push(move WaJMember { key: "hooks".clone(), val: WaJVal.Arr(hk_arr) })
+    entry.push(move WaJMember { key: "matcher".clone(), val: WaJVal.Str(matcher.clone()) })
+    kept.push(move WaJVal.Obj(entry))
+    let _ = wa_jm_set(mut hooks_ms, "PreToolUse".clone(), WaJVal.Arr(kept))
+    let _ = wa_jm_set(mut root0, "hooks".clone(), WaJVal.Obj(hooks_ms))
+    match wa_path_parent(settings_path.clone()) {
+        .Some(par) => {
+            if !wa_make_dir_all(par) { fail WaErr { msg: "creating ${settings_path} parent" } }
+        }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(settings_path.clone())
+    wa_json_write_pretty_checked(settings_path.clone(), WaJVal.Obj(root0))?
+    let out = wa_changes_empty()
+    out.changed.push(settings_path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_configure_vscode_legacy_keys() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let path = wa_vscode_settings_path()
+    if !wa_path_exists(path.clone()) { return wa_changes_empty() }
+    let raw = match wa_read_text(path.clone()) {
+        .Some(r) => r,
+        .None => fail WaErr { msg: "reading ${path}" },
+    }
+    let parsed = match wa_json_parse(raw) {
+        .Some(v) => v,
+        .None => fail WaErr { msg: "parsing ${path} failed (JSON/JSON5); refusing to overwrite potentially valid user settings" },
+    }
+    if !wa_jis_obj(parsed.clone()) { fail WaErr { msg: "${path} must contain a top-level JSON object" } }
+    let ms = wa_jobj_members(wa_jclone(parsed.clone()))
+    let changed = false
+    let keys: Vec<str> = Vec.new<str>()
+    keys.push("openai.baseUrl")
+    keys.push("anthropic.baseUrl")
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        match wa_jm_get(ms.clone(), keys[i].clone()) {
+            .Some(v) => {
+                match wa_jstr(v) {
+                    .Some(s) => {
+                        if s == HEADROOM_BASE_URL {
+                            let _ = wa_jm_remove(mut ms, keys[i].clone())
+                            changed = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    if !changed { return wa_changes_empty() }
+    let _ = wa_path_parent(path.clone())
+    let backup = wa_backup_if_exists(path.clone())
+    wa_json_write_pretty_checked(path.clone(), WaJVal.Obj(ms))?
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_configure_vscode_settings() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let env = wa_configure_claude_settings_env("ANTHROPIC_BASE_URL", HEADROOM_BASE_URL)?
+    let legacy = wa_configure_vscode_legacy_keys()?
+    wa_changes_merge(env, legacy)
+}
+
+// ---- shell blocks ----
+
+pub fn wa_configure_shell_block(targets: Vec<str>, block_id: str, block_body: str) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let out = wa_changes_empty()
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        let r = wa_upsert_managed_block(targets[i].clone(), block_id.clone(), block_body.clone())
+        if r.changed {
+            out.changed.push(targets[i].clone())
+            match r.backup {
+                .Some(b) => out.backups.push(b),
+                .None => {}
+            }
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+fn wa_state_enabled(state: WaState, key: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    wa_state_contains(state.configured, key)
+}
+
+pub fn wa_ensure_rtk_integrations_for_targets(state: WaState, rtk_path: str, python_path: str, targets: Vec<str>) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    if state.rtk_disabled || !wa_path_exists(rtk_path.clone()) {
+        return wa_changes_empty()
+    }
+    let bin_dir = match wa_path_parent(rtk_path.clone()) {
+        .Some(p) => p,
+        .None => fail WaErr { msg: "managed RTK path ${rtk_path} is missing a parent directory" },
+    }
+    let path_value = wa_shell_quote(bin_dir.clone())
+    let out = wa_configure_shell_block(targets, "managed_rtk".clone(), "export PATH=\"${path_value}:$$PATH\"".clone())
+    // claude code hook
+    let hook_path = wa_headroom_rtk_hook_path()
+    let hook_body = wa_build_headroom_rtk_hook(rtk_path.clone(), python_path.clone())
+    let hr = wa_write_file_if_changed(hook_path.clone(), hook_body)
+    if hr.changed {
+        out.changed.push(hook_path.clone())
+        match hr.backup {
+            .Some(b) => out.backups.push(b),
+            .None => {}
+        }
+    }
+    let settings = wa_ensure_claude_settings_hook(hook_path, "Bash".clone(), "headroom-rtk-rewrite.sh".clone())?
+    out = wa_changes_merge(out, settings)
+    if wa_state_enabled(wa_state_clone(state), "codex_cli") {
+        let agents = wa_rtk_codex_agents_path()
+        let r = wa_upsert_managed_block(agents.clone(), "rtk".clone(), wa_build_rtk_codex_nudge(rtk_path))
+        if r.changed {
+            out.changed.push(agents.clone())
+            match r.backup {
+                .Some(b) => out.backups.push(b),
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+// ---- Codex provider config ----
+
+fn wa_codex_uses_chatgpt_auth() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_joinp(wa_codex_home(), "auth.json")
+    let raw = match wa_read_text(path.clone()) { .Some(r) => r, .None => return false }
+    let v = match wa_json_parse(raw) { .Some(x) => x, .None => return false }
+    if !wa_jis_obj(v.clone()) { return false }
+    match wa_jget(v.clone(), "auth_mode") {
+        .Some(mv) => match wa_jstr(mv) {
+            .Some(mode) => return wa_ascii_lower(mode) == "chatgpt",
+            .None => {}
+        }
+        .None => {}
+    }
+    match wa_jget(v.clone(), "tokens") {
+        .Some(tv) => {
+            if wa_jis_obj(tv.clone()) {
+                match wa_jget(tv, "account_id") {
+                    .Some(av) => match wa_jstr(av) {
+                        .Some(id) => return id.len() > 0u64,
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+fn wa_codex_root_body() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    "model_provider = \"headroom\"\nopenai_base_url = \"${HEADROOM_OPENAI_BASE_URL}\"".clone()
+}
+
+fn wa_codex_table_body(requires_auth: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let base = "[model_providers.headroom]\nname = \"Headroom persistent proxy\"\nbase_url = \"${HEADROOM_OPENAI_BASE_URL}\"\nsupports_websockets = true".clone()
+    if requires_auth { return "${base}\nrequires_openai_auth = true".clone() }
+    base
+}
+
+fn wa_codex_marker_block(block_id: str, body: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let st = wa_marker_start("ai-switchboard".clone(), block_id.clone())
+    let en = wa_marker_end("ai-switchboard".clone(), block_id.clone())
+    "${st}\n${body}\n${en}\n".clone()
+}
+
+fn wa_render_codex_config(existing: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let stripped = wa_strip_codex_managed_toml(existing)
+    let mid = stripped.trim()
+    let out = wa_codex_marker_block("codex_cli".clone(), wa_codex_root_body())
+    if mid.len() > 0u64 {
+        out = "${out}\n${mid}\n"
+    }
+    out = "${out}\n"
+    out = "${out}${wa_codex_marker_block("codex_cli_provider".clone(), wa_codex_table_body(wa_codex_uses_chatgpt_auth()))}"
+    out
+}
+
+pub fn wa_configure_codex_provider_block() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let path = wa_codex_config_path()
+    match wa_path_parent(path.clone()) {
+        .Some(par) => {
+            if !wa_make_dir_all(par) { fail WaErr { msg: "creating ${path} parent" } }
+        }
+        .None => {}
+    }
+    let existing: str = if wa_path_exists(path.clone()) {
+        match wa_read_text(path.clone()) {
+            .Some(r) => r,
+            .None => fail WaErr { msg: "reading ${path}" },
+        }
+    } else { "".clone() }
+    let updated = wa_render_codex_config(existing.clone())
+    if updated == existing { return wa_changes_empty() }
+    let backup = wa_backup_if_exists(path.clone())
+    if !wa_write_text(path.clone(), updated) { fail WaErr { msg: "writing ${path}" } }
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_codex_provider_block_matches() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_codex_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let content = wa_read_text(path) ?? ""
+    let base_url = "base_url = \"${HEADROOM_OPENAI_BASE_URL}\""
+    let openai_base = "openai_base_url = \"${HEADROOM_OPENAI_BASE_URL}\""
+    let root_ok = wa_marker_block_contains(content.clone(), "codex_cli".clone(), "model_provider = \"headroom\"".clone()) && wa_marker_block_contains(content.clone(), "codex_cli".clone(), openai_base)
+    let table_ok = wa_marker_block_contains(content, "codex_cli_provider".clone(), base_url)
+    root_ok && table_ok
+}
+
+// ---- OpenCode / Windsurf / Zed ----
+
+const OPENCODE_PROVIDER_JSON: str = "{\"models\":{\"headroom\":{\"name\":\"Headroom Router\"}},\"name\":\"AI Switchboard\",\"npm\":\"@ai-sdk/openai\",\"options\":{\"baseURL\":\"http://127.0.0.1:6767/v1\"}}"
+
+pub fn wa_configure_opencode_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let path = wa_opencode_config_path()
+    let root = wa_json_obj_load(path.clone(), true)?
+    let ms = wa_jobj_members(wa_jclone(root.clone()))
+    let prov_opt = wa_jm_get(ms.clone(), "provider".clone())
+    let prov_val = match prov_opt {
+        .Some(pv) => pv,
+        .None => WaJVal.Obj(Vec.new<WaJMember>()),
+    }
+    if !wa_jis_obj(prov_val.clone()) {
+        fail WaErr { msg: "${path} provider key must be an object before Switchboard can manage OpenCode." }
+    }
+    let pms = wa_jobj_members(wa_jclone(prov_val.clone()))
+    let next = wa_json_parse(OPENCODE_PROVIDER_JSON.clone()) ?? WaJVal.Null
+    let changed = true
+    match wa_jm_get(pms.clone(), "headroom".clone()) {
+        .Some(existing) => { if wa_jpretty(existing) == wa_jpretty(next.clone()) { changed = false } }
+        .None => {}
+    }
+    if !changed { return wa_changes_empty() }
+    let _ = wa_jm_set(mut pms, "headroom".clone(), next)
+    let _ = wa_jm_set(mut ms, "provider".clone(), WaJVal.Obj(pms))
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(path.clone())
+    wa_json_write_pretty_checked(path.clone(), WaJVal.Obj(ms))?
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_opencode_provider_config_matches() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_opencode_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let root = match wa_json_parse(raw) { .Some(v) => v, .None => return false }
+    match wa_jget(root.clone(), "provider") {
+        .Some(pv) => {
+            if !wa_jis_obj(pv.clone()) { return false }
+            match wa_jget(pv, "headroom") {
+                .Some(av) => {
+                    let expected = wa_json_parse(OPENCODE_PROVIDER_JSON.clone()) ?? WaJVal.Null
+                    wa_jpretty(av) == wa_jpretty(expected)
+                }
+                .None => false,
+            }
+        }
+        .None => false,
+    }
+}
+
+fn wa_json_set_string(ms: Vec<WaJMember>, key: str, value: str) -> (Vec<WaJMember>, bool) {
+    let cp: Vec<WaJMember> = Vec.new<WaJMember>()
+    loop (i: u64 = 0) {
+        if i >= ms.len() { break }
+        cp.push(move WaJMember { key: ms[i].key.clone(), val: wa_jclone(ms[i].val.clone()) })
+        continue(i + 1)
+    }
+    match wa_jm_get(cp.clone(), key.clone()) {
+        .Some(v) => {
+            match wa_jstr(v) {
+                .Some(s) => { if s == value { return (cp, false) } }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let _ = wa_jm_set(mut cp, key, WaJVal.Str(value.clone()))
+    (cp, true)
+}
+
+fn wa_configure_marker_settings(path: str, suffix: str, target_desc: str) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let root = wa_json_obj_load(path.clone(), true)?
+    let ms = wa_jobj_members(wa_jclone(root))
+    let marker = "ai-switchboard:${suffix}"
+    let ks = "// >>> ${marker} >>>"
+    let ke = "// <<< ${marker} <<<"
+    let (ms1, c1) = wa_json_set_string(ms, ks, "Managed by AI Switchboard for ${target_desc}.".clone())
+    let (ms2, c2) = wa_json_set_string(ms1, "anthropic.baseUrl".clone(), HEADROOM_BASE_URL.clone())
+    let (ms3, c3) = wa_json_set_string(ms2, ke, "End of managed block.".clone())
+    if !(c1 || c2 || c3) { return wa_changes_empty() }
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(path.clone())
+    wa_json_write_pretty_checked(path.clone(), WaJVal.Obj(ms3))?
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+fn wa_marker_settings_matches(path: str, suffix: str) -> bool needs { std.sys.Fs } {
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let root = match wa_json_parse(raw) { .Some(v) => v, .None => return false }
+    if !wa_jis_obj(root.clone()) { return false }
+    let marker = "ai-switchboard:${suffix}"
+    let has_markers = wa_jget(root.clone(), "// >>> ${marker} >>>".clone()) is .Some(_) && wa_jget(root.clone(), "// <<< ${marker} <<<".clone()) is .Some(_)
+    if !has_markers { return false }
+    match wa_jget(root, "anthropic.baseUrl".clone()) {
+        .Some(v) => match wa_jstr(v) {
+            .Some(s) => s == HEADROOM_BASE_URL,
+            .None => false,
+        }
+        .None => false,
+    }
+}
+
+pub fn wa_configure_windsurf_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    wa_configure_marker_settings(wa_windsurf_config_path(), "windsurf".clone(), "Windsurf".clone())?
+}
+
+pub fn wa_configure_zed_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    wa_configure_marker_settings(wa_zed_config_path(), "zed".clone(), "Zed".clone())?
+}
+
+// ---- Grok ----
+
+fn wa_apply_grok_marker_start() -> str { "# >>> ai-switchboard:grok >>>".clone() }
+fn wa_apply_grok_marker_end() -> str { "# <<< ai-switchboard:grok <<<".clone() }
+fn wa_apply_grok_endpoint_line() -> str { "models_base_url = \"${HEADROOM_OPENAI_BASE_URL}\"".clone() }
+
+fn wa_apply_grok_managed_block_present(raw: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    wa_contains(raw.clone(), wa_apply_grok_marker_start()) && wa_contains(raw, wa_apply_grok_marker_end())
+}
+
+fn wa_apply_grok_managed_block_contains_endpoint(raw: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let start_marker = wa_apply_grok_marker_start()
+    let end_marker = wa_apply_grok_marker_end()
+    let start = match wa_find_opt(raw.clone(), start_marker.clone()) { .Some(s) => s, .None => return false }
+    let end_rel = match wa_find_opt(raw[start..raw.len()], end_marker) { .Some(e) => e, .None => return false }
+    wa_contains(raw[start..start + end_rel], wa_apply_grok_endpoint_line())
+}
+
+fn wa_apply_grok_section_bounds(lines: Vec<str>) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let start: u64 = loop (i: u64 = 0) {
+        if i >= lines.len() { break std.u64.MAX }
+        if lines[i].trim() == "[endpoints]" { break i }
+        continue(i + 1)
+    }
+    if start == std.u64.MAX { return .None }
+    let end: u64 = loop (i: u64 = start + 1u64) {
+        if i >= lines.len() { break lines.len() }
+        let t = lines[i].trim()
+        if wa_starts_at(t, 0, "[") && !wa_starts_at(t, 0, "#") { break i }
+        continue(i + 1)
+    }
+    .Some((start, end))
+}
+
+fn wa_apply_grok_endpoint_line_in_section(lines: Vec<str>, start: u64, end: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    loop (i: u64 = start + 1u64) {
+        if i >= end { break }
+        let t = std.text.trim_start(lines[i].clone())
+        if wa_starts_at(t.clone(), 0, "models_base_url") {
+            let rest = t[15u64..t.len()].clone()
+            let rest2 = std.text.trim_start(rest)
+            if wa_starts_at(rest2, 0, "=") { return .Some(i) }
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+pub fn wa_grok_next_provider_config() -> Result<(str, bool), WaErr> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_grok_config_path()
+    let raw: str = if wa_path_exists(path.clone()) {
+        match wa_read_text(path.clone()) {
+            .Some(r) => r,
+            .None => return .Err(WaErr { msg: "reading ${path}" }),
+        }
+    } else { "".clone() }
+    let start_marker = wa_apply_grok_marker_start()
+    let end_marker = wa_apply_grok_marker_end()
+    let endpoint_line = wa_apply_grok_endpoint_line()
+    if wa_apply_grok_managed_block_present(raw.clone()) {
+        if wa_apply_grok_managed_block_contains_endpoint(raw.clone()) {
+            return .Ok((raw, false))
+        }
+        return .Err(WaErr { msg: "${path} contains a drifted Switchboard Grok endpoint marker; refusing to overwrite it." })
+    }
+    let lines = raw.split("\n")
+    // NOTE: Rust raw.lines() drops a trailing empty element.
+    let had_trailing_newline = raw.len() > 0u64 && raw.byte(raw.len() - 1u64) == 10u8
+    let lines_v = if had_trailing_newline && lines.len() > 0u64 { lines.slice(0u64, lines.len() - 1u64) } else { lines }
+    match wa_apply_grok_section_bounds(lines_v.clone()) {
+        .Some(bounds) => {
+            let (ss, se) = bounds
+            match wa_apply_grok_endpoint_line_in_section(lines_v.clone(), ss, se) {
+                .Some(endpoint_index) => {
+                    let existing = std.text.trim(lines_v[endpoint_index].clone())
+                    if existing != endpoint_line {
+                        return .Err(WaErr { msg: "${path} already defines [endpoints].models_base_url; refusing to overwrite an unmanaged Grok endpoint." })
+                    }
+                    return .Err(WaErr { msg: "${path} defines an unmarked Grok endpoint; add the Switchboard marker manually before native routing can be managed." })
+                }
+                .None => {}
+            }
+            // splice block at se
+            let out = std.bytes.Bytes.new()
+            loop (i: u64 = 0) {
+                if i >= lines_v.len() { break }
+                if i == se {
+                    out.push_str(start_marker.clone())
+                    out.push_byte(10u8)
+                    out.push_str(endpoint_line.clone())
+                    out.push_byte(10u8)
+                    out.push_str(end_marker.clone())
+                    out.push_byte(10u8)
+                }
+                out.push_str(lines_v[i].clone())
+                if i + 1u64 < lines_v.len() || se < lines_v.len() { out.push_byte(10u8) }
+                continue(i + 1)
+            }
+            if se == lines_v.len() {
+                out.push_str(start_marker.clone())
+                out.push_byte(10u8)
+                out.push_str(endpoint_line.clone())
+                out.push_byte(10u8)
+                out.push_str(end_marker.clone())
+                out.push_byte(10u8)
+            }
+            let next = out.to_str() ?? ""
+            // Rust joins lines with "\n" then adds trailing newline if had_trailing_newline || !ends_with('\n')
+            if had_trailing_newline || (next.len() > 0u64 && next.byte(next.len() - 1u64) != 10u8) {
+                if next.len() == 0u64 || next.byte(next.len() - 1u64) != 10u8 { next = "${next}\n" }
+            }
+            return .Ok((next, true))
+        }
+        .None => {}
+    }
+    let out = wa_dup_str(raw)
+    if out.len() > 0u64 && out.byte(out.len() - 1u64) != 10u8 { out = "${out}\n" }
+    if out.len() > 0u64 { out = "${out}\n" }
+    out = "${out}[endpoints]\n${start_marker}\n${endpoint_line}\n${end_marker}\n"
+    .Ok((out, true))
+}
+
+pub fn wa_configure_grok_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let path = wa_grok_config_path()
+    let (next_config, changed) = match wa_grok_next_provider_config() {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    if !changed { return wa_changes_empty() }
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(path.clone())
+    if !wa_write_text(path.clone(), next_config) { fail WaErr { msg: "writing ${path}" } }
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_grok_provider_config_matches() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_grok_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    wa_apply_grok_managed_block_contains_endpoint(raw)
+}
+
+// ---- YAML helpers ----
+
+struct WaYamlDoc {
+    ms: Vec<WaYMember>,
+    raw: str,
+}
+
+fn wa_yaml_str_of(ms: Vec<WaYMember>, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    match wa_ym_get(ms, key) {
+        .Some(v) => match v {
+            .Str(s) => .Some(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn wa_yaml_load_mapping(path: str, label: str) -> Result<WaYamlDoc, WaErr> needs { std.sys.Fs } {
+    if !wa_path_exists(path.clone()) {
+        return .Ok(WaYamlDoc { ms: Vec.new<WaYMember>(), raw: "".clone() })
+    }
+    let raw = match wa_read_text(path.clone()) {
+        .Some(r) => r,
+        .None => return .Err(WaErr { msg: "reading ${path}" }),
+    }
+    let value = match wa_yaml_parse(raw.clone()) {
+        .Some(v) => v,
+        .None => return .Err(WaErr { msg: "parsing ${label} YAML config ${path}" }),
+    }
+    if !wa_yis_obj(value.clone()) {
+        return .Err(WaErr { msg: "${path} must contain a YAML mapping at the top level before Switchboard can manage ${label}." })
+    }
+    .Ok(WaYamlDoc { ms: wa_yobj_members(value), raw: raw })
+}
+
+fn wa_yaml_write_with_backup(path: str, body: str) -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    if !wa_write_text(path.clone(), body) { fail WaErr { msg: "writing ${path}" } }
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    out
+}
+
+// ---- Continue ----
+
+const CONTINUE_MODEL_NAME: str = "AI Switchboard"
+
+fn wa_continue_roles_equal(v: WaYVal) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !wa_yis_arr(v.clone()) { return false }
+    let items = wa_yarr_items(wa_yclone(v.clone()))
+    if items.len() != 3u64 { return false }
+    let r0 = match items[0].clone() { .Str(s) => s, _ => return false }
+    let r1 = match items[1].clone() { .Str(s) => s, _ => return false }
+    let r2 = match items[2].clone() { .Str(s) => s, _ => return false }
+    r0 == "chat" && r1 == "edit" && r2 == "apply"
+}
+
+fn wa_continue_entry_matches_full(entry: WaYVal) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !wa_yis_obj(entry.clone()) { return false }
+    let ms = wa_yobj_members(wa_yclone(entry))
+    loop (i: u64 = 0) {
+        if i >= ms.len() { break }
+        let k = ms[i].key.clone()
+        if k == "name" {
+            match ms[i].val.clone() { .Str(s) => { if s != CONTINUE_MODEL_NAME { return false } }, _ => return false }
+        } else if k == "provider" {
+            match ms[i].val.clone() { .Str(s) => { if s != "openai" { return false } }, _ => return false }
+        } else if k == "model" {
+            match ms[i].val.clone() { .Str(s) => { if s != "headroom" { return false } }, _ => return false }
+        } else if k == "apiBase" {
+            match ms[i].val.clone() { .Str(s) => { if s != HEADROOM_OPENAI_BASE_URL { return false } }, _ => return false }
+        } else if k == "roles" {
+            if !wa_continue_roles_equal(ms[i].val.clone()) { return false }
+        } else {
+            return false
+        }
+        continue(i + 1)
+    }
+    ms.len() == 5u64
+}
+
+fn wa_continue_entry_conflicts(entry: WaYVal) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !wa_yis_obj(entry.clone()) { return false }
+    let ms = wa_yobj_members(wa_yclone(entry))
+    match wa_yaml_str_of(ms.clone(), "name".clone()) {
+        .Some(n) => {
+            if n != CONTINUE_MODEL_NAME { return false }
+            !wa_continue_entry_matches_full(entry.clone())
+        }
+        .None => false,
+    }
+}
+
+fn wa_continue_headroom_model() -> WaYVal needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let ms: Vec<WaYMember> = Vec.new<WaYMember>()
+    ms.push(move WaYMember { key: "name".clone(), key_plain: false, val: WaYVal.Str("AI Switchboard".clone()) })
+    ms.push(move WaYMember { key: "provider".clone(), key_plain: false, val: WaYVal.Str("openai".clone()) })
+    ms.push(move WaYMember { key: "model".clone(), key_plain: false, val: WaYVal.Str("headroom".clone()) })
+    ms.push(move WaYMember { key: "apiBase".clone(), key_plain: false, val: WaYVal.Str(HEADROOM_OPENAI_BASE_URL.clone()) })
+    let roles: Vec<WaYVal> = Vec.new<WaYVal>()
+    roles.push(WaYVal.Str("chat".clone()))
+    roles.push(WaYVal.Str("edit".clone()))
+    roles.push(WaYVal.Str("apply".clone()))
+    ms.push(move WaYMember { key: "roles".clone(), key_plain: false, val: WaYVal.Arr(roles) })
+    WaYVal.Obj(ms)
+}
+
+fn wa_continue_next_config() -> Result<(str, bool), WaErr> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_continue_config_path()
+    let doc = match wa_yaml_load_mapping(path.clone(), "Continue".clone()) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let ms = doc.ms
+    // required root fields
+    if !wa_ym_contains(ms.clone(), "name".clone()) {
+        let _ = wa_ym_set(mut ms, "name".clone(), WaYVal.Str("AI Switchboard Continue Routing".clone()))
+    }
+    if !wa_ym_contains(ms.clone(), "version".clone()) {
+        let _ = wa_ym_set(mut ms, "version".clone(), WaYVal.Str("0.0.1".clone()))
+    }
+    if !wa_ym_contains(ms.clone(), "schema".clone()) {
+        let _ = wa_ym_set(mut ms, "schema".clone(), WaYVal.Str("v1".clone()))
+    }
+    // models
+    let models_opt = wa_ym_get(ms.clone(), "models".clone())
+    let models_val = match models_opt {
+        .Some(v) => v,
+        .None => WaYVal.Arr(Vec.new<WaYVal>()),
+    }
+    if !wa_yis_arr(models_val.clone()) {
+        return .Err(WaErr { msg: "Continue config models key must be an array.".clone() })
+    }
+    let seq = wa_yarr_items(models_val)
+    let match_idx: u64 = loop (i: u64 = 0) {
+        if i >= seq.len() { break std.u64.MAX }
+        if wa_continue_entry_matches_full(seq[i].clone()) { break i }
+        continue(i + 1)
+    }
+    if match_idx != std.u64.MAX {
+        // Entry matched by subset; full equality checked above. A drifted entry has name==AI Switchboard but not matching.
+        // `wa_continue_entry_matches_full` already ensures full equality, so matches are canonical.
+        return .Ok((doc.raw.clone(), false))
+    }
+    let conflicts = loop (i: u64 = 0) {
+        if i >= seq.len() { break false }
+        if wa_continue_entry_conflicts(seq[i].clone()) { break true }
+        continue(i + 1)
+    }
+    if conflicts {
+        return .Err(WaErr { msg: "Continue config contains a drifted Switchboard model entry named 'AI Switchboard'; refusing to overwrite it.".clone() })
+    }
+    seq.push(wa_continue_headroom_model())
+    let _ = wa_ym_set(mut ms, "models".clone(), WaYVal.Arr(seq))
+    let next = wa_yaml_serialize(WaYVal.Obj(ms))
+    .Ok((next, true))
+}
+
+pub fn wa_configure_continue_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let path = wa_continue_config_path()
+    let (next_config, changed) = match wa_continue_next_config() {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    if !changed { return wa_changes_empty() }
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(path.clone())
+    let out = wa_yaml_write_with_backup(path.clone(), next_config)?
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_continue_provider_config_matches() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_continue_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let v = match wa_yaml_parse(raw) { .Some(x) => x, .None => return false }
+    if !wa_yis_obj(v.clone()) { return false }
+    let ms = wa_yobj_members(v)
+    match wa_ym_get(ms, "models".clone()) {
+        .Some(mv) => {
+            if !wa_yis_arr(mv.clone()) { return false }
+            let items = wa_yarr_items(mv)
+            loop (i: u64 = 0) {
+                if i >= items.len() { break false }
+                if wa_continue_entry_matches_full(items[i].clone()) { break true }
+                continue(i + 1)
+            }
+        }
+        .None => false,
+    }
+}
+
+// ---- Aider ----
+
+pub fn wa_configure_aider_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let path = wa_aider_config_path()
+    let doc = match wa_yaml_load_mapping(path.clone(), "Aider".clone()) { .Ok(d) => d, .Err(e) => fail e }
+    let ms = doc.ms
+    match wa_yaml_str_of(ms.clone(), "openai-api-base".clone()) {
+        .Some(cur) => {
+            if cur == HEADROOM_OPENAI_BASE_URL { return wa_changes_empty() }
+            fail WaErr { msg: "${path} already defines openai-api-base; refusing to overwrite an unmanaged Aider endpoint." }
+        }
+        .None => {}
+    }
+    let _ = wa_ym_set(mut ms, "openai-api-base".clone(), WaYVal.Str(HEADROOM_OPENAI_BASE_URL.clone()))
+    let next = wa_yaml_serialize(WaYVal.Obj(ms))
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(path.clone())
+    let out = wa_yaml_write_with_backup(path.clone(), next)?
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_aider_provider_config_matches() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_aider_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let v = match wa_yaml_parse(raw) { .Some(x) => x, .None => return false }
+    if !wa_yis_obj(v.clone()) { return false }
+    match wa_yaml_str_of(wa_yobj_members(v), "openai-api-base".clone()) {
+        .Some(s) => s == HEADROOM_OPENAI_BASE_URL,
+        .None => false,
+    }
+}
+
+// ---- Goose ----
+
+fn wa_goose_kind_of(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let k = wa_ascii_lower(std.text.trim(name).clone())
+    if k == "openai" { return "openai".clone() }
+    if k == "anthropic" { return "anthropic".clone() }
+    "".clone()
+}
+
+fn wa_goose_managed_matches(ms: Vec<WaYMember>, kind: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if kind == "openai" {
+        let u = wa_yaml_str_of(ms.clone(), "OPENAI_BASE_URL".clone())
+        let p = wa_yaml_str_of(ms, "OPENAI_BASE_PATH".clone())
+        let ok1 = match u { .Some(v) => v == HEADROOM_OPENAI_BASE_URL, .None => false }
+        let ok2 = match p { .Some(v) => v == "v1/chat/completions", .None => false }
+        return ok1 && ok2
+    }
+    let h = wa_yaml_str_of(ms, "ANTHROPIC_HOST".clone())
+    match h { .Some(v) => v == HEADROOM_BASE_URL, .None => false }
+}
+
+fn wa_goose_set_route(ms: Vec<WaYMember>, kind: str) -> Vec<WaYMember> {
+    let cp: Vec<WaYMember> = Vec.new<WaYMember>()
+    loop (i: u64 = 0) {
+        if i >= ms.len() { break }
+        cp.push(move WaYMember { key: ms[i].key.clone(), key_plain: ms[i].key_plain, val: wa_yclone(ms[i].val.clone()) })
+        continue(i + 1)
+    }
+    if kind == "openai" {
+        let _ = wa_ym_set(mut cp, "OPENAI_BASE_URL".clone(), WaYVal.Str(HEADROOM_OPENAI_BASE_URL.clone()))
+        let _ = wa_ym_set(mut cp, "OPENAI_BASE_PATH".clone(), WaYVal.Str("v1/chat/completions".clone()))
+    } else {
+        let _ = wa_ym_set(mut cp, "ANTHROPIC_HOST".clone(), WaYVal.Str(HEADROOM_BASE_URL.clone()))
+    }
+    cp
+}
+
+fn wa_goose_endpoint_keys(kind: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let ks: Vec<str> = Vec.new<str>()
+    if kind == "openai" {
+        ks.push("OPENAI_BASE_URL")
+        ks.push("OPENAI_BASE_PATH")
+    } else {
+        ks.push("ANTHROPIC_HOST")
+    }
+    ks
+}
+
+fn wa_goose_env_override_reason(kind: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    match wa_env_opt("GOOSE_PROVIDER".clone()) {
+        .Some(_) => return .Some("GOOSE_PROVIDER is set in the environment; Goose will ignore active_provider from config.yaml until that override is removed.".clone()),
+        .None => {}
+    }
+    let keys = wa_goose_endpoint_keys(kind)
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        match wa_env_opt(keys[i].clone()) {
+            .Some(_) => return .Some("${keys[i]} is set in the environment; Goose will ignore the persisted provider endpoint until that override is removed.".clone()),
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+pub struct WaGoosePreview {
+    pub path: str,
+    pub raw: str,
+    pub ms: Vec<WaYMember>,
+    pub provider: Option<str>,
+    pub kind: str,
+    pub changed: bool,
+    pub blocked: Option<str>,
+}
+
+fn wa_goose_preview() -> Result<WaGoosePreview, WaErr> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_goose_config_path()
+    let doc = match wa_yaml_load_mapping(path.clone(), "Goose".clone()) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    let ms = doc.ms
+    let provider = wa_yaml_str_of(ms.clone(), "active_provider".clone())
+    let blocked: Option<str> = .None
+    let kind = "".clone()
+    match provider.clone() {
+        .None => { blocked = .Some("Goose config has no active_provider; Switchboard will not guess a provider or model.".clone()) }
+        .Some(p) => {
+            kind = wa_goose_kind_of(p.clone())
+            if kind.len() == 0u64 {
+                blocked = .Some("Goose provider '${p}' is not yet allowlisted for Switchboard endpoint routing; supported native schemas are openai and anthropic.".clone())
+            } else {
+                match wa_goose_env_override_reason(kind.clone()) {
+                    .Some(reason) => { blocked = .Some(reason) }
+                    .None => {
+                        let user_owned: Vec<str> = Vec.new<str>()
+                        if !wa_goose_managed_matches(ms.clone(), kind.clone()) {
+                            let keys = wa_goose_endpoint_keys(kind.clone())
+                            loop (i: u64 = 0) {
+                                if i >= keys.len() { break }
+                                if wa_ym_contains(ms.clone(), keys[i].clone()) { user_owned.push(keys[i].clone()) }
+                                continue(i + 1)
+                            }
+                        }
+                        if user_owned.len() > 0u64 {
+                            let joined = std.text.join(user_owned, ", ".clone())
+                            blocked = .Some("Goose endpoint keys ${joined} already contain user-owned values; Switchboard will not overwrite them. Use the existing Switchboard sidecar or clear them manually after reviewing a backup.".clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let changed = false
+    if blocked is .None {
+        if !wa_goose_managed_matches(ms.clone(), kind.clone()) { changed = true }
+    }
+    .Ok(WaGoosePreview { path: path, raw: doc.raw, ms: ms, provider: provider, kind: kind, changed: changed, blocked: blocked })
+}
+
+pub fn wa_configure_goose_provider_config() -> WaChanges needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let preview = match wa_goose_preview() { .Ok(p) => p, .Err(e) => fail e }
+    match preview.blocked.clone() {
+        .Some(reason) => fail WaErr { msg: "Goose native provider routing is blocked: ${reason}" },
+        .None => {}
+    }
+    if !preview.changed { return wa_changes_empty() }
+    let ms2 = wa_goose_set_route(preview.ms.clone(), preview.kind.clone())
+    let serialized = wa_yaml_serialize(WaYVal.Obj(ms2))
+    match wa_path_parent(preview.path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let backup = wa_backup_if_exists(preview.path.clone())
+    let out = wa_yaml_write_with_backup(preview.path.clone(), serialized)?
+    match backup { .Some(b) => out.backups.push(b), .None => {} }
+    out
+}
+
+pub fn wa_goose_provider_config_matches() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_goose_config_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let v = match wa_yaml_parse(raw) { .Some(x) => x, .None => return false }
+    if !wa_yis_obj(v.clone()) { return false }
+    let ms = wa_yobj_members(v)
+    let provider = match wa_yaml_str_of(ms.clone(), "active_provider".clone()) { .Some(p) => p, .None => return false }
+    let kind = wa_goose_kind_of(provider)
+    if kind.len() == 0u64 { return false }
+    wa_goose_managed_matches(ms, kind)
+}
+
+// ---- planned sidecar ----
+
+fn wa_sidecar_spec_name(client_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if client_id == "gemini_cli" { return .Some("Gemini CLI".clone()) }
+    if client_id == "opencode" { return .Some("OpenCode".clone()) }
+    if client_id == "cursor" { return .Some("Cursor".clone()) }
+    if client_id == "grok_cli" { return .Some("Grok / xAI CLI".clone()) }
+    if client_id == "aider" { return .Some("Aider".clone()) }
+    if client_id == "continue" { return .Some("Continue".clone()) }
+    if client_id == "goose" { return .Some("Goose".clone()) }
+    if client_id == "qwen_code" { return .Some("Qwen Code".clone()) }
+    if client_id == "amazon_q" { return .Some("Amazon Q Developer CLI".clone()) }
+    if client_id == "windsurf" { return .Some("Windsurf".clone()) }
+    if client_id == "zed_ai" { return .Some("Zed AI".clone()) }
+    .None
+}
+
+fn wa_planned_sidecar_body(client_id: str, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if client_id == "goose" {
+        return "Managed by AI Switchboard.\nPurpose: reversible Goose Repo Memory MCP bridge marker alongside allowlisted native endpoint routing.\nReference proxy base: ${HEADROOM_OPENAI_BASE_URL}\nBoundary: native setup writes only documented non-secret OpenAI/Anthropic endpoint fields; account state, secrets, provider credentials, and model selection remain manual.\nAdditional Goose provider fields remain gated until their documented schema and reversible lifecycle are proven.".clone()
+    }
+    "Managed by AI Switchboard.\nPurpose: reversible ${name} routing-intent sidecar while active provider config support remains gated.\nProxy base: ${HEADROOM_OPENAI_BASE_URL}\nBoundary: this file does not mutate account state, secrets, or undocumented provider config.\nNext promotion gate: replace this sidecar with a documented ${name} config edit after dry-run, backup, verify, rollback, and Off cleanup pass.".clone()
+}
+
+fn wa_retire_legacy_sidecar(client_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let canonical = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Some("No Switchboard sidecar is configured for ${client_id}.".clone()) }
+    let root = match wa_sidecar_root(client_id.clone()) { .Some(r) => r, .None => return .Some("No Switchboard sidecar is configured for ${client_id}.".clone()) }
+    let legacy = wa_joinp(root, "mac-ai-switchboard-routing.md".clone())
+    if legacy == canonical || !wa_path_exists(legacy.clone()) { return .None }
+    if !wa_path_exists(canonical.clone()) {
+        let ok = try {
+            std.os.rename_bytes(std.bytes.of_str(legacy.clone()).view_of(), std.bytes.of_str(canonical.clone()).view_of())?
+            true
+        } catch { e => false }
+        if !ok { return .Some("migrating legacy sidecar ${legacy} to ${canonical}") }
+        return .None
+    }
+    let _ = wa_remove_managed_block(legacy.clone(), client_id.clone())
+    if wa_path_exists(legacy.clone()) {
+        let remaining = wa_read_text(legacy.clone()) ?? ""
+        if remaining.trim().len() == 0u64 {
+            let _ = wa_remove_file(legacy.clone())
+        }
+    }
+    .None
+}
+
+pub fn wa_configure_planned_switchboard_sidecar(client_id: str) -> (WaChanges, Result<(), str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let name = match wa_sidecar_spec_name(client_id.clone()) { .Some(n) => n, .None => return (wa_changes_empty(), .Err("No Switchboard sidecar is configured for ${client_id}.".clone())) }
+    match wa_retire_legacy_sidecar(client_id.clone()) {
+        .Some(err) => return (wa_changes_empty(), .Err(err)),
+        .None => {}
+    }
+    let path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return (wa_changes_empty(), .Err("No Switchboard sidecar is configured for ${client_id}.".clone())) }
+    let body = wa_planned_sidecar_body(client_id.clone(), name)
+    let r = wa_upsert_managed_block(path.clone(), client_id.clone(), body)
+    if !r.changed { return (wa_changes_empty(), .Ok(())) }
+    let out = wa_changes_empty()
+    out.changed.push(path.clone())
+    match r.backup { .Some(b) => out.backups.push(b), .None => {} }
+    (out, .Ok(()))
+}
+
+pub fn wa_planned_switchboard_sidecar_matches(client_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let name = match wa_sidecar_spec_name(client_id.clone()) { .Some(n) => n, .None => return false }
+    let path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return false }
+    if !wa_path_exists(path.clone()) { return false }
+    let content = wa_read_text(path) ?? ""
+    let expected_purpose = if client_id == "goose" { "reversible Goose Repo Memory MCP bridge marker".clone() } else { "reversible ${name} routing-intent sidecar".clone() }
+    wa_contains(content.clone(), expected_purpose) && wa_contains(content.clone(), HEADROOM_OPENAI_BASE_URL.clone()) && wa_sidecar_marker_present(content, client_id)
+}
+
+
+// ---- verify ----
+
+fn wa_shell_block_contains_in_files(targets: Vec<str>, block_id: str, var_name: str, expected: str) -> bool needs { std.sys.Fs } {
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        if !wa_path_exists(targets[i].clone()) { continue(i + 1) }
+        let content = wa_read_text(targets[i].clone()) ?? ""
+        match wa_find_managed_block_range(content.clone(), block_id.clone()) {
+            .Some(rng) => {
+                let (a, b) = rng
+                let block = content[a..b]
+                if wa_contains(block, "export ${var_name}=${expected}") { return true }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+fn wa_shell_block_contains_text_in_files(targets: Vec<str>, block_id: str, expected_text: str) -> bool needs { std.sys.Fs } {
+    loop (i: u64 = 0) {
+        if i >= targets.len() { break }
+        if !wa_path_exists(targets[i].clone()) { continue(i + 1) }
+        let content = wa_read_text(targets[i].clone()) ?? ""
+        match wa_find_managed_block_range(content.clone(), block_id.clone()) {
+            .Some(rng) => {
+                let (a, b) = rng
+                if wa_contains(content[a..b], expected_text.clone()) { return true }
+            }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+fn wa_managed_block_contains_text(path: str, block_id: str, expected: str) -> bool needs { std.sys.Fs } {
+    if !wa_path_exists(path.clone()) { return false }
+    let content = wa_read_text(path) ?? ""
+    match wa_find_managed_block_range(content.clone(), block_id) {
+        .Some(rng) => {
+            let (a, b) = rng
+            wa_contains(content[a..b], expected)
+        }
+        .None => false,
+    }
+}
+
+fn wa_claude_settings_env_matches(env_key: str, expected: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_claude_settings_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let content = match wa_json_parse(raw) { .Some(v) => v, .None => return false }
+    if !wa_jis_obj(content.clone()) { return false }
+    match wa_jget(content, "env") {
+        .Some(ev) => match wa_jget(ev, env_key) {
+            .Some(v) => match wa_jstr(v) {
+                .Some(s) => s == expected,
+                .None => false,
+            }
+            .None => false,
+        }
+        .None => false,
+    }
+}
+
+fn wa_claude_settings_hook_matches(fragment: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_claude_settings_path()
+    if !wa_path_exists(path.clone()) { return false }
+    let raw = wa_read_text(path) ?? ""
+    let content = match wa_json_parse(raw) { .Some(v) => v, .None => return false }
+    if !wa_jis_obj(content.clone()) { return false }
+    match wa_jget(content, "hooks") {
+        .Some(hv) => match wa_jget(hv, "PreToolUse") {
+            .Some(pt) => {
+                let arr = wa_jarr(pt)
+                loop (i: u64 = 0) {
+                    if i >= arr.len() { break false }
+                    if wa_entry_contains_hook(arr[i].clone(), fragment.clone()) { break true }
+                    continue(i + 1)
+                }
+            }
+            .None => false,
+        }
+        .None => false,
+    }
+}
+
+struct WaVerifyParts {
+    checks: Vec<str>,
+    failures: Vec<str>,
+}
+
+fn wa_vpush(mut v: Vec<str>, s: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    v.push(s.clone())
+}
+
+fn wa_verify_parts(client_id: str) -> Result<WaVerifyParts, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let checks: Vec<str> = Vec.new<str>()
+    let failures: Vec<str> = Vec.new<str>()
+    if client_id == "vscode" {
+        let inner = wa_verify_parts("claude_code".clone())?
+        return .Ok(WaVerifyParts { checks: inner.checks, failures: inner.failures })
+    }
+    if client_id == "claude_code" {
+        let state = wa_load_setup_state()
+        let targets = wa_resolve_client_shell_targets(wa_state_clone(state), client_id.clone())
+        let shell_ok = wa_shell_block_contains_in_files(targets.clone(), "claude_code".clone(), "ANTHROPIC_BASE_URL".clone(), HEADROOM_BASE_URL.clone())
+        let rtk_path_ok = wa_shell_block_contains_text_in_files(targets.clone(), "managed_rtk".clone(), "export PATH=".clone())
+        let claude_settings_ok = wa_claude_settings_env_matches("ANTHROPIC_BASE_URL".clone(), HEADROOM_BASE_URL.clone())
+        let rtk_hook_ok = wa_claude_settings_hook_matches("headroom-rtk-rewrite.sh".clone()) && wa_path_exists(wa_headroom_rtk_hook_path())
+        if shell_ok { wa_vpush(mut checks, "Found Claude Code ANTHROPIC_BASE_URL export in managed shell block.".clone()) }
+        if rtk_path_ok { wa_vpush(mut checks, "Found Headroom-managed RTK PATH export in shell profiles.".clone()) }
+        if claude_settings_ok { wa_vpush(mut checks, "Found ~/.claude/settings.json env.ANTHROPIC_BASE_URL pointing to Headroom.".clone()) }
+        if rtk_hook_ok { wa_vpush(mut checks, "Found Headroom-managed RTK Claude hook in ~/.claude/settings.json.".clone()) }
+        if !shell_ok && !claude_settings_ok {
+            wa_vpush(mut failures, "Claude Code ANTHROPIC_BASE_URL was not found in shell blocks or ~/.claude/settings.json.".clone())
+        }
+        let rtk_required = !state.rtk_disabled && wa_path_exists(wa_default_headroom_rtk_path())
+        if rtk_required && !rtk_path_ok {
+            wa_vpush(mut failures, "Headroom-managed RTK PATH export was not found in shell profiles.".clone())
+        }
+        if rtk_required && !rtk_hook_ok {
+            wa_vpush(mut failures, "Headroom-managed RTK Claude hook was not found in ~/.claude/settings.json.".clone())
+        }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "codex" || client_id == "codex_cli" {
+        let state = wa_load_setup_state()
+        let targets = wa_resolve_client_shell_targets(wa_state_clone(state), client_id.clone())
+        let shell_ok = wa_shell_block_contains_in_files(targets, "codex_cli".clone(), "OPENAI_BASE_URL".clone(), HEADROOM_OPENAI_BASE_URL.clone())
+        let toml_ok = wa_codex_provider_block_matches()
+        if shell_ok { wa_vpush(mut checks, "Found Codex OPENAI_BASE_URL export in managed shell block.".clone()) }
+        if toml_ok { wa_vpush(mut checks, "Found Headroom-managed provider block in ~/.codex/config.toml.".clone()) }
+        if toml_ok && !shell_ok { wa_vpush(mut checks, "Codex shell OPENAI_BASE_URL export was not found; config.toml provider routing is active.".clone()) }
+        if !toml_ok { wa_vpush(mut failures, "Headroom-managed provider block was not found in ~/.codex/config.toml.".clone()) }
+        if !shell_ok && !toml_ok { wa_vpush(mut failures, "Codex OPENAI_BASE_URL export was not found in shell profiles.".clone()) }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "goose" {
+        if wa_goose_provider_config_matches() {
+            wa_vpush(mut checks, "Found Switchboard-managed Goose provider endpoint configuration.".clone())
+        } else {
+            wa_vpush(mut failures, "Switchboard-managed Goose provider endpoint configuration was not found or does not match.".clone())
+        }
+        if wa_planned_switchboard_sidecar_matches(client_id.clone()) {
+            wa_vpush(mut checks, "Found Switchboard-managed Goose Repo Memory MCP bridge metadata.".clone())
+        }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "gemini_cli" {
+        let state = wa_load_setup_state()
+        let targets = wa_resolve_client_shell_targets(wa_state_clone(state), client_id.clone())
+        let name = "Gemini CLI".clone()
+        let sidecar_path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("Unknown planned sidecar ${client_id}".clone()) }
+        let sidecar_ok = wa_planned_switchboard_sidecar_matches(client_id.clone())
+        let google_base_ok = wa_shell_block_contains_in_files(targets.clone(), "gemini_cli".clone(), "GOOGLE_GEMINI_BASE_URL".clone(), "http://127.0.0.1:6767".clone())
+        let compat_base_ok = wa_shell_block_contains_in_files(targets.clone(), "gemini_cli".clone(), "GEMINI_BASE_URL".clone(), "http://127.0.0.1:6767".clone())
+        let api_key_ok = wa_shell_block_contains_in_files(targets, "gemini_cli".clone(), "GEMINI_API_KEY".clone(), "headroom-local".clone())
+        if sidecar_ok { wa_vpush(mut checks, "Found Switchboard-managed ${name} sidecar at ${sidecar_path}.".clone()) }
+        else { wa_vpush(mut failures, "Switchboard-managed ${name} sidecar was not found at ${sidecar_path}.".clone()) }
+        if google_base_ok { wa_vpush(mut checks, "Found Gemini GOOGLE_GEMINI_BASE_URL export pointing to Headroom.".clone()) }
+        else { wa_vpush(mut failures, "Gemini GOOGLE_GEMINI_BASE_URL export was not found in shell profiles.".clone()) }
+        if compat_base_ok { wa_vpush(mut checks, "Found Gemini compatibility GEMINI_BASE_URL export pointing to Headroom.".clone()) }
+        else { wa_vpush(mut failures, "Gemini compatibility GEMINI_BASE_URL export was not found in shell profiles.".clone()) }
+        if api_key_ok { wa_vpush(mut checks, "Found Gemini GEMINI_API_KEY export for local Headroom proxy auth.".clone()) }
+        else { wa_vpush(mut failures, "Gemini GEMINI_API_KEY export was not found in shell profiles.".clone()) }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "opencode" {
+        let name = "OpenCode".clone()
+        let sidecar_path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("Unknown planned sidecar ${client_id}".clone()) }
+        let sidecar_ok = wa_planned_switchboard_sidecar_matches(client_id.clone())
+        let provider_ok = wa_opencode_provider_config_matches()
+        if sidecar_ok { wa_vpush(mut checks, "Found Switchboard-managed ${name} sidecar at ${sidecar_path}.".clone()) }
+        else { wa_vpush(mut failures, "Switchboard-managed ${name} sidecar was not found at ${sidecar_path}.".clone()) }
+        if provider_ok { wa_vpush(mut checks, "Found OpenCode provider headroom pointing to Headroom.".clone()) }
+        else { wa_vpush(mut failures, "OpenCode provider headroom was not found in ${wa_opencode_config_path()}.".clone()) }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "grok_cli" {
+        let name = "Grok / xAI CLI".clone()
+        let provider_ok = wa_grok_provider_config_matches()
+        let sidecar_path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("Unknown planned sidecar ${client_id}".clone()) }
+        let sidecar_ok = wa_planned_switchboard_sidecar_matches(client_id.clone())
+        let cfg = wa_grok_config_path()
+        if provider_ok {
+            wa_vpush(mut checks, "Found Grok / xAI native endpoint routing in ${cfg} pointing to Headroom.".clone())
+            wa_vpush(mut checks, "Grok provider, model, account, and credential values remain user-controlled; Switchboard manages only [endpoints].models_base_url.".clone())
+        } else {
+            wa_vpush(mut failures, "Switchboard-managed Grok endpoint routing was not found in ${cfg}.".clone())
+        }
+        if sidecar_ok { wa_vpush(mut checks, "Found Switchboard-managed ${name} sidecar at ${sidecar_path}.".clone()) }
+        else { wa_vpush(mut failures, "Switchboard-managed ${name} sidecar was not found at ${sidecar_path}.".clone()) }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "windsurf" {
+        let cfg = wa_windsurf_config_path()
+        if wa_marker_settings_matches(cfg.clone(), "windsurf".clone()) {
+            wa_vpush(mut checks, "Found Windsurf managed routing config in ${cfg}.".clone())
+        } else {
+            wa_vpush(mut failures, "Windsurf managed routing config was not found in ${cfg}.".clone())
+        }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "zed_ai" {
+        let cfg = wa_zed_config_path()
+        if wa_marker_settings_matches(cfg.clone(), "zed".clone()) {
+            wa_vpush(mut checks, "Found Zed managed routing config in ${cfg}.".clone())
+        } else {
+            wa_vpush(mut failures, "Zed managed routing config was not found in ${cfg}.".clone())
+        }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "continue" {
+        let name = "Continue".clone()
+        let sidecar_path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("Unknown planned sidecar ${client_id}".clone()) }
+        let sidecar_ok = wa_planned_switchboard_sidecar_matches(client_id.clone())
+        let provider_ok = wa_continue_provider_config_matches()
+        let cfg = wa_continue_config_path()
+        if sidecar_ok { wa_vpush(mut checks, "Found Switchboard-managed ${name} sidecar at ${sidecar_path}.".clone()) }
+        else { wa_vpush(mut failures, "Switchboard-managed ${name} sidecar was not found at ${sidecar_path}.".clone()) }
+        if provider_ok { wa_vpush(mut checks, "Found Continue model AI Switchboard pointing to Headroom in ${cfg}.".clone()) }
+        else { wa_vpush(mut failures, "Continue model AI Switchboard was not found in ${cfg}.".clone()) }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    if client_id == "aider" {
+        let name = "Aider".clone()
+        let sidecar_path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("Unknown planned sidecar ${client_id}".clone()) }
+        let sidecar_ok = wa_planned_switchboard_sidecar_matches(client_id.clone())
+        let provider_ok = wa_aider_provider_config_matches()
+        let cfg = wa_aider_config_path()
+        if sidecar_ok { wa_vpush(mut checks, "Found Switchboard-managed ${name} sidecar at ${sidecar_path}.".clone()) }
+        else { wa_vpush(mut failures, "Switchboard-managed ${name} sidecar was not found at ${sidecar_path}.".clone()) }
+        if provider_ok { wa_vpush(mut checks, "Found Aider openai-api-base pointing to Headroom in ${cfg}.".clone()) }
+        else { wa_vpush(mut failures, "Aider openai-api-base was not found in ${cfg}.".clone()) }
+        return .Ok(WaVerifyParts { checks: checks, failures: failures })
+    }
+    match wa_sidecar_spec_name(client_id.clone()) {
+        .Some(name) => {
+            let sidecar_path = match wa_planned_sidecar_routing_path(client_id.clone()) { .Some(p) => p, .None => return .Err("Unknown planned sidecar ${client_id}".clone()) }
+            let sidecar_ok = wa_planned_switchboard_sidecar_matches(client_id.clone())
+            if sidecar_ok { wa_vpush(mut checks, "Found Switchboard-managed ${name} sidecar at ${sidecar_path}.".clone()) }
+            else { wa_vpush(mut failures, "Switchboard-managed ${name} sidecar was not found at ${sidecar_path}.".clone()) }
+            .Ok(WaVerifyParts { checks: checks, failures: failures })
+        }
+        .None => .Err("Verification is not supported yet for ${client_id}.".clone()),
+    }
+}
+
+fn wa_str_array(xs: Vec<str>) -> WaJVal needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let arr: Vec<WaJVal> = Vec.new<WaJVal>()
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        arr.push(move WaJVal.Str(xs[i].clone()))
+        continue(i + 1)
+    }
+    WaJVal.Arr(arr)
+}
+
+fn wa_verify_obj(client_id: str, parts: WaVerifyParts) -> WaJVal needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    ms.push(move WaJMember { key: "clientId".clone(), val: WaJVal.Str(client_id.clone()) })
+    ms.push(move WaJMember { key: "verified".clone(), val: WaJVal.Bool(parts.failures.len() == 0u64) })
+    ms.push(move WaJMember { key: "proxyReachable".clone(), val: WaJVal.Bool(false) })
+    ms.push(move WaJMember { key: "checks".clone(), val: wa_str_array(parts.checks) })
+    ms.push(move WaJMember { key: "failures".clone(), val: wa_str_array(parts.failures) })
+    WaJVal.Obj(ms)
+}
+
+pub fn wa_verify_client_setup_json(client_id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let parts = wa_verify_parts(client_id.clone())?
+    .Ok(wa_jpretty(wa_verify_obj(client_id, parts)))
+}
+
+// ---- apply_client_setup ----
+
+fn wa_apply_summary(client_id: str, already: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let name = wa_sidecar_spec_name(client_id.clone())
+    match name {
+        .Some(n) => {
+            if client_id == "goose" && already { return "Goose provider routing and Repo Memory MCP bridge were already configured.".clone() }
+            if client_id == "goose" { return "Goose provider routing and Repo Memory MCP bridge were configured; credentials and account state remain manual.".clone() }
+            if client_id == "grok_cli" && already { return "Grok / xAI native endpoint routing and Switchboard sidecar were already present.".clone() }
+            if client_id == "grok_cli" { return "Grok / xAI native endpoint routing and Switchboard sidecar were written; credentials, account, and model selection remain manual.".clone() }
+            if already { return "${n} Switchboard sidecar was already present.".clone() }
+            "${n} Switchboard sidecar written for reversible routing intent.".clone()
+        }
+        .None => {
+            if already { "Client was already configured for Headroom.".clone() }
+            else { "Client configuration updated to route through Headroom.".clone() }
+        }
+    }
+}
+
+fn wa_apply_next_steps(client_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let out: Vec<str> = Vec.new<str>()
+    if client_id == "goose" {
+        out.push("Prepare the Repo Memory MCP handoff from Mode Inspector.".clone())
+        out.push("Keep Goose credentials, account state, and model selection configured manually; only the allowlisted provider endpoint fields are managed.".clone())
+        return out
+    }
+    if client_id == "grok_cli" {
+        out.push("Keep XAI_API_KEY or Grok login authentication configured manually; Switchboard never stores credentials.".clone())
+        out.push("Run one Grok prompt and verify activity appears in Headroom.".clone())
+        return out
+    }
+    if client_id == "continue" {
+        out.push("Select the AI Switchboard model inside Continue after apply; provider credentials remain manual.".clone())
+        out.push("Run one Continue prompt and verify activity appears in Headroom.".clone())
+        return out
+    }
+    if client_id == "aider" {
+        out.push("Keep Aider API keys in your existing config or .env file; Switchboard never stores credentials.".clone())
+        out.push("Run one Aider prompt and verify activity appears in Headroom.".clone())
+        return out
+    }
+    out.push("Restart your terminal/editor session to pick up environment changes.".clone())
+    let label = if client_id == "codex_cli" || client_id == "codex" { "Codex".clone() }
+        else if client_id == "gemini_cli" { "Gemini CLI".clone() }
+        else if client_id == "opencode" { "OpenCode".clone() }
+        else if client_id == "cursor" { "Cursor".clone() }
+        else if client_id == "grok_cli" { "Grok / xAI CLI".clone() }
+        else if client_id == "aider" { "Aider".clone() }
+        else if client_id == "continue" { "Continue".clone() }
+        else if client_id == "qwen_code" { "Qwen Code".clone() }
+        else if client_id == "amazon_q" { "Amazon Q Developer CLI".clone() }
+        else if client_id == "windsurf" { "Windsurf".clone() }
+        else if client_id == "zed_ai" { "Zed AI".clone() }
+        else { "Claude Code".clone() }
+    out.push("Run one ${label} prompt and verify activity appears in Headroom.".clone())
+    out
+}
+
+struct WaApplyInner {
+    changed: Vec<str>,
+    backups: Vec<str>,
+}
+
+fn wa_append_strs(mut dst: Vec<str>, src: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    loop (i: u64 = 0) {
+        if i >= src.len() { break }
+        dst.push(src[i].clone())
+        continue(i + 1)
+    }
+}
+
+fn wa_apply_inner(client_id: str) -> WaApplyInner needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } fails { WaErr } {
+    let changed: Vec<str> = Vec.new<str>()
+    let backups: Vec<str> = Vec.new<str>()
+    let state = wa_load_setup_state()
+    let state_id = wa_normalized_setup_id(client_id.clone())
+
+    if client_id == "claude_code" {
+        let targets = wa_resolve_client_shell_targets(wa_state_clone(state), client_id.clone())
+        let rtk = wa_ensure_rtk_integrations_for_targets(wa_state_clone(state), wa_default_headroom_rtk_path(), wa_default_headroom_managed_python_path(), targets.clone())?
+        let env_block = "export ANTHROPIC_BASE_URL=${HEADROOM_BASE_URL}".clone()
+        let updates = wa_configure_shell_block(targets.clone(), "claude_code".clone(), env_block)
+        let claude = wa_configure_claude_settings_env("ANTHROPIC_BASE_URL".clone(), HEADROOM_BASE_URL.clone())?
+        let legacy = wa_configure_vscode_legacy_keys()?
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut changed, rtk.changed)
+        wa_append_strs(mut changed, claude.changed)
+        wa_append_strs(mut changed, legacy.changed)
+        wa_append_strs(mut backups, updates.backups)
+        wa_append_strs(mut backups, rtk.backups)
+        wa_append_strs(mut backups, claude.backups)
+        wa_append_strs(mut backups, legacy.backups)
+        state.managed_shell = wa_shellmap_set(state.managed_shell, state_id.clone(), wa_serialize_paths(targets))
+    } else if client_id == "vscode" {
+        let updates = wa_configure_vscode_settings()?
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut backups, updates.backups)
+    } else if client_id == "codex" || client_id == "codex_cli" {
+        let targets = wa_resolve_client_shell_targets(wa_state_clone(state), client_id.clone())
+        let env_block = "export OPENAI_BASE_URL=${HEADROOM_OPENAI_BASE_URL}".clone()
+        let updates = wa_configure_shell_block(targets.clone(), "codex_cli".clone(), env_block)
+        let toml = wa_configure_codex_provider_block()?
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut changed, toml.changed)
+        wa_append_strs(mut backups, updates.backups)
+        wa_append_strs(mut backups, toml.backups)
+        state.managed_shell = wa_shellmap_set(state.managed_shell, state_id.clone(), wa_serialize_paths(targets))
+        let _ = wa_retag_codex_thread_providers("openai".clone(), "headroom".clone())
+    } else if client_id == "gemini_cli" {
+        let targets = wa_resolve_client_shell_targets(wa_state_clone(state), client_id.clone())
+        let env_block = "export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:6767\nexport GEMINI_BASE_URL=http://127.0.0.1:6767\nexport GEMINI_API_KEY=headroom-local".clone()
+        let updates = wa_configure_shell_block(targets.clone(), "gemini_cli".clone(), env_block)
+        let (sidecar, sidecar_res) = wa_configure_planned_switchboard_sidecar(client_id.clone())
+        match sidecar_res {
+            .Ok(_) => {}
+            .Err(e) => { fail WaErr { msg: e } }
+        }
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut backups, updates.backups)
+        if sidecar.changed.len() > 0u64 {
+            match wa_planned_sidecar_routing_path(client_id.clone()) {
+                .Some(p) => { changed.push(p) }
+                .None => {}
+            }
+        }
+        wa_append_strs(mut backups, sidecar.backups)
+        state.managed_shell = wa_shellmap_set(state.managed_shell, state_id.clone(), wa_serialize_paths(targets))
+    } else if client_id == "opencode" || client_id == "grok_cli" || client_id == "goose" || client_id == "continue" || client_id == "aider" {
+        let updates = if client_id == "opencode" {
+            wa_configure_opencode_provider_config()?
+        } else if client_id == "grok_cli" {
+            wa_configure_grok_provider_config()?
+        } else if client_id == "goose" {
+            wa_configure_goose_provider_config()?
+        } else if client_id == "continue" {
+            wa_configure_continue_provider_config()?
+        } else {
+            wa_configure_aider_provider_config()?
+        }
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut backups, updates.backups)
+        let (sidecar, sidecar_res) = wa_configure_planned_switchboard_sidecar(client_id.clone())
+        match sidecar_res {
+            .Ok(_) => {}
+            .Err(e) => { fail WaErr { msg: e } }
+        }
+        if sidecar.changed.len() > 0u64 {
+            match wa_planned_sidecar_routing_path(client_id.clone()) {
+                .Some(p) => { changed.push(p) }
+                .None => {}
+            }
+        }
+        wa_append_strs(mut backups, sidecar.backups)
+    } else if client_id == "windsurf" {
+        let updates = wa_configure_windsurf_provider_config()?
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut backups, updates.backups)
+    } else if client_id == "zed_ai" {
+        let updates = wa_configure_zed_provider_config()?
+        wa_append_strs(mut changed, updates.changed)
+        wa_append_strs(mut backups, updates.backups)
+    } else if wa_sidecar_spec_name(client_id.clone()) is .Some(_) {
+        let (sidecar, sidecar_res) = wa_configure_planned_switchboard_sidecar(client_id.clone())
+        match sidecar_res {
+            .Ok(_) => {}
+            .Err(e) => { fail WaErr { msg: e } }
+        }
+        if sidecar.changed.len() > 0u64 {
+            match wa_planned_sidecar_routing_path(client_id.clone()) {
+                .Some(p) => { changed.push(p) }
+                .None => {}
+            }
+        }
+        wa_append_strs(mut backups, sidecar.backups)
+    } else {
+        fail WaErr { msg: "Automatic setup is not supported yet for ${client_id}." }
+    }
+
+    let configured_at = wa_rfc3339_now()
+    state.configured = wa_state_set(state.configured, state_id.clone(), configured_at)
+    match wa_path_parent(wa_setup_state_path()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    match wa_write_setup_state(state) {
+        .Some(err) => { fail WaErr { msg: err } }
+        .None => {}
+    }
+    WaApplyInner { changed: changed, backups: backups }
+}
+
+pub fn wa_apply_client_setup(client_id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let inner: Result<WaApplyInner, WaErr> = try { .Ok(wa_apply_inner(client_id.clone())?) } catch { e => .Err(e) }
+    match inner {
+        .Ok(o) => {
+            let parts = wa_verify_parts(client_id.clone())?
+            let already = o.changed.len() == 0u64
+            let summary = wa_apply_summary(client_id.clone(), already)
+            let next_steps = wa_apply_next_steps(client_id.clone())
+            let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+            ms.push(move WaJMember { key: "clientId".clone(), val: WaJVal.Str(client_id.clone()) })
+            ms.push(move WaJMember { key: "applied".clone(), val: WaJVal.Bool(true) })
+            ms.push(move WaJMember { key: "alreadyConfigured".clone(), val: WaJVal.Bool(already) })
+            ms.push(move WaJMember { key: "summary".clone(), val: WaJVal.Str(summary) })
+            ms.push(move WaJMember { key: "changedFiles".clone(), val: wa_str_array(o.changed) })
+            ms.push(move WaJMember { key: "backupFiles".clone(), val: wa_str_array(o.backups) })
+            ms.push(move WaJMember { key: "nextSteps".clone(), val: wa_str_array(next_steps) })
+            ms.push(move WaJMember { key: "verification".clone(), val: wa_verify_obj(client_id.clone(), parts) })
+            .Ok(wa_jpretty(WaJVal.Obj(ms)))
+        }
+        .Err(e) => .Err(e.msg)
+    }
+}

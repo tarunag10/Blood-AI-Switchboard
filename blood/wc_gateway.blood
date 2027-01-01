@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Port of src-tauri/src/gateway_readiness.rs. Credential-safe, opt-in
 // readiness checks for manually managed gateways: environment presence is
 // advisory (values are never returned) and remote gateways are never probed.
@@ -271,6 +270,31 @@ pub fn wc_gateway_localhost_socket(env: Vec<WcEnvPair>) -> Result<WcSocket, str>
     }
 }
 
+// Real loopback TCP connect probe: no bytes are sent; a listener must accept
+// the kernel handshake (or queue it) within the short timeout.
+pub fn wc_gateway_probe_socket(sock: WcSocket) -> bool needs { std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(sock.host.trim().clone(), sock.port.to_u16())? } catch {
+        std.Malformed { .. } => return false,
+    }
+    let timeout = std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(timeout))?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match fd_opt {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn wc_gateway_probe_loopback_tcp(host: str, port: u64) -> bool needs { std.sys.Net } {
+    if port > 65_535u64 { return false }
+    let sock = WcSocket { host: host.clone(), port: port, loopback: true }
+    wc_gateway_probe_socket(sock)
+}
+
 pub fn wc_gateway_readiness(
     profile_id: str,
     run_local_connectivity: bool,
@@ -286,6 +310,63 @@ pub fn wc_gateway_readiness(
         match wc_gateway_localhost_socket(env.clone()) {
             .Ok(_) => {
                 if probe_reachable {
+                    WcGatewayConnectivity {
+                        attempted: true,
+                        status: "reachable".clone(),
+                        detail: WC_GATEWAY_REACHABLE_DETAIL.clone(),
+                    }
+                } else {
+                    WcGatewayConnectivity {
+                        attempted: true,
+                        status: "unreachable".clone(),
+                        detail: WC_GATEWAY_UNREACHABLE_DETAIL.clone(),
+                    }
+                }
+            }
+            .Err(detail) => WcGatewayConnectivity {
+                attempted: true,
+                status: "not-eligible".clone(),
+                detail: detail,
+            }
+        }
+    } else {
+        WcGatewayConnectivity {
+            attempted: false,
+            status: "not-run".clone(),
+            detail: WC_GATEWAY_NOT_RUN_DETAIL.clone(),
+        }
+    }
+    .Ok(WcGatewayReadinessReport {
+        profile_id: profile_id.clone(),
+        configuration: wc_env_presence(contract.configuration, env.clone()),
+        credentials: wc_env_presence(contract.credentials, env),
+        connectivity: connectivity,
+        live: false,
+        guidance: WC_GATEWAY_GUIDANCE.clone(),
+    })
+}
+
+// Live variant: when probe_override is Some(..) it behaves like the pure
+// fixture path; when None it performs the real loopback TCP connect probe.
+pub fn wc_gateway_readiness_probe(
+    profile_id: str,
+    run_local_connectivity: bool,
+    probe_override: Option<bool>,
+    env: Vec<WcEnvPair>,
+) -> Result<WcGatewayReadinessReport, str> needs { std.sys.Net } {
+    let contract = match wc_gateway_profile_contract(profile_id.clone()) {
+        .Some(c) => c
+        .None => return .Err(WC_GATEWAY_UNKNOWN_PROFILE.clone())
+    }
+    let should_probe = run_local_connectivity && profile_id == "litellm-local-cache"
+    let connectivity = if should_probe {
+        match wc_gateway_localhost_socket(env.clone()) {
+            .Ok(sock) => {
+                let reachable = match probe_override {
+                    .Some(b) => b
+                    .None => wc_gateway_probe_socket(sock),
+                }
+                if reachable {
                     WcGatewayConnectivity {
                         attempted: true,
                         status: "reachable".clone(),
@@ -390,19 +471,27 @@ pub fn wc_gateway_report_json(r: WcGatewayReadinessReport) -> str {
 }
 
 // Input JSON: {profileId, runLocalConnectivity?, probeReachable?, env:{...}}
-pub fn wc_gateway_eval_json_text(raw: str) -> Result<str, str> {
+// probeReachable stays a pure override for fixtures/tests; when absent the
+// local probe performs a real loopback TCP connect check.
+pub fn wc_gateway_eval_json_text(raw: str) -> Result<str, str> needs { std.sys.Net } {
     let root = match wc_parse(raw) {
         .Ok(v) => v
         .Err(at) => return .Err("parsing gateway readiness input at ${at}")
     }
     let profile_id = wc_jstr_field(root.clone(), "profileId")
     let run_local = wc_jbool_field(root.clone(), "runLocalConnectivity")
-    let probe_reachable = wc_jbool_field(root.clone(), "probeReachable")
+    let probe_override: Option<bool> = match wc_field_of(root.clone(), "probeReachable") {
+        .Some(v) => match wc_as_bool(v) {
+            .Some(b) => .Some(b)
+            .None => .Some(false)
+        }
+        .None => .None
+    }
     let env = match wc_field_of(root.clone(), "env") {
         .Some(v) => wc_env_from_j(v)
         .None => Vec.new<WcEnvPair>()
     }
-    match wc_gateway_readiness(profile_id, run_local, probe_reachable, env) {
+    match wc_gateway_readiness_probe(profile_id, run_local, probe_override, env) {
         .Ok(report) => .Ok(wc_gateway_report_json(report))
         .Err(e) => .Err(e)
     }

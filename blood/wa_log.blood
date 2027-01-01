@@ -1,0 +1,50 @@
+namespace switchboard
+// File logger mirroring logging.rs: path `data_local_dir/headroom/mac-ai-switchboard.log`,
+// line format `{ts} {level:<5} {target}: {msg}` with local-time millisecond stamps.
+
+pub fn wa_log_file_path() -> str needs { std.sys.Env } {
+    wa_joinp(wa_joinp(wa_data_local_dir(), "headroom"), "mac-ai-switchboard.log")
+}
+
+pub fn wa_log_init() needs { std.sys.Fs, std.sys.Env } {
+    let dir = wa_joinp(wa_data_local_dir(), "headroom")
+    let _ = wa_make_dir_all(dir)
+    let path = wa_log_file_path()
+    if !wa_path_exists(path.clone()) {
+        let _ = wa_write_text(path, "".clone())
+    }
+}
+
+pub fn wa_log_timestamp_ms() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let t = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(t)
+    let s = std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S.%N")
+    if s.len() >= 23u64 { s[0..23u64].clone() } else { s }
+}
+
+fn wa_log_level_pad(level: str) -> str {
+    if level == "INFO" { "INFO ".clone() }
+    else if level == "WARN" { "WARN ".clone() }
+    else if level == "ERROR" { "ERROR".clone() }
+    else if level == "DEBUG" { "DEBUG".clone() }
+    else if level == "TRACE" { "TRACE".clone() }
+    else { level.clone() }
+}
+
+pub fn wa_log_write(level: str, target: str, msg: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let ts = wa_log_timestamp_ms()
+    let pad = wa_log_level_pad(level)
+    let line = "${ts} ${pad} ${target}: ${msg}\n"
+    let path = wa_log_file_path()
+    let existing: str = if wa_path_exists(path.clone()) { wa_read_text(path.clone()) ?? "" } else { "".clone() }
+    let _ = wa_write_text(path, "${existing}${line}")
+}
+
+pub fn wa_log_info(target: str, msg: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    wa_log_write("INFO", target, msg)
+}
+
+pub fn wa_log_warn(target: str, msg: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    wa_log_write("WARN", target, msg)
+}

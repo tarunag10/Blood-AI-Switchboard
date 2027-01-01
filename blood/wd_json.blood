@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Minimal serde_json-compatible JSON value, parser (with basic JSON5
 // tolerance used by parse_json_object: comments, unquoted keys, single
 // quotes, trailing commas), sorted-key pretty serializer, and helpers.

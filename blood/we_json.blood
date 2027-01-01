@@ -416,6 +416,44 @@ pub fn we_jpretty(v: WeJVal) -> str {
     we_bt(out)
 }
 
+pub fn we_jcompact_into(mut out: std.bytes.Bytes, v: WeJVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => { if b { out.push_str("true") } else { out.push_str("false") } }
+        .Num(t) => out.push_str(t),
+        .Str(s) => we_json_push_str(mut out, s),
+        .Arr(items) => {
+            out.push_byte(91u8)
+            loop (i: u64 = 0) {
+                if i >= items.len() { break }
+                if i > 0u64 { out.push_byte(44u8) }
+                we_jcompact_into(mut out, we_jclone(items[i]))
+                continue(i + 1)
+            }
+            out.push_byte(93u8)
+        }
+        .Obj(ms) => {
+            out.push_byte(123u8)
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                if i > 0u64 { out.push_byte(44u8) }
+                we_json_push_str(mut out, ms[i].key)
+                out.push_byte(58u8)
+                we_jcompact_into(mut out, we_jclone(ms[i].val))
+                continue(i + 1)
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+// Compact serde_json-style serialization (no whitespace) used for size checks.
+pub fn we_jcompact(v: WeJVal) -> str {
+    let out = std.bytes.Bytes.new()
+    we_jcompact_into(mut out, v)
+    we_bt(out)
+}
+
 // ----- object helpers (objects keep keys sorted like serde_json::Map) -----
 
 pub fn we_jobj_members(move v: WeJVal) -> Vec<WeJMember> {

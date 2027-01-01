@@ -1,0 +1,748 @@
+namespace switchboard
+// Ported Rust expectations for JSON5/YAML coverage, Codex SQLite retagging,
+// legacy storage migration, log/UUID formatting, and apply/configure flows.
+
+fn tn_write(path: str, data: str) -> bool needs { std.sys.Fs } {
+    wa_write_text(path.clone(), data.clone())
+}
+
+fn tn_mkdir(path: str) -> bool needs { std.sys.Fs } {
+    wa_make_dir_all(path.clone())
+}
+
+fn tn_ystr(v: WaYVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Num(n) => n.clone(),
+        _ => "".clone(),
+    }
+}
+
+// ---- JSON5 / serde_json ----
+
+test "json5 comments trailing commas single quotes hex and leading dot" {
+    let raw = "/* block */\n{ // line\n a: 0x10, b: +5, c: .5, d: 5., e: 'it\\'s', f: [1, 2,], }"
+    let v = wa_parse_json_object(raw) ?? WaJVal.Null
+    assert (wa_jget(v.clone(), "a") is .Some(_))
+    let pretty = wa_jpretty(v)
+    assert wa_contains(pretty.clone(), "\"a\": 16")
+    assert wa_contains(pretty.clone(), "\"b\": 5")
+    assert wa_contains(pretty.clone(), "\"c\": 0.5")
+    assert wa_contains(pretty.clone(), "\"d\": 5.0")
+    assert wa_contains(pretty, "\"e\": \"it's\"")
+}
+
+test "json5 number formatting matches serde_json zmij output" {
+    let cases: Vec<(str, str)> = Vec.new<(str, str)>()
+    cases.push(("[1e20]", "[\n  1e+20\n]"))
+    cases.push(("[1e21]", "[\n  1e+21\n]"))
+    cases.push(("[1e-7]", "[\n  1e-7\n]"))
+    cases.push(("[0.00001]", "[\n  0.00001\n]"))
+    cases.push(("[1e16]", "[\n  1e+16\n]"))
+    cases.push(("[1e15]", "[\n  1000000000000000.0\n]"))
+    cases.push(("[-0.0]", "[\n  -0.0\n]"))
+    cases.push(("[100000.0]", "[\n  100000.0\n]"))
+    cases.push(("[1.5e-5]", "[\n  0.000015\n]"))
+    loop (i: u64 = 0) {
+        if i >= cases.len() { break }
+        let v = wa_json_parse(cases[i].0.clone()) ?? WaJVal.Null
+        assert wa_jpretty(v) == cases[i].1
+        continue(i + 1)
+    }
+}
+
+test "json5 infinity nan become null and invalid numbers reject" {
+    let v = wa_json_parse("[Infinity, -Infinity, NaN, -NaN]".clone()) ?? WaJVal.Null
+    assert wa_jpretty(v) == "[\n  null,\n  null,\n  null,\n  null\n]"
+    assert wa_json_parse("+Infinity".clone()) is .None
+    assert wa_json_parse("-0x10".clone()) is .None
+    assert wa_json_parse("1e999".clone()) is .None
+}
+
+test "json5 string escapes hex unicode nul and line continuation" {
+    let raw = "{a: \"\\x41\\0\\u00e9\", b: \"x\\\ny\", c: \"\\v\"}"
+    let v = wa_json_parse(raw.clone()) ?? WaJVal.Null
+    let a = wa_jstr(wa_jget(v.clone(), "a") ?? WaJVal.Null) ?? ""
+    assert a == "A\u{0}\u{e9}"
+    let b = wa_jstr(wa_jget(v.clone(), "b") ?? WaJVal.Null) ?? ""
+    assert b == "xy"
+    let c = wa_jstr(wa_jget(v, "c") ?? WaJVal.Null) ?? ""
+    assert c.len() == 1u64
+}
+
+test "serde syntax error text matches serde_json for malformed inputs" {
+    assert (wa_serde_syntax_error("".clone()) ?? "") == "EOF while parsing a value at line 1 column 0"
+    assert (wa_serde_syntax_error("{".clone()) ?? "") == "EOF while parsing an object at line 1 column 1"
+    assert (wa_serde_syntax_error("{a".clone()) ?? "") == "key must be a string at line 1 column 2"
+    assert (wa_serde_syntax_error("{\"a\":1,}".clone()) ?? "") == "trailing comma at line 1 column 8"
+    assert (wa_serde_syntax_error("[1,]".clone()) ?? "") == "trailing comma at line 1 column 4"
+    assert (wa_serde_syntax_error("{} x".clone()) ?? "") == "trailing characters at line 1 column 4"
+    assert (wa_serde_syntax_error("NaN".clone()) ?? "") == "expected value at line 1 column 1"
+}
+
+test "state and retag settings parse errors match serde messages" {
+    assert (wa_state_parse_error("[]".clone()) ?? "") == "invalid length 0, expected struct ClientSetupState with 7 elements at line 1 column 2"
+    assert (wa_state_parse_error("{\"configuredClients\":1}".clone()) ?? "") == "invalid type: integer `1`, expected a map at line 1 column 22"
+    assert (wa_state_parse_error("{\"configuredClients\":{\"a\":1}}".clone()) ?? "") == "invalid type: integer `1`, expected a string at line 1 column 27"
+    assert (wa_retag_settings_parse_error("{}".clone()) ?? "") == "missing field `codexThreadRetagging` at line 1 column 2"
+    assert (wa_retag_settings_parse_error("{\"codexThreadRetagging\":\"bogus\"}".clone()) ?? "") == "unknown variant `bogus`, expected one of `ask`, `enabled`, `disabled` at line 1 column 31"
+    assert (wa_retag_settings_parse_error("{\"codexThreadRetagging\":1}".clone()) ?? "") == "expected value at line 1 column 25"
+}
+
+// ---- YAML ----
+
+test "yaml block scalars literal folded strip and keep" {
+    let raw = "key: |\n  line one\n  line two\nother: >\n  folded one\n  folded two\nlit_strip: no trailing\nlit_keep: |+\n  keep\n\n"
+    let root = wa_yaml_parse(raw.clone()) ?? WaYVal.Null
+    let ms = wa_yobj_members(root)
+    let key = wa_ym_get(ms.clone(), "key") ?? WaYVal.Null
+    let other = wa_ym_get(ms.clone(), "other") ?? WaYVal.Null
+    let strip = wa_ym_get(ms.clone(), "lit_strip") ?? WaYVal.Null
+    let keep = wa_ym_get(ms, "lit_keep") ?? WaYVal.Null
+    assert tn_ystr(key) == "line one\nline two\n"
+    assert tn_ystr(other) == "folded one folded two\n"
+    assert tn_ystr(strip) == "no trailing"
+    assert tn_ystr(keep) == "keep\n\n"
+    assert wa_yaml_serialize(wa_yaml_parse(raw) ?? WaYVal.Null) == "key: |\n  line one\n  line two\nother: |\n  folded one folded two\nlit_strip: no trailing\nlit_keep: |+\n  keep\n\n"
+}
+
+test "yaml flow maps sequences and nested structures parse" {
+    let raw = "flow_map: {a: 1, b: \"two\", c: [1, 2, 3]}\nflow_nested: {outer: {inner: [x, y]}, list: [{k: v}, {k2: v2}]}\nempty_map: {}\nempty_list: []\n"
+    let root = wa_yaml_parse(raw.clone()) ?? WaYVal.Null
+    let ms = wa_yobj_members(root)
+    let fm = wa_ym_get(ms.clone(), "flow_map") ?? WaYVal.Null
+    let fms = wa_yobj_members(fm)
+    assert tn_ystr(wa_ym_get(fms.clone(), "b") ?? WaYVal.Null) == "two"
+    let c = wa_yarr_items(wa_ym_get(fms, "c") ?? WaYVal.Null)
+    assert c.len() == 3u64
+    let nested = wa_ym_get(ms, "flow_nested") ?? WaYVal.Null
+    let nms = wa_yobj_members(nested)
+    let list = wa_yarr_items(wa_ym_get(nms, "list") ?? WaYVal.Null)
+    assert list.len() == 2u64
+    let out = wa_yaml_serialize(wa_yaml_parse(raw) ?? WaYVal.Null)
+    assert out == "flow_map:\n  a: 1\n  b: two\n  c:\n  - 1\n  - 2\n  - 3\nflow_nested:\n  outer:\n    inner:\n    - x\n    - y\n  list:\n  - k: v\n  - k2: v2\nempty_map: {}\nempty_list: []\n"
+}
+
+test "yaml quoting rules match serde_yaml emitter" {
+    let raw = "a: 'true'\nb: '123'\nc: 'a: b'\nd: ' lead'\ne: 'trail '\nf: '#x'\ng: '- dash'\nh: '[x]'\ni: '*x'\nj: '|x'\nk: '''q'''\nl: '\"q\"'\nm: 'a\\b'\nn: \"a\\tb\"\no: 'a\"b'\np: 'a''b'\nq: '1.0.0'\n"
+    let out = wa_yaml_serialize(wa_yaml_parse(raw.clone()) ?? WaYVal.Null)
+    assert wa_contains(out.clone(), "a: 'true'")
+    assert wa_contains(out.clone(), "b: '123'")
+    assert wa_contains(out.clone(), "c: 'a: b'")
+    assert wa_contains(out.clone(), "d: ' lead'")
+    assert wa_contains(out.clone(), "e: 'trail '")
+    assert wa_contains(out.clone(), "f: '#x'")
+    assert wa_contains(out.clone(), "g: '- dash'")
+    assert wa_contains(out.clone(), "h: '[x]'")
+    assert wa_contains(out.clone(), "i: '*x'")
+    assert wa_contains(out.clone(), "j: '|x'")
+    assert wa_contains(out.clone(), "k: '''q'''")
+    assert wa_contains(out.clone(), "l: '\"q\"'")
+    assert wa_contains(out.clone(), "m: a\\b")
+    assert wa_contains(out.clone(), "n: \"a\\tb\"")
+    assert wa_contains(out.clone(), "o: a\"b")
+    assert wa_contains(out.clone(), "p: a'b")
+    assert wa_contains(out.clone(), "q: 1.0.0")
+}
+
+test "yaml float and int canonicalization matches ryu and yaml 1.2" {
+    let raw = "floats: [1e-5, 1e20, 1e-7, 1e30, 0.0001, 1.5e-5, 100000.0, -0.0, .5, 5., +5, -5]\nints: [0x10, 0o10, 0b10, 1_000, 00, 01, 0]\nspecial: [.inf, -.inf, .nan]\n"
+    let out = wa_yaml_serialize(wa_yaml_parse(raw.clone()) ?? WaYVal.Null)
+    assert out == "floats:\n- 0.00001\n- 1e20\n- 1e-7\n- 1e30\n- 0.0001\n- 0.000015\n- 100000.0\n- -0.0\n- 0.5\n- 5.0\n- 5\n- -5\nints:\n- 16\n- 8\n- 2\n- 1_000\n- '00'\n- '01'\n- 0\nspecial:\n- .inf\n- -.inf\n- .nan\n"
+}
+
+test "yaml anchors aliases tags and plain multiline folding" {
+    let raw = "base: &b\n  x: 1\ncopy: *b\ntag: !!str 123\nplain: this is\n  a folded plain\n"
+    let root = wa_yaml_parse(raw.clone()) ?? WaYVal.Null
+    let ms = wa_yobj_members(root)
+    let copy = wa_ym_get(ms.clone(), "copy") ?? WaYVal.Null
+    let cms = wa_yobj_members(copy)
+    assert tn_ystr(wa_ym_get(cms, "x") ?? WaYVal.Null) == "1"
+    assert tn_ystr(wa_ym_get(ms.clone(), "tag") ?? WaYVal.Null) == "123"
+    assert tn_ystr(wa_ym_get(ms, "plain") ?? WaYVal.Null) == "this is a folded plain"
+}
+
+test "yaml quoted key versus plain bool key distinction" {
+    let raw = "quoted_keys:\n  'a b': 1\n  '123': 2\n  true: 3\n"
+    let out = wa_yaml_serialize(wa_yaml_parse(raw.clone()) ?? WaYVal.Null)
+    assert out == "quoted_keys:\n  a b: 1\n  '123': 2\n  true: 3\n"
+}
+
+// ---- Codex SQLite retagging ----
+
+fn tn_make_codex_db(path: str, scratch: str) -> bool needs { std.sys.Fs } {
+    let _ = tn_mkdir(wa_path_parent(path.clone()) ?? "".clone())
+    let db = try { bsqlite.Database.open_writer(path.clone(), scratch.clone())? } catch { e => return false }
+    let p0: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    let _ = try { db.exec_params("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, model_provider TEXT, cwd TEXT)", p0.view_of())? } catch { e => 0i64 }
+    let _ = try { db.exec_params("INSERT INTO threads VALUES ('t1','a','headroom','/x')", p0.view_of())? } catch { e => 0i64 }
+    let _ = try { db.exec_params("INSERT INTO threads VALUES ('t2','b','anthropic','/y')", p0.view_of())? } catch { e => 0i64 }
+    let _ = try { db.exec_params("INSERT INTO threads VALUES ('t3','c','headroom','/z')", p0.view_of())? } catch { e => 0i64 }
+    bsqlite.Database.close(move db)
+    true
+}
+
+test "codex retag updates headroom threads in state_5 sqlite and backs up" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-retag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let db = wa_joinp(wa_joinp(root.clone(), ".codex/sqlite"), "state_5.sqlite")
+        assert tn_make_codex_db(db.clone(), root.clone())
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            match wa_retag_one_codex_db(db.clone(), "headroom".clone(), "openai".clone()) {
+                .Ok(n) => { assert n == 2u64 }
+                .Err(e) => { assert false }
+            }
+            let ro = try { bsqlite.Database.open(db.clone())? } catch { e => return }
+            defer bsqlite.Database.close(move ro)
+            let rows = try { ro.query("SELECT model_provider FROM threads ORDER BY id")? } catch { e => return }
+            assert rows.len() == 3u64
+            match rows.cell(0u64, 0u64) {
+                .Some(.Text(b)) => { assert (std.text.from_utf8_slice(b) ?? "") == "openai" }
+                _ => { assert false }
+            }
+            match rows.cell(1u64, 0u64) {
+                .Some(.Text(b)) => { assert (std.text.from_utf8_slice(b) ?? "") == "anthropic" }
+                _ => { assert false }
+            }
+        }
+    }
+}
+
+test "codex retag restore copies switchboard backup over database" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let db = wa_joinp(root.clone(), ".codex/state_5.sqlite")
+        let backup = "${db}.switchboard-backup-20260101T000000Z"
+        let _ = tn_mkdir(wa_joinp(root.clone(), ".codex"))
+        let _ = tn_write(db.clone(), "modified")
+        let _ = tn_write(backup.clone(), "original")
+        let _ = tn_write("${db}.notabackup".clone(), "x")
+        match wa_restore_codex_thread_db_backup(backup.clone()) {
+            .Ok(p) => {
+                assert wa_contains(p.clone(), "\"restoredPath\"")
+                assert wa_contains(p.clone(), db.clone())
+            }
+            .Err(e) => { assert false }
+        }
+        assert (wa_read_text(db.clone()) ?? "") == "original"
+        match wa_restore_codex_thread_db_backup("${db}.notabackup".clone()) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert wa_contains(e.clone(), "Not a Switchboard Codex DB backup") }
+        }
+    }
+}
+
+test "codex retag mode ask logs skipped info line" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-retag-ask")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = tn_mkdir(wa_joinp(wa_joinp(root.clone(), ".local/share/ai-switchboard"), "config"))
+            wa_log_init()
+            let run = wa_retag_codex_thread_providers("headroom".clone(), "openai".clone())
+            assert run.mode == "ask"
+            let log = wa_read_text(wa_log_file_path()) ?? ""
+            assert wa_contains(log.clone(), "INFO  mac_ai_switchboard_lib::codex_threads: codex retag headroom->openai: skipped because mode is Ask")
+        }
+    }
+}
+
+test "codex retag enabled rewrites discovered store and reports rows" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-retag-run")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let db = wa_joinp(wa_joinp(root.clone(), ".codex/sqlite"), "state_5.sqlite")
+        assert tn_make_codex_db(db.clone(), root.clone())
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let cfg = wa_joinp(wa_joinp(root.clone(), ".local/share/ai-switchboard"), "config")
+            let _ = tn_mkdir(cfg.clone())
+            let _ = tn_write(wa_joinp(cfg, "codex-retagging.json"), "{\"codexThreadRetagging\":\"enabled\"}")
+            wa_log_init()
+            let run = wa_retag_codex_thread_providers("headroom".clone(), "openai".clone())
+            assert run.mode == "enabled"
+            assert run.reports.len() == 1u64
+            assert run.reports[0].rows_changed == 2u64
+            let log = wa_read_text(wa_log_file_path()) ?? ""
+            assert wa_contains(log.clone(), "codex retag headroom->openai: 2 thread(s) in ")
+            let json = wa_retag_report_json(run)
+            assert wa_contains(json, "\"rowsChanged\": 2")
+        }
+    }
+}
+
+// ---- legacy storage migration ----
+
+test "legacy Headroom storage migrates into ai-switchboard with record" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-legacy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let legacy = wa_joinp(wa_joinp(root.clone(), ".local/share"), "Headroom")
+            let _ = tn_mkdir(wa_joinp(legacy.clone(), "config"))
+            let _ = tn_mkdir(wa_joinp(legacy.clone(), "telemetry"))
+            let _ = tn_write(wa_joinp(wa_joinp(legacy.clone(), "config"), "runtime.json"), "{\"x\":1}\n")
+            let _ = tn_write(wa_joinp(wa_joinp(legacy.clone(), "telemetry"), "a.json"), "t")
+            let app = wa_app_data_dir()
+            assert app == wa_joinp(wa_joinp(root.clone(), ".local/share"), "ai-switchboard")
+            assert wa_path_exists(wa_joinp(wa_joinp(app.clone(), "config"), "runtime.json"))
+            assert wa_path_exists(wa_joinp(wa_joinp(app.clone(), "telemetry"), "a.json"))
+            let rec = wa_read_text(wa_joinp(wa_joinp(app.clone(), "config"), "migrations.json")) ?? ""
+            assert wa_contains(rec.clone(), "\"from\": \"${legacy}\"")
+            assert wa_contains(rec.clone(), "\"to\": \"${app}\"")
+            assert wa_contains(rec.clone(), "\"id\": \"legacy-headroom-storage-copy\"")
+            assert wa_contains(rec.clone(), "migratedAt")
+        }
+    }
+}
+
+test "legacy Mac AI Switchboard storage migrates when app dir absent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-legacy2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let legacy = wa_joinp(wa_joinp(root.clone(), ".local/share"), "Mac AI Switchboard")
+            let _ = tn_mkdir(wa_joinp(legacy.clone(), "config"))
+            let _ = tn_write(wa_joinp(wa_joinp(legacy, "config"), "client-setup.json"), "{\"configuredClients\":{}}")
+            let app = wa_app_data_dir()
+            assert wa_path_exists(wa_joinp(wa_joinp(app.clone(), "config"), "client-setup.json"))
+            let rec = wa_read_text(wa_joinp(wa_joinp(app, "config"), "migrations.json")) ?? ""
+            assert wa_contains(rec, "Mac AI Switchboard")
+        }
+    }
+}
+
+test "legacy storage migration skipped when app dir already exists" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-legacy3")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let base = wa_joinp(root.clone(), ".local/share")
+            let _ = tn_mkdir(wa_joinp(base.clone(), "ai-switchboard/config"))
+            let _ = tn_write(wa_joinp(base.clone(), "ai-switchboard/config/client-setup.json"), "{}")
+            let _ = tn_mkdir(wa_joinp(base.clone(), "Headroom/config"))
+            let _ = tn_write(wa_joinp(base.clone(), "Headroom/config/runtime.json"), "{}")
+            let app = wa_app_data_dir()
+            assert !wa_path_exists(wa_joinp(wa_joinp(app.clone(), "config"), "migrations.json"))
+            assert !wa_path_exists(wa_joinp(wa_joinp(app.clone(), "config"), "runtime.json"))
+            assert (wa_read_text(wa_joinp(wa_joinp(app, "config"), "client-setup.json")) ?? "") == "{}"
+        }
+    }
+}
+
+// ---- UUID / timestamps / logs ----
+
+test "uuid suffix has v4 shape with valid variant nibble" {
+    provide { std.sys.Host, std.os.Libc } {
+    let u = wa_uuid_suffix()
+    assert u.len() == 36u64
+    assert u.byte(8u64) == 45u8
+    assert u.byte(13u64) == 45u8
+    assert u.byte(18u64) == 45u8
+    assert u.byte(23u64) == 45u8
+    assert u.byte(14u64) == 52u8
+    let v = u.byte(19u64)
+    assert v == 56u8 || v == 57u8 || v == 97u8 || v == 98u8
+    assert wa_uuid_suffix() != u
+    }
+}
+
+test "rfc3339 timestamp has date T time and Z suffix" {
+    provide { std.sys.Host, std.os.Libc } {
+    let ts = wa_rfc3339_now()
+    assert ts.len() >= 20u64
+    assert ts.byte(4u64) == 45u8
+    assert ts.byte(10u64) == 84u8
+    assert wa_contains(ts.clone(), "+00:00")
+    assert wa_contains(ts.clone(), ".")
+    }
+}
+
+test "log line format pads level and includes target and local timestamp" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-log")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            wa_log_init()
+            wa_log_info("mac_ai_switchboard_lib::client_setup", "hello")
+            wa_log_warn("mac_ai_switchboard_lib::storage", "warned")
+            let log = wa_read_text(wa_log_file_path()) ?? ""
+            assert wa_contains(log.clone(), " INFO  mac_ai_switchboard_lib::client_setup: hello")
+            assert wa_contains(log.clone(), " WARN  mac_ai_switchboard_lib::storage: warned")
+        }
+    }
+}
+
+// ---- apply / configure paths ----
+
+test "configure claude settings env writes pretty json and is idempotent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-cenv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_claude_settings_path()
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".claude"))
+            let _ = tn_write(path.clone(), "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.anthropic.com\",\"KEEP\":\"1\"},\"theme\":\"dark\"}")
+            let r1: Result<WaChanges, WaErr> = try { .Ok(wa_configure_claude_settings_env("ANTHROPIC_BASE_URL".clone(), "http://127.0.0.1:6767".clone())?) } catch { e => .Err(e) }
+            match r1 {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert wa_contains(raw.clone(), "\"ANTHROPIC_BASE_URL\": \"http://127.0.0.1:6767\"")
+            assert wa_contains(raw.clone(), "\"KEEP\": \"1\"")
+            assert wa_contains(raw.clone(), "\"theme\": \"dark\"")
+            assert !wa_contains(raw.clone(), "api.anthropic.com")
+            let r2: Result<WaChanges, WaErr> = try { .Ok(wa_configure_claude_settings_env("ANTHROPIC_BASE_URL".clone(), "http://127.0.0.1:6767".clone())?) } catch { e => .Err(e) }
+            match r2 {
+                .Ok(ch) => { assert ch.changed.len() == 0u64 }
+                .Err(e) => { assert false }
+            }
+        }
+    }
+}
+
+test "ensure claude settings hook adds entry replaces marker and is idempotent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-chook")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_claude_settings_path()
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".claude"))
+            let _ = tn_write(path.clone(), "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"/old/headroom-rtk-rewrite.sh\"}]},{\"matcher\":\"Edit\",\"hooks\":[{\"type\":\"command\",\"command\":\"/user/unrelated.sh\"}]}]}}")
+            let hook = "/h/.claude/hooks/headroom-rtk-rewrite.sh"
+            let r1: Result<WaChanges, WaErr> = try { .Ok(wa_ensure_claude_settings_hook(hook.clone(), "Bash".clone(), "headroom-rtk-rewrite.sh".clone())?) } catch { e => .Err(e) }
+            match r1 {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert !wa_contains(raw.clone(), "/old/headroom-rtk-rewrite.sh")
+            assert wa_contains(raw.clone(), "\"command\": \"/h/.claude/hooks/headroom-rtk-rewrite.sh\"")
+            assert wa_contains(raw.clone(), "/user/unrelated.sh")
+            let r2: Result<WaChanges, WaErr> = try { .Ok(wa_ensure_claude_settings_hook(hook.clone(), "Bash".clone(), "headroom-rtk-rewrite.sh".clone())?) } catch { e => .Err(e) }
+            match r2 {
+                .Ok(ch) => { assert ch.changed.len() == 0u64 }
+                .Err(e) => { assert false }
+            }
+        }
+    }
+}
+
+test "codex provider config render strips legacy markers and adds auth flag" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-codex")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".codex"))
+            let cfg = wa_codex_config_path()
+            let _ = tn_write(cfg.clone(), "model_provider = \"headroom\"\nopenai_base_url = \"http://127.0.0.1:6767/v1\"\n# >>> ai-switchboard:codex_cli >>>\nmodel_provider = \"headroom\"\n# <<< ai-switchboard:codex_cli <<<\n\n[model_providers.headroom]\nname = \"Old\"\n\n[features]\nx = true\n")
+            let _ = tn_write(wa_joinp(wa_codex_home(), "auth.json"), "{\"auth_mode\":\"chatgpt\"}")
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_codex_provider_block()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(cfg) ?? ""
+            assert wa_contains(raw.clone(), "# >>> ai-switchboard:codex_cli >>>")
+            assert wa_contains(raw.clone(), "# >>> ai-switchboard:codex_cli_provider >>>")
+            assert wa_contains(raw.clone(), "requires_openai_auth = true")
+            assert wa_contains(raw.clone(), "[features]\nx = true")
+            assert !wa_contains(raw.clone(), "name = \"Old\"")
+            assert wa_codex_provider_block_matches()
+        }
+    }
+}
+
+test "opencode provider config apply writes expected provider entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-oc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_opencode_config_path()
+            let _ = tn_mkdir(wa_joinp(wa_joinp(root.clone(), ".config"), "opencode"))
+            let _ = tn_write(path.clone(), "{\"theme\":\"system\",\"provider\":{\"openai\":{\"name\":\"OpenAI\"}}}")
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_opencode_provider_config()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path) ?? ""
+            assert wa_contains(raw.clone(), "\"headroom\"")
+            assert wa_contains(raw.clone(), "\"baseURL\": \"http://127.0.0.1:6767/v1\"")
+            assert wa_contains(raw.clone(), "\"openai\"")
+            assert wa_opencode_provider_config_matches()
+        }
+    }
+}
+
+test "continue provider config apply adds headroom model entry to yaml" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-cont")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_continue_config_path()
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".continue"))
+            let _ = tn_write(path.clone(), "name: User Config\nversion: 1.0.0\nschema: v1\nmodels:\n- name: GPT-4o\n  provider: openai\n  model: gpt-4o\n  roles: [chat, edit, apply]\n")
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_continue_provider_config()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert wa_contains(raw.clone(), "name: AI Switchboard")
+            assert wa_contains(raw.clone(), "apiBase: http://127.0.0.1:6767/v1")
+            assert wa_contains(raw.clone(), "version: 1.0.0")
+            assert wa_contains(raw.clone(), "name: GPT-4o")
+            let r2: Result<WaChanges, WaErr> = try { .Ok(wa_configure_continue_provider_config()?) } catch { e => .Err(e) }
+            match r2 {
+                .Ok(ch) => { assert ch.changed.len() == 0u64 }
+                .Err(e) => { assert false }
+            }
+        }
+    }
+}
+
+test "aider provider config apply adds openai-api-base and rejects conflict" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-aider")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_aider_config_path()
+            let _ = tn_write(path.clone(), "model: gpt-4o\n")
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_aider_provider_config()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert wa_contains(raw.clone(), "openai-api-base: http://127.0.0.1:6767/v1")
+            assert wa_contains(raw, "model: gpt-4o")
+            let _ = tn_write(path.clone(), "openai-api-base: https://api.openai.com/v1\n")
+            let r2: Result<WaChanges, WaErr> = try { .Ok(wa_configure_aider_provider_config()?) } catch { e => .Err(e) }
+            match r2 {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert wa_contains(e.msg.clone(), "already defines openai-api-base") }
+            }
+        }
+    }
+}
+
+test "goose provider config apply sets ANTHROPIC_HOST for anthropic provider" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-goose")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = tn_mkdir(wa_joinp(wa_joinp(root.clone(), ".config"), "goose"))
+            let path = wa_joinp(wa_joinp(wa_joinp(wa_joinp(root.clone(), ".config"), "goose"), ""), "config.yaml")
+            let _ = tn_write(path.clone(), "active_provider: anthropic\nproviders:\n  anthropic:\n    enabled: true\n    model: claude-sonnet-4\nkeep: true\n")
+            assert path == wa_goose_config_path()
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_goose_provider_config()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path) ?? ""
+            assert wa_contains(raw.clone(), "ANTHROPIC_HOST: http://127.0.0.1:6767")
+            assert wa_contains(raw, "keep: true")
+        }
+    }
+}
+
+test "grok provider config apply inserts endpoint marker and rejects drift" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-grok")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_grok_config_path()
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".grok"))
+            let _ = tn_write(path.clone(), "[ui]\ntheme = \"dark\"\n\n[endpoints]\nother = 1\n\n[model]\nname = \"grok\"\n")
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_grok_provider_config()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert wa_contains(raw.clone(), "# >>> ai-switchboard:grok >>>\nmodels_base_url = \"http://127.0.0.1:6767/v1\"\n# <<< ai-switchboard:grok <<<")
+            assert wa_grok_provider_config_matches()
+            let _ = tn_write(path.clone(), "[endpoints]\n# >>> ai-switchboard:grok >>>\nmodels_base_url = \"http://127.0.0.1:1111/v1\"\n# <<< ai-switchboard:grok <<<\n")
+            let r2: Result<WaChanges, WaErr> = try { .Ok(wa_configure_grok_provider_config()?) } catch { e => .Err(e) }
+            match r2 {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert wa_contains(e.msg.clone(), "drifted Switchboard Grok endpoint marker") }
+            }
+        }
+    }
+}
+
+test "windsurf and zed marker settings apply markers and proxy base" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-markers")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let wp = wa_windsurf_config_path()
+            let _ = tn_mkdir(wa_joinp(wa_joinp(wa_joinp(root.clone(), ".config"), "Windsurf"), "User"))
+            let _ = tn_write(wp.clone(), "{\"editor.fontSize\":14}")
+            let r: Result<WaChanges, WaErr> = try { .Ok(wa_configure_windsurf_provider_config()?) } catch { e => .Err(e) }
+            match r {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let wraw = wa_read_text(wp) ?? ""
+            assert wa_contains(wraw.clone(), "\"// >>> ai-switchboard:windsurf >>>\"")
+            assert wa_contains(wraw.clone(), "\"anthropic.baseUrl\": \"http://127.0.0.1:6767\"")
+            assert wa_contains(wraw, "\"editor.fontSize\": 14")
+            let zp = wa_zed_config_path()
+            let _ = tn_mkdir(wa_joinp(wa_joinp(root, ".config"), "zed"))
+            let _ = tn_write(zp.clone(), "{\"theme\":\"One Dark\"}")
+            let r2: Result<WaChanges, WaErr> = try { .Ok(wa_configure_zed_provider_config()?) } catch { e => .Err(e) }
+            match r2 {
+                .Ok(ch) => { assert ch.changed.len() == 1u64 }
+                .Err(e) => { assert false }
+            }
+            let zraw = wa_read_text(zp) ?? ""
+            assert wa_contains(zraw.clone(), "\"// >>> ai-switchboard:zed >>>\"")
+            assert wa_contains(zraw, "\"theme\": \"One Dark\"")
+        }
+    }
+}
+
+test "planned sidecar routing file writes marker block and disables cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-sidecar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let path = wa_planned_sidecar_routing_path("goose".clone()) ?? ""
+            assert path != ""
+            let (ch, res) = wa_configure_planned_switchboard_sidecar("goose".clone())
+            match res {
+                .Ok(_) => {}
+                .Err(e) => { assert false }
+            }
+            assert ch.changed.len() == 1u64
+            let raw = wa_read_text(path.clone()) ?? ""
+            assert wa_contains(raw.clone(), "# >>> ai-switchboard:goose >>>")
+            assert wa_contains(raw.clone(), "Purpose: reversible Goose Repo Memory MCP bridge marker")
+            assert wa_contains(raw.clone(), "# <<< ai-switchboard:goose <<<")
+            let (ch2, res2) = wa_configure_planned_switchboard_sidecar("goose".clone())
+            match res2 {
+                .Ok(_) => { assert ch2.changed.len() == 0u64 }
+                .Err(e) => { assert false }
+            }
+        }
+    }
+}
+
+test "caveman nudge levels and markitdown bash permission entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-addons")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert wa_contains(wa_caveman_nudge("scoped".clone()), "Terse output (Switchboard Caveman, scoped)")
+            assert wa_contains(wa_caveman_nudge("aggressive".clone()), "Default to terse output everywhere")
+            assert wa_contains(wa_caveman_nudge("compact_chinese".clone()), "compact Chinese only for private internal planning notes")
+            let path = wa_claude_settings_path()
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".claude"))
+            let _ = tn_write(path.clone(), "{\"permissions\":{\"allow\":[\"Bash\"]}}")
+            let shim = wa_markitdown_shim_path()
+            match wa_set_markitdown_bash_permission_tracked(shim.clone(), true) {
+                .Ok(b) => { assert b }
+                .Err(e) => { assert false }
+            }
+            let raw = wa_read_text(path) ?? ""
+            assert wa_contains(raw.clone(), "\"Bash(${shim} *)\"")
+            assert wa_contains(raw.clone(), "\"Bash\"")
+            match wa_set_markitdown_bash_permission_tracked(shim.clone(), true) {
+                .Ok(b) => { assert !b }
+                .Err(e) => { assert false }
+            }
+        }
+    }
+}
+
+test "apply client setup claude_code writes state and verification passes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-apply")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?.set("XDG_CONFIG_HOME", wa_joinp(root.clone(), ".config"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".config"))
+            let _ = tn_mkdir(wa_joinp(root.clone(), ".local/share"))
+            let r = wa_apply_client_setup("claude_code".clone())
+            match r {
+                .Ok(s) => {
+                    assert wa_contains(s.clone(), "\"clientId\": \"claude_code\"")
+                    assert wa_contains(s.clone(), "\"applied\": true")
+                    assert wa_contains(s, "\"verified\": true")
+                }
+                .Err(e) => { assert false }
+            }
+            let st = wa_load_setup_state()
+            assert wa_state_contains(st.configured, "claude_code")
+            let raw = wa_read_text(wa_joinp(wa_joinp(wa_joinp(root.clone(), ".local/share"), "ai-switchboard"), "config/client-setup.json")) ?? ""
+            assert wa_contains(raw.clone(), "configuredClients")
+            assert wa_contains(raw.clone(), "rememberedClients")
+            assert wa_contains(raw.clone(), "switchboardMode")
+            assert wa_contains(raw, "savingsMode")
+        }
+    }
+}
+
+test "set rtk and codex retag mode persist settings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wa-modes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new().set("HOME", root.clone())?.set("XDG_DATA_HOME", wa_joinp(root.clone(), ".local/share"))?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = tn_mkdir(wa_joinp(wa_joinp(wa_joinp(root.clone(), ".local/share"), "ai-switchboard"), "config"))
+            assert wa_set_rtk_enabled(false) is .None
+            let st = wa_load_setup_state()
+            assert st.rtk_disabled
+            assert wa_set_rtk_enabled(true) is .None
+            assert !wa_load_setup_state().rtk_disabled
+            assert wa_set_codex_retag_mode("disabled".clone()) is .None
+            assert wa_codex_retag_mode() == "disabled"
+            assert wa_set_codex_retag_mode("bogus".clone()) is .Some(_)
+        }
+    }
+}

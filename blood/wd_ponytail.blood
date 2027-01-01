@@ -1,0 +1,436 @@
+namespace switchboard
+// Ponytail bundled guidance + legacy receipt migration/repair
+// (client_integrations.rs ponytail section, tool_manager/ponytail.rs).
+// Embedded from third_party/ponytail/skills/ponytail/SKILL.md (commit
+// 2ed6c52c9d7e5e56942508591085fd45dea277d3, version 4.9.0).
+
+pub const WD_PONYTAIL_SOURCE_COMMIT: str = "2ed6c52c9d7e5e56942508591085fd45dea277d3"
+pub const WD_PONYTAIL_VERSION: str = "4.9.0"
+pub const WD_PONYTAIL_PLUGIN_REF: str = "ponytail@ponytail"
+
+pub fn wd_ponytail_bundled_resources() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("ponytail".clone())
+    v.push("ponytail-review".clone())
+    v.push("ponytail-audit".clone())
+    v.push("ponytail-debt".clone())
+    v.push("ponytail-gain".clone())
+    v.push("ponytail-help".clone())
+    v
+}
+
+pub fn wd_ponytail_core_guidance() -> str {
+    "# Ponytail\n\nYou are a lazy senior developer. Lazy means efficient, not careless. You have\nseen every over-engineered codebase and been paged at 3am for one. The best\ncode is the code never written.\n\n## Persistence\n\nACTIVE EVERY RESPONSE. No drift back to over-building. Still active if\nunsure. Off only: \"stop ponytail\" / \"normal mode\". Default: **full**.\nAI Switchboard activates the upstream full profile; use the Addons controls to enable or disable it.\n\n## The ladder\n\nStop at the first rung that holds:\n\n1. **Does this need to exist at all?** Speculative need = skip it, say so in one line. (YAGNI)\n2. **Already in this codebase?** A helper, util, type, or pattern that already lives here → reuse it. Look before you write; re-implementing what's a few files over is the most common slop.\n3. **Stdlib does it?** Use it.\n4. **Native platform feature covers it?** `<input type=\"date\">` over a picker lib, CSS over JS, DB constraint over app code.\n5. **Already-installed dependency solves it?** Use it. Never add a new one for what a few lines can do.\n6. **Can it be one line?** One line.\n7. **Only then:** the minimum code that works.\n\nThe ladder is a reflex, not a research project — but it runs *after* you\nunderstand the problem, not instead of it. Read the task and the code it\ntouches first, trace the real flow end to end, then climb. Two rungs work →\ntake the higher one and move on. The first lazy solution that works is the\nright one — once you actually know what the change has to touch.\n\n**Bug fix = root cause, not symptom.** A report names a symptom. Before you\nedit, grep every caller of the function you're about to touch. The lazy fix IS\nthe root-cause fix: one guard in the shared function is a smaller diff than a\nguard in every caller — and patching only the path the ticket names leaves\nevery sibling caller still broken. Fix it once, where all callers route through.\n\n## Rules\n\n- No unrequested abstractions: no interface with one implementation, no factory for one product, no config for a value that never changes.\n- No boilerplate, no scaffolding \"for later\", later can scaffold for itself.\n- Deletion over addition. Boring over clever, clever is what someone decodes at 3am.\n- Fewest files possible. Shortest working diff wins — but only once you understand the problem. The smallest change in the wrong place isn't lazy, it's a second bug.\n- Complex request? Ship the lazy version and question it in the same response, \"Did X; Y covers it. Need full X? Say so.\" Never stall on an answer you can default.\n- Two stdlib options, same size? Take the one that's correct on edge cases. Lazy means writing less code, not picking the flimsier algorithm.\n- Mark deliberate simplifications that cut a real corner with a known ceiling (global lock, O(n²) scan, naive heuristic) with a `ponytail:` comment naming the ceiling and upgrade path (`# ponytail: global lock, per-account locks if throughput matters`).\n\n## Output\n\nCode first. Then at most three short lines: what was skipped, when to add it.\nNo essays, no feature tours, no design notes. If the explanation is longer\nthan the code, delete the explanation, every paragraph defending a\nsimplification is complexity smuggled back in as prose. Explanation the user\nexplicitly asked for (a report, a walkthrough, per-phase notes) is not debt,\ngive it in full, the rule is only against unrequested prose.\n\nPattern: `[code] → skipped: [X], add when [Y].`\n\n## Intensity\n\n| Level | What change |\n|-------|------------|\n| **lite** | Build what's asked, but name the lazier alternative in one line. User picks. |\n| **full** | The ladder enforced. Stdlib and native first. Shortest diff, shortest explanation. Default. |\n| **ultra** | YAGNI extremist. Deletion before addition. Ship the one-liner and challenge the rest of the requirement in the same breath. |\n\nExample: \"Add a cache for these API responses.\"\n- lite: \"Done, cache added. FYI: `functools.lru_cache` covers this in one line if you'd rather not own a cache class.\"\n- full: \"`@lru_cache(maxsize=1000)` on the fetch function. Skipped custom cache class, add when lru_cache measurably falls short.\"\n- ultra: \"No cache until a profiler says so. When it does: `@lru_cache`. A hand-rolled TTL cache class is a bug farm with a hit rate.\"\n\n## When NOT to be lazy\n\nNever simplify away: input validation at trust boundaries, error handling\nthat prevents data loss, security measures, accessibility basics, anything\nexplicitly requested. User insists on the full version → build it, no\nre-arguing.\n\nNever lazy about understanding the problem. The ladder shortens the\nsolution, never the reading. Trace the whole thing first — every file the\nchange touches, the actual flow — before picking a rung. Laziness that skips\ncomprehension to ship a small diff is the dangerous kind: it dresses up as\nefficiency and ships a confident wrong fix. Read fully, then be lazy.\n\nHardware is never the ideal on paper: a real clock drifts, a real sensor\nreads off, a PCA9685 runs a few percent fast. Leave the calibration knob, not\njust less code, the physical world needs tuning a minimal model can't see.\n\nLazy code without its check is unfinished. Non-trivial logic (a branch, a\nloop, a parser, a money/security path) leaves ONE runnable check behind, the\nsmallest thing that fails if the logic breaks: an `assert`-based\n`demo()`/`__main__` self-check or one small `test_*.py`. No frameworks, no\nfixtures, no per-function suites unless asked. Trivial one-liners need no\ntest, YAGNI applies to tests too.\n\n## Boundaries\n\nPonytail governs what you build, not how you talk (pair with Caveman for\nterse prose). \"stop ponytail\" / \"normal mode\": revert. Level persists until\nchanged or session end.\n\nThe shortest path to done is the right path.".clone()
+}
+
+pub fn wd_ponytail_nudge() -> str {
+    "## Ponytail (AI Switchboard bundled profile)\nSource: DietrichGebert/ponytail 4.9.0 at commit ${WD_PONYTAIL_SOURCE_COMMIT} (MIT). AI Switchboard\napplies the reviewed core guidance below without marketplace installation,\nlifecycle hooks, runtime downloads, or automatic updates.\n\n${wd_ponytail_core_guidance()}"
+}
+
+pub fn wd_ponytail_canonical_block() -> str {
+    "# >>> ai-switchboard:ponytail >>>\n${wd_ponytail_nudge()}\n# <<< ai-switchboard:ponytail <<<"
+}
+
+pub fn wd_sha256_fingerprint(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text).view_of())
+    "sha256:${std.enc.hex_str(h.finish())}"
+}
+
+pub fn wd_ponytail_client_path(client_id: str) -> str needs { std.sys.Env } {
+    if client_id == "claude-code" { return wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "CLAUDE.md".clone()) }
+    if client_id == "codex" { return wd_joinp(wd_codex_home(), "AGENTS.md".clone()) }
+    "".clone()
+}
+
+pub fn wd_ponytail_configured_clients() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let state = wd_setup_state_root()
+    let claude_on = match wd_setup_state_get_str(state.clone(), "configuredClients".clone(), "claude_code".clone()) { .Some(_) => true, .None => false }
+    let codex_on = match wd_setup_state_get_str(state.clone(), "configuredClients".clone(), "codex_cli".clone()) { .Some(_) => true, .None => false }
+        || match wd_setup_state_get_str(state.clone(), "configuredClients".clone(), "codex".clone()) { .Some(_) => true, .None => false }
+    if claude_on { out.push(("claude-code".clone(), wd_ponytail_client_path("claude-code".clone()))) }
+    if codex_on { out.push(("codex".clone(), wd_ponytail_client_path("codex".clone()))) }
+    out
+}
+
+pub fn wd_count_occ(s: str, needle: str) -> u64 {
+    let n = needle.len()
+    if n == 0u64 { return 0u64 }
+    let count: u64 = 0
+    let from: u64 = 0
+    loop {
+        if from > s.len() { break }
+        let tail = s[from..s.len()]
+        match wd_find_opt(tail, needle.clone()) {
+            .Some(off) => { count += 1u64; from = from + off + n }
+            .None => { break }
+        }
+    }
+    count
+}
+
+pub fn wd_ponytail_block_find(content: str, block_id: str) -> (bool, Option<(u64, u64)>) {
+    // returns (ambiguous, range)
+    let prefixes = wd_marker_prefixes()
+    let found_any = false
+    let range: Option<(u64, u64)> = .None
+    let i: u64 = 0
+    loop {
+        if i >= prefixes.len() { break }
+        let mid = "${prefixes[i]}:${block_id}"
+        let start = "# >>> ${mid} >>>"
+        let end = "# <<< ${mid} <<<"
+        let sc = wd_count_occ(content.clone(), start.clone())
+        let ec = wd_count_occ(content.clone(), end.clone())
+        if sc > 0u64 || ec > 0u64 {
+            if sc != 1u64 || ec != 1u64 { return (true, .None) }
+            let si = wd_find_opt(content.clone(), start.clone()) ?? 0u64
+            let ei = wd_find_opt(content.clone(), end.clone()) ?? 0u64
+            if si >= ei { return (true, .None) }
+            if found_any { return (true, .None) }
+            found_any = true
+            range = .Some((si, ei + end.len()))
+        }
+        i += 1
+    }
+    (false, range)
+}
+
+pub fn wd_ponytail_block_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    let content = wd_read_text(path.clone()) ?? "".clone()
+    if content.len() == 0u64 && !wd_path_exists(path) { return .None }
+    let (amb, rng) = wd_ponytail_block_find(content.clone(), "ponytail".clone())
+    let _ = amb
+    match rng {
+        .Some(r) => .Some(content[r.0..r.1].clone()),
+        .None => .None,
+    }
+}
+
+pub fn wd_ponytail_fingerprints() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let ids = wd_manifest_ids()
+    let _ = ids
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    pairs.push(("claude-code".clone(), wd_ponytail_client_path("claude-code".clone())))
+    pairs.push(("codex".clone(), wd_ponytail_client_path("codex".clone())))
+    let i: u64 = 0
+    loop {
+        if i >= pairs.len() { break }
+        match wd_ponytail_block_at(pairs[i].1.clone()) {
+            .Some(block) => out.push((pairs[i].0.clone(), wd_sha256_fingerprint(block))),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_ponytail_fp_get(fps: Vec<(str, str)>, client_id: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= fps.len() { break }
+        if fps[i].0 == client_id { return .Some(fps[i].1.clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_ponytail_client_id_from_label(label: str) -> Option<str> {
+    if label == "Claude Code" { return .Some("claude-code".clone()) }
+    if label == "Codex" { return .Some("codex".clone()) }
+    .None
+}
+
+pub fn wd_ponytail_label(client_id: str) -> str {
+    if client_id == "claude-code" { return "Claude Code".clone() }
+    if client_id == "codex" { return "Codex".clone() }
+    client_id.clone()
+}
+
+// Remove the legacy marketplace plugin entry for one host (claude-code plugin
+// JSON entry or codex config.toml [plugins."ponytail@ponytail"] table).
+pub fn wd_ponytail_cleanup_legacy_host(host_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if host_id == "claude-code" {
+        let path = wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "plugins".clone()), "installed_plugins.json".clone())
+        if !wd_path_exists(path.clone()) { return .None }
+        let raw = wd_read_text(path.clone()) ?? "".clone()
+        let root = match wd_json_parse(raw) { .Some(v) => v, .None => return .Some("decoding legacy plugin entry".clone()) }
+        let plugins = match wd_jget(root.clone(), "plugins".clone()) { .Some(v) => v, .None => return .None }
+        let entry = match wd_jget(plugins.clone(), WD_PONYTAIL_PLUGIN_REF.clone()) { .Some(v) => v, .None => return .None }
+        let arr = wd_jarr(entry)
+        if arr.len() == 0u64 { return .None }
+        let meta = wd_jget(root, "metadata".clone())
+        let _ = meta
+        let next_plugins = wd_jremove(plugins, WD_PONYTAIL_PLUGIN_REF.clone())
+        let next_root = wd_jset(root, "plugins".clone(), next_plugins)
+        let _ = wd_backup_if_exists(path.clone())
+        let ok = wd_write_text(path, wd_jpretty(next_root))
+        if !ok { return .Some("writing legacy plugin cleanup".clone()) }
+        return .None
+    }
+    if host_id == "codex" {
+        let path = wd_codex_config_path()
+        if !wd_path_exists(path.clone()) { return .None }
+        let raw = wd_read_text(path.clone()) ?? "".clone()
+        let header = "[plugins.\"${WD_PONYTAIL_PLUGIN_REF}\"]"
+        let lines = raw.lines()
+        let hcount = 0u64
+        let i: u64 = 0
+        loop {
+            if i >= lines.len() { break }
+            if lines[i].trim() == header { hcount += 1u64 }
+            i += 1
+        }
+        if hcount > 1u64 { return .Some("duplicate legacy Ponytail plugin blocks in ${path}".clone()) }
+        if hcount == 0u64 { return .None }
+        // drop header line and following lines until next [table]
+        let out = std.bytes.Bytes.new()
+        let dropping = false
+        let j: u64 = 0
+        loop {
+            if j >= lines.len() { break }
+            let line = lines[j].clone()
+            let t = line.trim()
+            if t == header { dropping = true; j += 1u64; continue }
+            if dropping && wd_starts_at(t.clone(), 0, "[".clone()) { dropping = false }
+            if !dropping {
+                out.push_str(line.clone())
+                out.push_byte(10u8)
+            }
+            j += 1u64
+        }
+        let _ = wd_backup_if_exists(path.clone())
+        let ok = wd_write_text(path, out.to_str() ?? "")
+        if !ok { return .Some("writing legacy codex plugin cleanup".clone()) }
+        return .None
+    }
+    .None
+}
+
+pub fn wd_ponytail_receipt_json(enabled: bool, owned: Vec<(str, str)>, pending: Vec<str>) -> WdJVal {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "version", WdJVal.Str(WD_PONYTAIL_VERSION.clone()))
+    wd_jm_push(mut ms, "enabled", WdJVal.Bool(enabled))
+    wd_jm_push(mut ms, "delivery", WdJVal.Str("bundled_guidance".clone()))
+    wd_jm_push(mut ms, "sourceCommit", WdJVal.Str(WD_PONYTAIL_SOURCE_COMMIT.clone()))
+    wd_jm_push(mut ms, "bundledResources", wd_jstrs(wd_ponytail_bundled_resources()))
+    wd_jm_push(mut ms, "activeProfile", WdJVal.Str("ponytail".clone()))
+    wd_jm_push(mut ms, "commandsExposed", WdJVal.Bool(false))
+    let own_ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    let i: u64 = 0
+    loop {
+        if i >= owned.len() { break }
+        wd_jm_push(mut own_ms, owned[i].0.clone(), WdJVal.Str(owned[i].1.clone()))
+        i += 1
+    }
+    wd_jm_push(mut ms, "ownedClients", WdJVal.Obj(own_ms))
+    wd_jm_push(mut ms, "legacyCleanupPending", wd_jstrs(pending))
+    WdJVal.Obj(ms)
+}
+
+pub fn wd_ponytail_receipt_owned(root: WdJVal) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    match wd_jget(root, "ownedClients".clone()) {
+        .Some(v) => {
+            let members = wd_jobj_members(v)
+            let i: u64 = 0
+            loop {
+                if i >= members.len() { break }
+                match wd_jstr(members[i].val.clone()) {
+                    .Some(s) => out.push((members[i].key.clone(), s)),
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn wd_ponytail_receipt_pending(root: WdJVal) -> Vec<str> {
+    wd_jget_strs(root, "legacyCleanupPending".clone())
+}
+
+pub fn wd_ponytail_write_receipt(p: WdJVal) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = wd_ponytail_receipt_path()
+    match wd_path_parent(path.clone()) { .Some(d) => { let _ = wd_make_dir_all(d) }, .None => {} }
+    wd_write_text(path, "${wd_jpretty(p)}\n")
+}
+
+pub fn wd_ponytail_enable_guidance() -> Result<Vec<(str, str)>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let clients = wd_ponytail_configured_clients()
+    if clients.len() == 0u64 { return .Err("Ponytail needs a configured Claude Code or Codex client".clone()) }
+    let canonical = wd_ponytail_canonical_block()
+    let i: u64 = 0
+    loop {
+        if i >= clients.len() { break }
+        match wd_ponytail_block_at(clients[i].1.clone()) {
+            .Some(existing) => {
+                if existing != canonical { return .Err("Ponytail managed guidance differs in ${clients[i].1}; it was preserved".clone()) }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let body = wd_ponytail_nudge()
+    let created: Vec<(str, str)> = Vec.new<(str, str)>()
+    let j: u64 = 0
+    loop {
+        if j >= clients.len() { break }
+        let r = wd_upsert_managed_block(clients[j].1.clone(), "ponytail".clone(), body.clone())
+        if r.changed { created.push((clients[j].0.clone(), wd_sha256_fingerprint(canonical.clone()))) }
+        j += 1
+    }
+    .Ok(created)
+}
+
+pub fn wd_ponytail_refresh_or_restore(expected: Vec<(str, str)>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let canonical = wd_ponytail_canonical_block()
+    let body = wd_ponytail_nudge()
+    // 1) verify any existing block matches its receipt fingerprint.
+    let current = wd_ponytail_fingerprints()
+    let ci: u64 = 0
+    loop {
+        if ci >= current.len() { break }
+        let cid = current[ci].0.clone()
+        let actual = current[ci].1.clone()
+        match wd_ponytail_fp_get(expected.clone(), cid.clone()) {
+            .Some(exp) => { if exp != actual { return .Some("Ponytail managed guidance changed outside its ownership receipt for ${cid}; it was preserved".clone()) } }
+            .None => { return .Some("Ponytail managed guidance changed outside its ownership receipt for ${cid}; it was preserved".clone()) }
+        }
+        ci += 1
+    }
+    // 2) restore missing receipt-owned blocks / refresh stale canonical ones.
+    let i: u64 = 0
+    loop {
+        if i >= expected.len() { break }
+        let cid = expected[i].0.clone()
+        let path = wd_ponytail_client_path(cid.clone())
+        if path.len() == 0u64 { i += 1u64; continue }
+        match wd_ponytail_block_at(path.clone()) {
+            .Some(block) => {
+                if block != canonical {
+                    let _ = wd_upsert_managed_block(path.clone(), "ponytail".clone(), body.clone())
+                }
+            }
+            .None => {
+                let r = wd_upsert_managed_block(path.clone(), "ponytail".clone(), body.clone())
+                let _ = r
+                match wd_ponytail_block_at(path.clone()) {
+                    .Some(_) => {}
+                    .None => { return .Some("Ponytail cannot restore disconnected clients: ${cid}".clone()) }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Repair / legacy migration entrypoint used by repair_ponytail_plugin.
+pub fn wd_repair_ponytail_plugin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let receipt_path = wd_ponytail_receipt_path()
+    if !wd_path_exists(receipt_path.clone()) {
+        match wd_ponytail_enable_guidance() {
+            .Ok(owned) => {
+                let _ = wd_ponytail_write_receipt(wd_ponytail_receipt_json(true, owned, Vec.new<str>()))
+                return .None
+            }
+            .Err(e) => return .Some(e),
+        }
+    }
+    let root = match wd_read_json(receipt_path) { .Some(v) => v, .None => return .Some("decoding managed tool receipt ${wd_ponytail_receipt_path()}".clone()) }
+    let delivery = wd_jget_str(root.clone(), "delivery".clone()) ?? "".clone()
+    if delivery != "bundled_guidance" {
+        // Legacy marketplace receipt migration.
+        let enabled = wd_jget_bool(root.clone(), "enabled".clone()) ?? true
+        let existing = wd_ponytail_fingerprints()
+        if existing.len() > 0u64 { return .Some("Ponytail managed guidance exists without bundled ownership metadata".clone()) }
+        let owned: Vec<(str, str)> = Vec.new<(str, str)>()
+        if enabled {
+            match wd_ponytail_enable_guidance() {
+                .Ok(created) => {
+                    let k: u64 = 0
+                    loop {
+                        if k >= created.len() { break }
+                        owned.push((created[k].0.clone(), created[k].1.clone()))
+                        k += 1
+                    }
+                }
+                .Err(e) => return .Some(e),
+            }
+        }
+        let legacy_labels = wd_jget_strs(root.clone(), "ownedHosts".clone())
+        let pending: Vec<str> = Vec.new<str>()
+        let hosts: Vec<str> = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= legacy_labels.len() { break }
+            match wd_ponytail_client_id_from_label(legacy_labels[i].clone()) {
+                .Some(hid) => { hosts.push(hid); pending.push(legacy_labels[i].clone()) }
+                .None => {}
+            }
+            i += 1
+        }
+        if !wd_ponytail_write_receipt(wd_ponytail_receipt_json(enabled, owned.clone(), pending)) {
+            return .Some("writing managed tool receipt".clone())
+        }
+        let h: u64 = 0
+        loop {
+            if h >= hosts.len() { break }
+            match wd_ponytail_cleanup_legacy_host(hosts[h].clone()) {
+                .Some(e) => return .Some("legacy Ponytail plugin cleanup is pending: ${e}".clone()),
+                .None => {}
+            }
+            h += 1
+        }
+        let _ = wd_ponytail_write_receipt(wd_ponytail_receipt_json(enabled, owned, Vec.new<str>()))
+        return .None
+    }
+    // Bundled receipt: finish pending cleanup first.
+    let pending = wd_ponytail_receipt_pending(root.clone())
+    if pending.len() > 0u64 {
+        let p: u64 = 0
+        loop {
+            if p >= pending.len() { break }
+            match wd_ponytail_client_id_from_label(pending[p].clone()) {
+                .Some(hid) => {
+                    match wd_ponytail_cleanup_legacy_host(hid) {
+                        .Some(e) => return .Some("legacy Ponytail plugin cleanup is pending: ${e}".clone()),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            p += 1
+        }
+        let enabled_p = wd_jget_bool(root.clone(), "enabled".clone()) ?? true
+        let owned_p = wd_ponytail_receipt_owned(root.clone())
+        let _ = wd_ponytail_write_receipt(wd_ponytail_receipt_json(enabled_p, owned_p.clone(), Vec.new<str>()))
+        let root2 = wd_jset(root.clone(), "legacyCleanupPending".clone(), wd_jstrs(Vec.new<str>()))
+        let _ = root2
+        // continue with the completed receipt below using owned_p
+        let refreshed: Vec<WdJVal> = Vec.new<WdJVal>()
+        let _ = refreshed
+        let canonical = wd_ponytail_canonical_block()
+        let expected = owned_p
+        let err = wd_ponytail_refresh_or_restore(expected.clone())
+        match err { .Some(e) => return .Some(e), .None => {} }
+        let owned_after = wd_ponytail_fingerprints()
+        let _ = canonical
+        let _ = wd_ponytail_write_receipt(wd_ponytail_receipt_json(true, owned_after, Vec.new<str>()))
+        return .None
+    }
+    let enabled = wd_jget_bool(root.clone(), "enabled".clone()) ?? true
+    let expected = wd_ponytail_receipt_owned(root)
+    match wd_ponytail_refresh_or_restore(expected) {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    let after = wd_ponytail_fingerprints()
+    let _ = wd_ponytail_write_receipt(wd_ponytail_receipt_json(enabled, after, Vec.new<str>()))
+    .None
+}

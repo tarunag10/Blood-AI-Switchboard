@@ -28,6 +28,7 @@ pub struct WeAf {
     pub last_learnings_milestone: Option<WeJVal>,
     pub last_weekly_recap: Option<WeJVal>,
     pub last_train_suggestion: Option<WeJVal>,
+    pub dirty: bool,
 }
 
 pub fn we_af_empty() -> WeAf {
@@ -48,6 +49,7 @@ pub fn we_af_empty() -> WeAf {
         last_learnings_milestone: Option<WeJVal>.None,
         last_weekly_recap: Option<WeJVal>.None,
         last_train_suggestion: Option<WeJVal>.None,
+        dirty: false,
     }
 }
 
@@ -212,6 +214,7 @@ pub fn we_af_observe_transformation(mut af: WeAf, event: WeJVal, observed_at: st
                 }
                 if should_replace {
                     af.last_transformation = Option<WeJVal>.Some(event.clone())
+                    af.dirty = true
                 }
             }
             let today = we_ts_day_key(now.clone())
@@ -296,6 +299,7 @@ pub fn we_af_observe_transformation(mut af: WeAf, event: WeJVal, observed_at: st
             if beats_day_today || beats_all_time {
                 let day_opt = if beats_day_today { Option<str>.Some(today.clone()) } else { Option<str>.None }
                 af.last_record = Option<WeJVal>.Some(we_record_json(observed_at.clone(), tile_tags.clone(), tokens, sav_pct_opt.clone(), model.clone(), provider.clone(), req_id.clone(), all_time_previous.clone(), day_opt.clone(), workspace.clone(), in_orig.clone(), in_opt.clone(), we_jclone(req_msgs.clone()), we_jclone(comp_msgs.clone())))
+                af.dirty = true
             }
             if emit_tags.len() > 0u64 {
                 let day_opt = if emit_tags.contains("daily".clone()) { Option<str>.Some(today.clone()) } else { Option<str>.None }
@@ -360,6 +364,7 @@ pub fn we_af_observe_learnings(mut af: WeAf, doc: WeJVal, observed_at: str) -> W
             af.learnings_snapshots.push(snap)
             continue(i + 1)
         }
+        af.dirty = true
     } else {
         loop (i: u64 = 0) {
             if i >= inputs.len() { break }
@@ -368,6 +373,7 @@ pub fn we_af_observe_learnings(mut af: WeAf, doc: WeJVal, observed_at: str) -> W
             if we_snap_has(af.learnings_snapshots.clone(), path.clone()) == false {
                 let snap = WeSnap { project_path: path.clone(), claude_md: we_bullets_from_json(inp.clone(), "claudeMdBullets".clone()), memory_md: we_bullets_from_json(inp.clone(), "memoryMdBullets".clone()) }
                 af.learnings_snapshots.push(snap)
+                af.dirty = true
             }
             continue(i + 1)
         }
@@ -424,7 +430,10 @@ pub fn we_af_observe_learnings(mut af: WeAf, doc: WeJVal, observed_at: str) -> W
         .Some(prev) => we_j_same(prev, event.clone()),
         .None => false,
     }
-    if !same { af.last_learnings_milestone = Option<WeJVal>.Some(event.clone()) }
+    if !same {
+        af.last_learnings_milestone = Option<WeJVal>.Some(event.clone())
+        af.dirty = true
+    }
     event
 }
 
@@ -521,6 +530,7 @@ pub fn we_af_observe_train(mut af: WeAf, projects: Vec<WeJVal>, observed_at: str
         // last emitted (all share observed_at; max_by_key returns last on ties)
         let last_ev = emitted[emitted.len() - 1u64].clone()
         af.last_train_suggestion = Option<WeJVal>.Some(match we_jfield(last_ev, "data".clone()) { .Some(d) => d, .None => WeJVal.Null })
+        af.dirty = true
     }
     // latch clear
     match af.last_train_suggestion.clone() {
@@ -547,7 +557,10 @@ pub fn we_af_observe_train(mut af: WeAf, projects: Vec<WeJVal>, observed_at: str
                 continue(i + 1)
             }
             let still = mut_found && mut_ok
-            if !still { af.last_train_suggestion = Option<WeJVal>.None }
+            if !still {
+                af.last_train_suggestion = Option<WeJVal>.None
+                af.dirty = true
+            }
         }
         .None => {}
     }
@@ -587,6 +600,7 @@ pub fn we_af_maybe_recap(mut af: WeAf, doc: WeJVal, observed_at: str) -> Option<
     let obs_secs = we_ts_secs(observed_at.clone())
     if !we_af_recap_due(af.clone(), obs_secs) { return Option<WeJVal>.None }
     af.last_weekly_recap_check_at = Option<i64>.Some(obs_secs)
+    af.dirty = true
     let monday = we_s_or(doc.clone(), "recapMonday".clone(), "".clone())
     let same_week = match af.last_weekly_recap_week_key.clone() {
         .Some(k) => k == monday,

@@ -272,6 +272,26 @@ def gateway_cases(tmp):
                                     "env": {"LITELLM_BASE_URL": "http://127.0.0.1:9/v1"}})
     add("litellm_probe_ipv6_unreachable", {"profileId": "litellm-local-cache", "runLocalConnectivity": True,
                                            "env": {"LITELLM_BASE_URL": "http://[::1]:1/"}})
+    # live loopback listener: oracle and Blood both perform real TCP connects
+    import socket
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    live_port = srv.getsockname()[1]
+    add("litellm_probe_live_listener_reachable", {"profileId": "litellm-local-cache", "runLocalConnectivity": True,
+                                                  "env": {"LITELLM_BASE_URL": f"http://127.0.0.1:{live_port}/v1"}})
+    srv.close()
+    dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dead.bind(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()
+    add("litellm_probe_live_closed_unreachable", {"profileId": "litellm-local-cache", "runLocalConnectivity": True,
+                                                  "env": {"LITELLM_BASE_URL": f"http://127.0.0.1:{dead_port}/v1"}})
+    # explicit probeReachable remains a pure override
+    add("litellm_probe_override_false_pure", {"profileId": "litellm-local-cache", "runLocalConnectivity": True,
+                                              "probeReachable": False,
+                                              "env": {"LITELLM_BASE_URL": f"http://127.0.0.1:{live_port}/v1"}})
     # unknown profile error
     p = write_json(tmp, "gw_unknown.json", {"profileId": "unknown"})
     o = run([str(ORACLE), "gateway", str(p)])
@@ -395,8 +415,6 @@ def mcp_cases(tmp):
         bj = json.loads(b.stdout)
         oj.pop("scannedAt", None)
         bj.pop("scannedAt", None)
-        for j in (oj, bj):
-            j["notes"] = [n.split(":")[0] for n in j.get("notes", [])]
         bubble("mcp", f"registry_{name}", canon(json.dumps(bj)), canon(json.dumps(oj)))
 
     registry_case("empty", {})
@@ -429,6 +447,217 @@ def mcp_cases(tmp):
         ".codex/config.toml": '[mcp_servers.repo-memory]\ncommand = "node"\n',
         ".config/opencode/opencode.json": '{"mcp":{"repo-memory":{"type":"local","command":["node"]}}}',
     })
+    registry_case("bad_json_detail_expected_value", {".claude.json": '{"a": }'})
+    registry_case("bad_json_detail_key_string", {".claude.json": "{ broken"})
+    registry_case("bad_json_detail_eof_and_number", {".claude.json": '{"a": 1e999}'})
+    registry_case("bad_json_detail_opencode", {
+        ".config/opencode/opencode.json": '{"mcp": }'})
+    registry_case("bad_json_detail_settings", {
+        ".claude/settings.json": '[1,]'})
+
+    # Blood Codex/OpenCode install extension stays readable by the Rust registry
+    def agent_install_case(agent, rel, existing):
+        home = Path(tmp) / f"inst_{agent}"
+        home.mkdir(parents=True, exist_ok=True)
+        cfg = home / rel
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(existing)
+        datadir = home / ".local/share/ai-switchboard"
+        b = run([str(BLOOD), "mcp", "install", "--home", str(home), "--data-dir", str(datadir),
+                 "--node", "/usr/bin/node", "--script", "/app/r.mjs", "--agent", agent, "--stamp", "1"])
+        assert b.returncode == 0, b.stderr
+        o = oracle_json("registry", home)
+        br = run([str(BLOOD), "mcp", "registry", "--home", str(home), "--now", "T"])
+        oj = json.loads(o); bj = json.loads(br.stdout)
+        oj.pop("scannedAt", None); bj.pop("scannedAt", None)
+        bubble("mcp", f"{agent}_install_rust_registry_parity", canon(json.dumps(bj)), canon(json.dumps(oj)))
+        has_managed = any(s["name"] == "repo-memory" and s["managedBySwitchboard"] for s in oj.get("servers", []))
+        bubble("mcp", f"{agent}_install_registry_sees_managed", has_managed, True)
+        backup = Path(str(cfg) + ".headroom-backup-1")
+        bubble("mcp", f"{agent}_install_backup_bytes", backup.read_text(), existing)
+        bu = run([str(BLOOD), "mcp", "uninstall", "--home", str(home), "--data-dir", str(datadir),
+                  "--agent", agent, "--stamp", "2", "--restore", "--backup", str(backup)])
+        assert bu.returncode == 0, bu.stderr
+        bubble("mcp", f"{agent}_uninstall_restore_original", cfg.read_text(), existing)
+
+    agent_install_case("codex", ".codex/config.toml", 'model = "gpt-5-codex"\n[mcp_servers.other]\ncommand = "x"\n')
+    agent_install_case("opencode", ".config/opencode/opencode.json",
+                       '{"theme":"x","mcp":{"other":{"type":"remote","url":"https://mcp.example.net/api"}}}')
+
+    # scannedAt default ISO-8601 when --now absent; explicit --now preserved
+    import re
+    now_home = Path(tmp) / "reg_default_now"
+    now_home.mkdir(parents=True, exist_ok=True)
+    b = run([str(BLOOD), "mcp", "registry", "--home", str(now_home)])
+    bj = json.loads(b.stdout)
+    iso_ok = bool(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$", bj.get("scannedAt", "")))
+    bubble("mcp", "scanned_at_iso_default", iso_ok, True)
+    b2 = run([str(BLOOD), "mcp", "registry", "--home", str(now_home), "--now", "T"])
+    bj2 = json.loads(b2.stdout)
+    bubble("mcp", "scanned_at_now_override", bj2.get("scannedAt"), "T")
+    b3 = run([str(BLOOD), "mcp", "verify", "--home", str(now_home), "--node", "/usr/bin/node", "--script", "/tmp/nope.mjs"])
+    bj3 = json.loads(b3.stdout)
+    iso_verify = bool(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$", bj3.get("registry", {}).get("scannedAt", "")))
+    bubble("mcp", "verify_scanned_at_iso_default", iso_verify, True)
+
+
+# ---------------- HTTP MCP transport ----------------
+
+def http_cases(tmp):
+    import socket
+
+    repo = Path(tmp) / "http_repo"
+    files = {
+        "src/app.js": "export function add(a, b) { return a + b; }\nexport const X = 1;\n",
+        "src/util.js": "import { add } from \"./app.js\";\nexport function twice(x) { return add(x, x); }\n",
+        "tests/app.test.js": "import { add } from \"../src/app.js\";\ntest(\"add\", () => { expect(add(1, 2)).toBe(3); });\n",
+        "package.json": '{"name":"http-demo","scripts":{"test":"node tests/app.test.js"},"dependencies":{"left-pad":"1.0.0"}}\n',
+        "README.md": "# HTTP Demo\n\nRead-only fixture.\n",
+        "docs/guide.md": "# Guide\n\nSecret-like paths are excluded.\n",
+        ".env": "SECRET=abc\n",
+    }
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+    def send_http(port, method, path, body=b"", extra=None):
+        hdrs = {"Host": f"127.0.0.1:{port}", "Connection": "close"}
+        if body or method == "POST":
+            hdrs["Content-Length"] = str(len(body))
+            hdrs["Content-Type"] = "application/json"
+        if extra:
+            hdrs.update(extra)
+        raw = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
+        raw_b = raw.encode() + body
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.sendall(raw_b)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        s.close()
+        data = b"".join(chunks)
+        head, _, resp_body = data.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1")
+        status = int(status_line.split(" ")[1]) if len(status_line.split(" ")) > 1 else 0
+        return status, head.decode("latin1"), resp_body
+
+    def stdio_line(req_text):
+        r = run([str(BLOOD), "mcp-serve", "--repo", str(repo)], stdin=req_text + "\n")
+        if r.returncode != 0:
+            return f"<rc={r.returncode}>"
+        return r.stdout[:-1] if r.stdout.endswith("\n") else r.stdout
+
+    parity_reqs = [
+        ("initialize", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        ("tools_list", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ("list_context_packs", {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                "params": {"name": "switchboard.list_context_packs"}}),
+        ("build_context_pack", {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                "params": {"name": "switchboard.build_context_pack",
+                                           "arguments": {"packId": "implementation", "task": "add util", "budget_tokens": 150}}}),
+        ("graph_summary", {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                           "params": {"name": "switchboard.get_repo_graph_summary"}}),
+        ("repo_context_pack", {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                               "params": {"name": "repo_context_pack", "arguments": {"packId": "implementation"}}}),
+        ("repo_symbol_lookup", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                "params": {"name": "repo_symbol_lookup", "arguments": {"query": "add", "depth": 2}}}),
+        ("repo_dependents_of", {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                                "params": {"name": "repo_dependents_of", "arguments": {"target": "app", "depth": 2}}}),
+        ("handoff_pack", {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                          "params": {"name": "repo_context_pack", "arguments": {"packId": "handoff"}}}),
+        ("repo_symbol_limit_error", {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                                     "params": {"name": "repo_symbol_lookup", "arguments": {"max_tokens": 13000}}}),
+        ("notification", {"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        ("bogus_method", {"jsonrpc": "2.0", "id": 11, "method": "bogus/method"}),
+    ]
+    # invalid JSON body is also a parity case (same error line as stdio)
+    parity_reqs.append(("invalid_json", "{bad json"))
+
+    extra_count = 7  # health, sse, plain get, host403, origin403, notfound, ping
+    total = len(parity_reqs) + extra_count
+    proc = subprocess.Popen(
+        [str(BLOOD), "mcp-http", "--port", "0", "--repo", str(repo), "--max-requests", str(total)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready = proc.stdout.readline().strip()
+    ok_ready = ready.startswith("mcp-http listening on 127.0.0.1:")
+    bubble("http", "server_ready_ephemeral", ok_ready, True)
+    port = 0
+    if ok_ready:
+        try:
+            port = int(ready.rsplit(":", 1)[1])
+        except Exception:
+            port = 0
+    bubble("http", "server_ephemeral_port_nonzero", port > 0, True)
+
+    # loopback-only binding: /proc/net/tcp listener for port must be 0100007F (127.0.0.1)
+    iphex = None
+    try:
+        with open("/proc/net/tcp") as f:
+            for line in f.read().splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 4 and cols[3] == "0A":
+                    addr, phex = cols[1].split(":")
+                    if int(phex, 16) == port:
+                        iphex = addr
+                        break
+    except Exception:
+        iphex = None
+    bubble("http", "loopback_only_binding", iphex, "0100007F")
+
+    for name, obj in parity_reqs:
+        if not ok_ready:
+            break
+        if isinstance(obj, str):
+            req_text = obj
+        else:
+            req_text = json.dumps(obj, separators=(",", ":"))
+        status, head, body = send_http(port, "POST", "/mcp", req_text.encode())
+        body_text = body.decode("utf-8", errors="replace")
+        exp = stdio_line(req_text)
+        if name == "notification":
+            bubble("http", f"parity_{name}", f"{status}|{body_text}", "202|")
+        else:
+            bubble("http", f"parity_{name}", body_text, exp)
+
+    if ok_ready:
+        # extra HTTP semantics + local-only boundary
+        st, hd, bd = send_http(port, "GET", "/health")
+        bubble("http", "health", f"{st}|{bd.decode().find('readOnly') >= 0}", "200|True")
+        st, hd, bd = send_http(port, "GET", "/mcp", extra={"Accept": "text/event-stream"})
+        bubble("http", "sse_get", f"{st}|{'text/event-stream' in hd}|{bd.decode().strip()}", "200|True|: repo-memory mcp ready")
+        st, hd, bd = send_http(port, "GET", "/mcp")
+        bubble("http", "get_without_sse_405", st, 405)
+        st, hd, bd = send_http(port, "POST", "/mcp", b"{}", extra={"Host": "evil.example"})
+        bubble("http", "host_external_403", f"{st}|{'non-loopback Host' in bd.decode()}", "403|True")
+        st, hd, bd = send_http(port, "POST", "/mcp", b"{}", extra={"Origin": "http://127.0.0.1"})
+        bubble("http", "origin_403", f"{st}|{'browser Origin rejected' in bd.decode()}", "403|True")
+        st, hd, bd = send_http(port, "POST", "/nope", b"{}")
+        bubble("http", "not_found_404", st, 404)
+        ping = '{"jsonrpc":"2.0","id":12,"method":"ping"}'
+        st, hd, bd = send_http(port, "POST", "/mcp", ping.encode())
+        bubble("http", "ping", f"{st}|{bd.decode()}", st and f"200|{stdio_line(ping)}")
+
+    try:
+        out, err = proc.communicate(timeout=5)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        rc = -9
+    bubble("http", "clean_shutdown_exit0", f"{rc}|{err}", "0|")
+    port_free = False
+    if port > 0:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+            s.close()
+            port_free = False
+        except Exception:
+            port_free = True
+    bubble("http", "port_closed_after_shutdown", port_free, True)
 
 
 def main():
@@ -439,6 +668,7 @@ def main():
         gateway_cases(tmp)
         semantic_cases(tmp)
         mcp_cases(tmp)
+        http_cases(tmp)
     print(f"groups={counts} total={passed + failed} passed={passed} failed={failed}")
     if failures:
         sys.exit(1)

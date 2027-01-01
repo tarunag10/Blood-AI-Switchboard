@@ -1,0 +1,541 @@
+namespace switchboard
+
+// Persistence for activity_facts.rs:
+//   - <baseDir>/config/activity-facts.json, schema v5
+//   - tolerant `de_or_none` slot loads (a malformed slot empties just that slot)
+//   - 3 MiB max file size guard + schema mismatch: file removed, empty state
+//   - 512 KiB per-slot trim on persist (drops requestMessages/compressedMessages)
+//   - reset on purge (state emptied + file removed)
+//   - weekly totals / milestones state helpers stay in we_activity.blood
+
+pub const WE_AF_SCHEMA_VERSION: u64 = 5u64
+pub const WE_AF_MAX_FILE_BYTES: u64 = 3u64 * 1024u64 * 1024u64
+pub const WE_AF_SLOT_MAX_BYTES: u64 = 512u64 * 1024u64
+
+pub fn we_af_path(base_dir: str) -> str {
+    "${base_dir}/config/activity-facts.json"
+}
+
+pub fn we_af_config_dir(base_dir: str) -> str {
+    "${base_dir}/config"
+}
+
+pub fn we_af_opt_ts_json(o: Option<i64>) -> WeJVal {
+    match o {
+        .Some(secs) => WeJVal.Str(we_ts_from_secs(secs)),
+        .None => WeJVal.Null,
+    }
+}
+
+pub fn we_af_opt_s_json(o: Option<str>) -> WeJVal {
+    match o {
+        .Some(s) => WeJVal.Str(s.clone()),
+        .None => WeJVal.Null,
+    }
+}
+
+// ---------- canonical slot serialization (serde struct shapes) ----------
+
+pub fn we_canon_transformation_slot(v: WeJVal) -> WeJVal {
+    let tokens_i = we_opt_i_field(v.clone(), "tokensSaved".clone())
+    let tokens_j = match tokens_i.clone() {
+        .Some(n) => WeJVal.Num("${n}"),
+        .None => WeJVal.Null,
+    }
+    let sp = we_opt_f_field(v.clone(), "savingsPercent".clone())
+    let sp_j = match sp.clone() {
+        .Some(x) => WeJVal.Num(we_format_f64(x)),
+        .None => WeJVal.Null,
+    }
+    let req_msgs = match we_jfield(v.clone(), "requestMessages".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let comp_msgs = match we_jfield(v.clone(), "compressedMessages".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "requestId".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "requestId".clone())) })
+    f.push(WeJMember { key: "timestamp".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "timestamp".clone())) })
+    f.push(WeJMember { key: "provider".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "provider".clone())) })
+    f.push(WeJMember { key: "model".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "model".clone())) })
+    f.push(WeJMember { key: "inputTokensOriginal".clone(), val: we_opt_u_json(we_opt_u_field(v.clone(), "inputTokensOriginal".clone())) })
+    f.push(WeJMember { key: "inputTokensOptimized".clone(), val: we_opt_u_json(we_opt_u_field(v.clone(), "inputTokensOptimized".clone())) })
+    f.push(WeJMember { key: "tokensSaved".clone(), val: tokens_j })
+    f.push(WeJMember { key: "savingsPercent".clone(), val: sp_j })
+    f.push(WeJMember { key: "transformsApplied".clone(), val: we_str_vec_json(we_s_arr(v.clone(), "transformsApplied".clone())) })
+    f.push(WeJMember { key: "workspace".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "workspace".clone())) })
+    f.push(WeJMember { key: "turnId".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "turnId".clone())) })
+    f.push(WeJMember { key: "requestMessages".clone(), val: req_msgs })
+    f.push(WeJMember { key: "compressedMessages".clone(), val: comp_msgs })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_record_slot(v: WeJVal) -> WeJVal {
+    let sp = we_opt_f_field(v.clone(), "savingsPercent".clone())
+    let sp_j = match sp.clone() {
+        .Some(x) => WeJVal.Num(we_format_f64(x)),
+        .None => WeJVal.Null,
+    }
+    let req_msgs = match we_jfield(v.clone(), "requestMessages".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let comp_msgs = match we_jfield(v.clone(), "compressedMessages".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "observedAt".clone(), val: WeJVal.Str(we_s_or(v.clone(), "observedAt".clone(), "".clone())) })
+    f.push(WeJMember { key: "tags".clone(), val: we_str_vec_json(we_s_arr(v.clone(), "tags".clone())) })
+    f.push(WeJMember { key: "tokensSaved".clone(), val: WeJVal.Num("${we_u64(v.clone(), "tokensSaved".clone())}") })
+    f.push(WeJMember { key: "savingsPercent".clone(), val: sp_j })
+    f.push(WeJMember { key: "model".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "model".clone())) })
+    f.push(WeJMember { key: "provider".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "provider".clone())) })
+    f.push(WeJMember { key: "requestId".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "requestId".clone())) })
+    f.push(WeJMember { key: "previousRecord".clone(), val: we_opt_u_json(we_opt_u_field(v.clone(), "previousRecord".clone())) })
+    f.push(WeJMember { key: "day".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "day".clone())) })
+    f.push(WeJMember { key: "workspace".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "workspace".clone())) })
+    f.push(WeJMember { key: "inputTokensOriginal".clone(), val: we_opt_u_json(we_opt_u_field(v.clone(), "inputTokensOriginal".clone())) })
+    f.push(WeJMember { key: "inputTokensOptimized".clone(), val: we_opt_u_json(we_opt_u_field(v.clone(), "inputTokensOptimized".clone())) })
+    f.push(WeJMember { key: "requestMessages".clone(), val: req_msgs })
+    f.push(WeJMember { key: "compressedMessages".clone(), val: comp_msgs })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_learnings_slot(v: WeJVal) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "observedAt".clone(), val: WeJVal.Str(we_s_or(v.clone(), "observedAt".clone(), "".clone())) })
+    f.push(WeJMember { key: "patternsToday".clone(), val: WeJVal.Num("${we_u64(v.clone(), "patternsToday".clone())}") })
+    f.push(WeJMember { key: "remindersToday".clone(), val: WeJVal.Num("${we_u64(v.clone(), "remindersToday".clone())}") })
+    f.push(WeJMember { key: "learningsToday".clone(), val: WeJVal.Num("${we_u64(v.clone(), "learningsToday".clone())}") })
+    f.push(WeJMember { key: "projectPath".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "projectPath".clone())) })
+    f.push(WeJMember { key: "projectDisplayName".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "projectDisplayName".clone())) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_weekly_slot(v: WeJVal) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "observedAt".clone(), val: WeJVal.Str(we_s_or(v.clone(), "observedAt".clone(), "".clone())) })
+    f.push(WeJMember { key: "weekStart".clone(), val: WeJVal.Str(we_s_or(v.clone(), "weekStart".clone(), "".clone())) })
+    f.push(WeJMember { key: "weekEnd".clone(), val: WeJVal.Str(we_s_or(v.clone(), "weekEnd".clone(), "".clone())) })
+    f.push(WeJMember { key: "totalTokensSaved".clone(), val: WeJVal.Num("${we_u64(v.clone(), "totalTokensSaved".clone())}") })
+    f.push(WeJMember { key: "totalSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(we_f(v.clone(), "totalSavingsUsd".clone()))) })
+    f.push(WeJMember { key: "activeDays".clone(), val: WeJVal.Num("${we_u64(v.clone(), "activeDays".clone())}") })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_train_slot(v: WeJVal) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "observedAt".clone(), val: WeJVal.Str(we_s_or(v.clone(), "observedAt".clone(), "".clone())) })
+    f.push(WeJMember { key: "projectPath".clone(), val: WeJVal.Str(we_s_or(v.clone(), "projectPath".clone(), "".clone())) })
+    f.push(WeJMember { key: "projectDisplayName".clone(), val: WeJVal.Str(we_s_or(v.clone(), "projectDisplayName".clone(), "".clone())) })
+    f.push(WeJMember { key: "sessionCount".clone(), val: WeJVal.Num("${we_u64(v.clone(), "sessionCount".clone())}") })
+    f.push(WeJMember { key: "activeDaysSinceLastLearn".clone(), val: WeJVal.Num("${we_u64(v.clone(), "activeDaysSinceLastLearn".clone())}") })
+    f.push(WeJMember { key: "kind".clone(), val: WeJVal.Str(we_s_or(v.clone(), "kind".clone(), "".clone())) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_daily_record(v: WeJVal) -> WeJVal {
+    let sp = we_opt_f_field(v.clone(), "savingsPercent".clone())
+    let sp_j = match sp.clone() {
+        .Some(x) => WeJVal.Num(we_format_f64(x)),
+        .None => WeJVal.Null,
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "day".clone(), val: WeJVal.Str(we_s_or(v.clone(), "day".clone(), "".clone())) })
+    f.push(WeJMember { key: "tokensSaved".clone(), val: WeJVal.Num("${we_u64(v.clone(), "tokensSaved".clone())}") })
+    f.push(WeJMember { key: "observedAt".clone(), val: WeJVal.Str(we_s_or(v.clone(), "observedAt".clone(), "".clone())) })
+    f.push(WeJMember { key: "model".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "model".clone())) })
+    f.push(WeJMember { key: "provider".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "provider".clone())) })
+    f.push(WeJMember { key: "requestId".clone(), val: we_af_opt_s_json(we_opt_s_field(v.clone(), "requestId".clone())) })
+    f.push(WeJMember { key: "savingsPercent".clone(), val: sp_j })
+    WeJVal.Obj(f)
+}
+
+// 512 KiB per-slot persist trim.
+pub fn we_af_trim_slot(slot: WeJVal) -> WeJVal {
+    let size = we_jcompact(slot.clone()).len()
+    if size <= WE_AF_SLOT_MAX_BYTES { return slot.clone() }
+    let a = we_jset(slot, "requestMessages".clone(), WeJVal.Null)
+    we_jset(a, "compressedMessages".clone(), WeJVal.Null)
+}
+
+// ---------- persisted state serialization ----------
+
+pub fn we_af_snapshots_obj(snaps: Vec<WeSnap>) -> WeJVal {
+    let keys: Vec<str> = Vec.new<str>()
+    let items: Vec<WeSnap> = Vec.new<WeSnap>()
+    loop (i: u64 = 0) {
+        if i >= snaps.len() { break }
+        items.push(WeSnap { project_path: snaps[i].project_path.clone(), claude_md: snaps[i].claude_md.clone(), memory_md: snaps[i].memory_md.clone() })
+        keys.push(snaps[i].project_path.clone())
+        continue(i + 1)
+    }
+    // sort by path ascending (BTreeMap order)
+    loop (a: u64 = 0) {
+        if a >= items.len() { break }
+        let mut_min: u64 = a
+        loop (b: u64 = a + 1u64) {
+            if b >= items.len() { break }
+            if items[b].project_path < items[mut_min].project_path { mut_min = b }
+            continue(b + 1)
+        }
+        if mut_min != a {
+            let tk = items[a].project_path.clone()
+            let tc = items[a].claude_md.clone()
+            let tm = items[a].memory_md.clone()
+            items[a] = WeSnap { project_path: items[mut_min].project_path.clone(), claude_md: items[mut_min].claude_md.clone(), memory_md: items[mut_min].memory_md.clone() }
+            items[mut_min] = WeSnap { project_path: tk, claude_md: tc, memory_md: tm }
+        }
+        continue(a + 1)
+    }
+    let ms: Vec<WeJMember> = Vec.new<WeJMember>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        let inner: Vec<WeJMember> = Vec.new<WeJMember>()
+        inner.push(WeJMember { key: "claudeMd".clone(), val: we_str_vec_json(items[i].claude_md.clone()) })
+        inner.push(WeJMember { key: "memoryMd".clone(), val: we_str_vec_json(items[i].memory_md.clone()) })
+        ms.push(WeJMember { key: items[i].project_path.clone(), val: WeJVal.Obj(inner) })
+        continue(i + 1)
+    }
+    WeJVal.Obj(ms)
+}
+
+pub fn we_af_sorted_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        out.push(items[i].clone())
+        continue(i + 1)
+    }
+    out.sort()
+    out
+}
+
+pub fn we_af_stale_obj(paths: Vec<str>, ats: Vec<i64>) -> WeJVal {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<i64> = Vec.new<i64>()
+    loop (i: u64 = 0) {
+        if i >= paths.len() || i >= ats.len() { break }
+        keys.push(paths[i].clone())
+        vals.push(ats[i])
+        continue(i + 1)
+    }
+    loop (a: u64 = 0) {
+        if a >= keys.len() { break }
+        let mut_min: u64 = a
+        loop (b: u64 = a + 1u64) {
+            if b >= keys.len() { break }
+            if keys[b] < keys[mut_min] { mut_min = b }
+            continue(b + 1)
+        }
+        if mut_min != a {
+            let tk = keys[a].clone()
+            let tv = vals[a]
+            keys[a] = keys[mut_min].clone()
+            vals[a] = vals[mut_min]
+            keys[mut_min] = tk
+            vals[mut_min] = tv
+        }
+        continue(a + 1)
+    }
+    let ms: Vec<WeJMember> = Vec.new<WeJMember>()
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        ms.push(WeJMember { key: keys[i].clone(), val: WeJVal.Str(we_ts_from_secs(vals[i])) })
+        continue(i + 1)
+    }
+    WeJVal.Obj(ms)
+}
+
+pub fn we_af_persisted_json(af: WeAf) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "schemaVersion".clone(), val: WeJVal.Num("${WE_AF_SCHEMA_VERSION}") })
+    f.push(WeJMember { key: "allTimeRecordTokens".clone(), val: WeJVal.Num("${af.all_time_record_tokens}") })
+    f.push(WeJMember { key: "dailyRecord".clone(), val: match af.daily_record.clone() { .Some(d) => we_canon_daily_record(d), .None => WeJVal.Null } })
+    f.push(WeJMember { key: "lastWeeklyRecapWeekKey".clone(), val: we_af_opt_s_json(af.last_weekly_recap_week_key.clone()) })
+    f.push(WeJMember { key: "learningsSnapshotDay".clone(), val: we_af_opt_s_json(af.learnings_snapshot_day.clone()) })
+    f.push(WeJMember { key: "learningsSnapshots".clone(), val: we_af_snapshots_obj(af.learnings_snapshots.clone()) })
+    f.push(WeJMember { key: "allTimeRecordEmittedAt".clone(), val: we_af_opt_ts_json(af.all_time_record_emitted_at) })
+    f.push(WeJMember { key: "dailyRecordEmittedAt".clone(), val: we_af_opt_ts_json(af.daily_record_emitted_at) })
+    f.push(WeJMember { key: "lastWeeklyRecapCheckAt".clone(), val: we_af_opt_ts_json(af.last_weekly_recap_check_at) })
+    f.push(WeJMember { key: "trainSuggestionsFired".clone(), val: we_str_vec_json(we_af_sorted_strs(af.train_suggestions_fired.clone())) })
+    f.push(WeJMember { key: "staleTrainSuggestionsFiredAt".clone(), val: we_af_stale_obj(af.stale_train_fired_paths.clone(), af.stale_train_fired_at.clone()) })
+    f.push(WeJMember { key: "lastTransformation".clone(), val: match af.last_transformation.clone() { .Some(t) => we_af_trim_slot(we_canon_transformation_slot(t)), .None => WeJVal.Null } })
+    f.push(WeJMember { key: "lastRecord".clone(), val: match af.last_record.clone() { .Some(r) => we_af_trim_slot(we_canon_record_slot(r)), .None => WeJVal.Null } })
+    f.push(WeJMember { key: "lastLearningsMilestone".clone(), val: match af.last_learnings_milestone.clone() { .Some(m) => we_canon_learnings_slot(m), .None => WeJVal.Null } })
+    f.push(WeJMember { key: "lastWeeklyRecap".clone(), val: match af.last_weekly_recap.clone() { .Some(w) => we_canon_weekly_slot(w), .None => WeJVal.Null } })
+    f.push(WeJMember { key: "lastTrainSuggestion".clone(), val: match af.last_train_suggestion.clone() { .Some(t) => we_canon_train_slot(t), .None => WeJVal.Null } })
+    WeJVal.Obj(f)
+}
+
+// ---------- load ----------
+
+pub fn we_af_opt_epoch(v: WeJVal, key: str) -> Option<i64> {
+    match we_s(v.clone(), key.clone()) {
+        .Some(t) => { if t.len() >= 19u64 { Option<i64>.Some(we_ts_secs(t)) } else { Option<i64>.None } }
+        .None => Option<i64>.None,
+    }
+}
+
+pub fn we_af_slot_valid(kind: str, v: WeJVal) -> bool {
+    if !we_jis_obj(v.clone()) { return false }
+    if kind == "record" {
+        if we_opt_s_field(v.clone(), "observedAt".clone()).is_none() { return false }
+        if !we_jis_arr(match we_jfield(v.clone(), "tags".clone()) { .Some(x) => x, .None => WeJVal.Null }) { return false }
+        return we_jfield(v.clone(), "tokensSaved".clone()).is_some()
+    }
+    if kind == "weekly" {
+        if we_opt_s_field(v.clone(), "observedAt".clone()).is_none() { return false }
+        if we_opt_s_field(v.clone(), "weekStart".clone()).is_none() { return false }
+        if we_opt_s_field(v.clone(), "weekEnd".clone()).is_none() { return false }
+        if we_jfield(v.clone(), "totalTokensSaved".clone()).is_none() { return false }
+        if we_jfield(v.clone(), "totalSavingsUsd".clone()).is_none() { return false }
+        return we_jfield(v.clone(), "activeDays".clone()).is_some()
+    }
+    if kind == "train" {
+        if we_opt_s_field(v.clone(), "observedAt".clone()).is_none() { return false }
+        if we_opt_s_field(v.clone(), "projectPath".clone()).is_none() { return false }
+        if we_opt_s_field(v.clone(), "projectDisplayName".clone()).is_none() { return false }
+        if we_jfield(v.clone(), "sessionCount".clone()).is_none() { return false }
+        if we_jfield(v.clone(), "activeDaysSinceLastLearn".clone()).is_none() { return false }
+        return we_opt_s_field(v.clone(), "kind".clone()).is_some()
+    }
+    if kind == "daily_record" {
+        if we_opt_s_field(v.clone(), "day".clone()).is_none() { return false }
+        if we_jfield(v.clone(), "tokensSaved".clone()).is_none() { return false }
+        return we_opt_s_field(v.clone(), "observedAt".clone()).is_some()
+    }
+    true
+}
+
+pub fn we_af_opt_slot(v: WeJVal, key: str, kind: str) -> Option<WeJVal> {
+    match we_jfield(v, key) {
+        .Some(x) => { if we_af_slot_valid(kind.clone(), x.clone()) { Option<WeJVal>.Some(x) } else { Option<WeJVal>.None } }
+        .None => Option<WeJVal>.None,
+    }
+}
+
+pub fn we_af_state_from_persisted(v: WeJVal) -> WeAf {
+    let af = we_af_empty()
+    af.all_time_record_tokens = we_u64(v.clone(), "allTimeRecordTokens".clone())
+    af.daily_record = match we_af_opt_slot(v.clone(), "dailyRecord".clone(), "daily_record".clone()) {
+        .Some(d) => Option<WeJVal>.Some(we_canon_daily_record(d)),
+        .None => Option<WeJVal>.None,
+    }
+    af.last_weekly_recap_week_key = we_opt_s_field(v.clone(), "lastWeeklyRecapWeekKey".clone())
+    af.learnings_snapshot_day = we_opt_s_field(v.clone(), "learningsSnapshotDay".clone())
+    let snaps_opt = match we_jfield(v.clone(), "learningsSnapshots".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    af.learnings_snapshots = Vec.new<WeSnap>()
+    match snaps_opt {
+        .Obj(ms) => {
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                let path = ms[i].key.clone()
+                let val = ms[i].val.clone()
+                let snap = WeSnap {
+                    project_path: path,
+                    claude_md: we_bullets_from_json(val.clone(), "claudeMd".clone()),
+                    memory_md: we_bullets_from_json(val, "memoryMd".clone()),
+                }
+                af.learnings_snapshots.push(snap)
+                continue(i + 1)
+            }
+        }
+        _ => {}
+    }
+    af.all_time_record_emitted_at = we_af_opt_epoch(v.clone(), "allTimeRecordEmittedAt".clone())
+    af.daily_record_emitted_at = we_af_opt_epoch(v.clone(), "dailyRecordEmittedAt".clone())
+    af.last_weekly_recap_check_at = we_af_opt_epoch(v.clone(), "lastWeeklyRecapCheckAt".clone())
+    af.train_suggestions_fired = we_s_arr(v.clone(), "trainSuggestionsFired".clone())
+    af.stale_train_fired_paths = Vec.new<str>()
+    af.stale_train_fired_at = Vec.new<i64>()
+    match we_jfield(v.clone(), "staleTrainSuggestionsFiredAt".clone()) {
+        .Some(.Obj(ms)) => {
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                match ms[i].val.clone() {
+                    .Str(ts) => {
+                        if ts.len() >= 19u64 {
+                            af.stale_train_fired_paths.push(ms[i].key.clone())
+                            af.stale_train_fired_at.push(we_ts_secs(ts))
+                        }
+                    }
+                    _ => {}
+                }
+                continue(i + 1)
+            }
+        }
+        _ => {}
+    }
+    af.last_transformation = match we_af_opt_slot(v.clone(), "lastTransformation".clone(), "transformation".clone()) {
+        .Some(t) => Option<WeJVal>.Some(we_canon_transformation_slot(t)),
+        .None => Option<WeJVal>.None,
+    }
+    af.last_record = match we_af_opt_slot(v.clone(), "lastRecord".clone(), "record".clone()) {
+        .Some(r) => Option<WeJVal>.Some(we_canon_record_slot(r)),
+        .None => Option<WeJVal>.None,
+    }
+    af.last_learnings_milestone = match we_af_opt_slot(v.clone(), "lastLearningsMilestone".clone(), "learnings".clone()) {
+        .Some(m) => Option<WeJVal>.Some(we_canon_learnings_slot(m)),
+        .None => Option<WeJVal>.None,
+    }
+    af.last_weekly_recap = match we_af_opt_slot(v.clone(), "lastWeeklyRecap".clone(), "weekly".clone()) {
+        .Some(w) => Option<WeJVal>.Some(we_canon_weekly_slot(w)),
+        .None => Option<WeJVal>.None,
+    }
+    af.last_train_suggestion = match we_af_opt_slot(v.clone(), "lastTrainSuggestion".clone(), "train".clone()) {
+        .Some(t) => Option<WeJVal>.Some(we_canon_train_slot(t)),
+        .None => Option<WeJVal>.None,
+    }
+    af.dirty = false
+    af
+}
+
+pub fn we_af_load_or_create(base_dir: str) -> Result<WeAf, str> needs { std.sys.Fs } {
+    let path = we_af_path(base_dir.clone())
+    if !we_store_exists(path.clone()) {
+        return Result<WeAf, str>.Ok(we_af_empty())
+    }
+    let text_opt = we_store_read_text(path.clone())
+    let text = match text_opt {
+        .Some(t) => t,
+        .None => return Result<WeAf, str>.Err("reading ${path}: io error".clone()),
+    }
+    if text.len() > WE_AF_MAX_FILE_BYTES {
+        let _ = we_store_remove_file(path)
+        return Result<WeAf, str>.Ok(we_af_empty())
+    }
+    let parsed = match we_json_parse(text) {
+        .Some(v) => v,
+        .None => return Result<WeAf, str>.Err("parsing ${path}: invalid JSON".clone()),
+    }
+    if !we_jis_obj(parsed.clone()) {
+        return Result<WeAf, str>.Err("parsing ${path}: expected object".clone())
+    }
+    let schema = we_u64(parsed.clone(), "schemaVersion".clone())
+    if schema != WE_AF_SCHEMA_VERSION {
+        let _ = we_store_remove_file(path)
+        return Result<WeAf, str>.Ok(we_af_empty())
+    }
+    Result<WeAf, str>.Ok(we_af_state_from_persisted(parsed))
+}
+
+pub fn we_af_save_if_dirty(mut af: WeAf, base_dir: str) -> bool needs { std.sys.Fs } {
+    if !af.dirty { return true }
+    let text = we_jpretty(we_af_persisted_json(af.clone()))
+    let path = we_af_path(base_dir.clone())
+    if !we_store_mkdirs(we_af_config_dir(base_dir)) { return false }
+    let ok = try {
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text))?
+        true
+    } catch { e => false }
+    if ok { af.dirty = false }
+    ok
+}
+
+pub fn we_af_purge_reset(mut af: WeAf, base_dir: str) -> bool needs { std.sys.Fs } {
+    af = we_af_empty()
+    we_store_remove_file(we_af_path(base_dir))
+}
+
+// ---------- action replay (shared with CLI facts op) ----------
+
+pub fn we_af_replay(mut af: WeAf, actions: Vec<WeJVal>, default_now: str) -> (Vec<WeJVal>, Vec<WeJVal>) {
+    let events: Vec<WeJVal> = Vec.new<WeJVal>()
+    let learnings: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= actions.len() { break }
+        let act = actions[i].clone()
+        let op = we_s_or(act.clone(), "op".clone(), "".clone())
+        let observed_at = we_s_or(act.clone(), "observedAt".clone(), default_now.clone())
+        let now = we_s_or(act.clone(), "now".clone(), default_now.clone())
+        if op == "transformation" {
+            let ev = match we_jfield(act.clone(), "event".clone()) { .Some(x) => x, .None => WeJVal.Null }
+            let em = we_af_observe_transformation(mut af, ev, observed_at, now)
+            loop (j: u64 = 0) {
+                if j >= em.len() { break }
+                events.push(em[j].clone())
+                continue(j + 1)
+            }
+        } else if op == "learnings" {
+            let lm = we_af_observe_learnings(mut af, act.clone(), observed_at)
+            learnings.push(lm)
+        } else if op == "trainSuggestions" {
+            let projects = we_arr(act.clone(), "projects".clone())
+            let em = we_af_observe_train(mut af, projects, observed_at)
+            loop (j: u64 = 0) {
+                if j >= em.len() { break }
+                events.push(em[j].clone())
+                continue(j + 1)
+            }
+        } else if op == "weeklyRecap" {
+            let rec = we_af_maybe_recap(mut af, act.clone(), observed_at)
+            match rec {
+                .Some(r) => events.push(r),
+                .None => {}
+            }
+        }
+        continue(i + 1)
+    }
+    (events, learnings)
+}
+
+pub fn we_facts_snapshot_json(af: WeAf) -> WeJVal {
+    we_af_snapshot_json(af)
+}
+
+pub fn we_facts_error_json(msg: str) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "error".clone(), val: WeJVal.Str(msg.clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_facts_op_json(doc: WeJVal) -> WeJVal needs { std.sys.Fs } {
+    let base = we_s_or(doc.clone(), "baseDir".clone(), we_s_or(doc.clone(), "root".clone(), "/tmp/we-facts".clone()))
+    let op = we_s_or(doc.clone(), "op".clone(), "run".clone())
+    let default_now = we_s_or(doc.clone(), "now".clone(), "".clone())
+    // Optional raw seeding for schema mismatch / tolerant-load / oversize cases.
+    if we_j_has(doc.clone(), "raw".clone()) {
+        let _ = we_store_mkdirs(we_af_config_dir(base.clone()))
+        let raw = we_s_or(doc.clone(), "raw".clone(), "".clone())
+        let _ = try {
+            std.sys.Fs.write(we_af_path(base.clone()), std.bytes.of_str(raw))?
+            true
+        } catch { e => false }
+    }
+    if we_j_has(doc.clone(), "rawSize".clone()) {
+        let _ = we_store_mkdirs(we_af_config_dir(base.clone()))
+        let size = we_u64(doc.clone(), "rawSize".clone())
+        let out = std.bytes.Bytes.new()
+        let fill = we_s_or(doc.clone(), "fill".clone(), "a".clone())
+        let count = size / fill.len()
+        loop (i: u64 = 0) {
+            if i >= count { break }
+            out.push_str(fill.clone())
+            continue(i + 1)
+        }
+        let _ = try {
+            std.sys.Fs.write(we_af_path(base.clone()), out.into_vec())?
+            true
+        } catch { e => false }
+    }
+    let loaded = we_af_load_or_create(base.clone())
+    let af = match loaded {
+        .Ok(a) => a,
+        .Err(e) => return we_facts_error_json(e),
+    }
+    let actions = we_arr(doc.clone(), "actions".clone())
+    let (events, learnings) = we_af_replay(mut af, actions, default_now)
+    let _ = we_af_save_if_dirty(mut af, base.clone())
+    let saved = match we_store_read_json(we_af_path(base.clone())) {
+        .Some(v) => v,
+        .None => WeJVal.Null,
+    }
+    let snapshot_before = we_af_snapshot_json(af.clone())
+    if op == "purge" {
+        let _ = we_af_purge_reset(mut af, base.clone())
+    }
+    let reloaded = match we_af_load_or_create(base.clone()) {
+        .Ok(a) => a,
+        .Err(e) => return we_facts_error_json(e),
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "events".clone(), val: WeJVal.Arr(events) })
+    f.push(WeJMember { key: "learnings".clone(), val: WeJVal.Arr(learnings) })
+    f.push(WeJMember { key: "snapshot".clone(), val: snapshot_before })
+    f.push(WeJMember { key: "saved".clone(), val: saved })
+    f.push(WeJMember { key: "reloadedSnapshot".clone(), val: we_af_snapshot_json(reloaded) })
+    f.push(WeJMember { key: "fileExists".clone(), val: WeJVal.Bool(we_store_exists(we_af_path(base))) })
+    WeJVal.Obj(f)
+}

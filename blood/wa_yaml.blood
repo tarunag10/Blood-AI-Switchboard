@@ -1,7 +1,7 @@
 namespace switchboard
-
-// Small YAML subset parser + serde_yaml-style serializer for the Continue,
-// Aider and Goose config files touched by disable/off-cleanup.
+// YAML parser + serde_yaml-style serializer for the Continue, Aider and Goose
+// config files (block scalars, flow maps/sequences, quoted strings, anchors,
+// tags, numbers, comments).
 
 pub enum WaYVal {
     Null,
@@ -14,17 +14,26 @@ pub enum WaYVal {
 
 pub struct WaYMember {
     pub key: str,
+    pub key_plain: bool,
     pub val: WaYVal,
 }
 
 pub struct WaYLine {
     pub indent: u64,
     pub text: str,
+    pub raw: str,
+    pub blank: bool,
+}
+
+pub struct WaYAnchor {
+    pub name: str,
+    pub val: WaYVal,
 }
 
 pub struct WaYParser {
     pub lines: Vec<WaYLine>,
     pub i: u64,
+    pub anchors: Vec<WaYAnchor>,
 }
 
 pub fn wa_yclone(v: WaYVal) -> WaYVal {
@@ -35,21 +44,19 @@ pub fn wa_yclone(v: WaYVal) -> WaYVal {
         .Str(s) => WaYVal.Str(s.clone()),
         .Arr(xs) => {
             let out: Vec<WaYVal> = Vec.new<WaYVal>()
-            let i: u64 = 0
-            loop {
+            loop (i: u64 = 0) {
                 if i >= xs.len() { break }
-                out.push(move wa_yclone(xs[i]))
-                i += 1
+                out.push(move wa_yclone(xs[i].clone()))
+                continue(i + 1)
             }
             WaYVal.Arr(out)
         }
         .Obj(ms) => {
             let out: Vec<WaYMember> = Vec.new<WaYMember>()
-            let i: u64 = 0
-            loop {
+            loop (i: u64 = 0) {
                 if i >= ms.len() { break }
-                out.push(move WaYMember { key: ms[i].key.clone(), val: wa_yclone(ms[i].val) })
-                i += 1
+                out.push(move WaYMember { key: ms[i].key.clone(), key_plain: ms[i].key_plain, val: wa_yclone(ms[i].val.clone()) })
+                continue(i + 1)
             }
             WaYVal.Obj(out)
         }
@@ -69,7 +76,6 @@ fn wa_leading_spaces(line: str) -> u64 {
 }
 
 fn wa_strip_comment(s: str) -> str {
-    // Remove an unquoted trailing " #..." comment.
     let n = s.len()
     let out = std.bytes.Bytes.new()
     let sq: bool = false
@@ -79,7 +85,7 @@ fn wa_strip_comment(s: str) -> str {
         let b = s.byte(i)
         if b == 39u8 && !dq { sq = !sq }
         if b == 34u8 && !sq { dq = !dq }
-        if b == 35u8 && !sq && !dq && (i == 0 || s.byte(i - 1) == 32u8 || s.byte(i - 1) == 9u8) {
+        if b == 35u8 && !sq && !dq && (i == 0u64 || s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
             break
         }
         out.push_byte(b)
@@ -88,99 +94,258 @@ fn wa_strip_comment(s: str) -> str {
     out.to_str() ?? ""
 }
 
-fn wa_unquote(s: str) -> str {
+fn wa_y_parse_lines(text: str) -> Vec<WaYLine> {
+    let out: Vec<WaYLine> = Vec.new<WaYLine>()
+    let raw_all = text.split("\n")
+    let raw_lines = if text.len() > 0u64 && text.byte(text.len() - 1u64) == 10u8 && raw_all.len() > 0u64 {
+        raw_all.slice(0u64, raw_all.len() - 1u64)
+    } else { raw_all }
+    loop (i: u64 = 0) {
+        if i >= raw_lines.len() { break }
+        let raw0 = raw_lines[i].replace("\r", "")
+        let t0 = raw0.trim()
+        if t0 == "---" || t0 == "..." {
+            out.push(move WaYLine { indent: 0u64, text: "".clone(), raw: raw0.clone(), blank: true })
+            continue(i + 1)
+        }
+        let ind = wa_leading_spaces(raw0.clone())
+        let stripped = wa_strip_comment(raw0[ind..raw0.len()].clone())
+        let trimmed = std.text.trim(stripped)
+        let is_blank = trimmed.len() == 0u64
+        out.push(move WaYLine { indent: ind, text: trimmed.clone(), raw: raw0.clone(), blank: is_blank })
+        continue(i + 1)
+    }
+    out
+}
+
+fn wa_yskip(mut p: WaYParser) {
+    let n = p.lines.len()
+    loop {
+        if p.i >= n { break }
+        if p.lines[p.i].blank { p.i += 1; continue }
+        break
+    }
+}
+
+// ---- scalar decoding ----
+
+fn wa_y_unquote_single(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    loop {
+        if i + 1u64 >= n { break }
+        let b = s.byte(i)
+        if b == 39u8 && i + 2u64 < n && s.byte(i + 1u64) == 39u8 {
+            out.push_byte(39u8)
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn wa_y_unquote_double(s: str) -> str {
+    let n = s.len()
+    if n < 2u64 { return s.clone() }
+    let inner = s[1u64..n - 1u64].clone()
+    let out = std.bytes.Bytes.new()
+    let m = inner.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= m { break }
+        let b = inner.byte(i)
+        if b == 92u8 && i + 1u64 < m {
+            let e = inner.byte(i + 1u64)
+            if e == 110u8 { out.push_byte(10u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 34u8 { out.push_byte(34u8) }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == 47u8 { out.push_byte(47u8) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
+            else if e == 48u8 { out.push_byte(0u8) }
+            else if e == 118u8 { out.push_byte(11u8) }
+            else if e == 78u8 { out.push_byte(0xC2u8); out.push_byte(0x85u8) }
+            else if e == 95u8 { out.push_byte(0xC2u8); out.push_byte(0xA0u8) }
+            else if e == 76u8 { out.push_byte(0xE2u8); out.push_byte(0x80u8); out.push_byte(0xA8u8) }
+            else if e == 80u8 { out.push_byte(0xE2u8); out.push_byte(0x80u8); out.push_byte(0xA9u8) }
+            else if e == 120u8 && i + 3u64 < m {
+                match wa_hex_digit(inner.byte(i + 2u64)) {
+                    .Some(h1) => match wa_hex_digit(inner.byte(i + 3u64)) {
+                        .Some(h2) => {
+                            out.push_byte((h1 * 16u64 + h2).to_u8())
+                            i += 4u64
+                            continue
+                        }
+                        .None => { out.push_byte(e) }
+                    }
+                    .None => { out.push_byte(e) }
+                }
+            }
+            else if e == 117u8 && i + 5u64 < m {
+                let cp: u64 = 0u64
+                let ok = true
+                loop (k: u64 = 0) {
+                    if k >= 4u64 { break }
+                    match wa_hex_digit(inner.byte(i + 2u64 + k)) {
+                        .Some(d) => { cp = cp * 16u64 + d }
+                        .None => { ok = false; break }
+                    }
+                    continue(k + 1)
+                }
+                if ok {
+                    wa_push_utf8(mut out, cp)
+                    i += 6u64
+                    continue
+                }
+                out.push_byte(e)
+            }
+            else { out.push_byte(e) }
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn wa_y_unquote(s: str) -> str {
     let n = s.len()
     if n >= 2u64 {
         let f = s.byte(0)
-        let l = s.byte(n - 1)
-        if f == 39u8 && l == 39u8 {
-            let out = std.bytes.Bytes.new()
-            let i: u64 = 1
-            loop {
-                if i + 1 >= n { break }
-                let b = s.byte(i)
-                if b == 39u8 && i + 2 < n && s.byte(i + 1) == 39u8 {
-                    out.push_byte(39u8)
-                    i += 2
-                    continue
-                }
-                out.push_byte(b)
-                i += 1
-            }
-            return out.to_str() ?? ""
-        }
-        if f == 34u8 && l == 34u8 {
-            let inner = s[1..n - 1]
-            let out = std.bytes.Bytes.new()
-            let m = inner.len()
-            loop (i: u64 = 0) {
-                if i >= m { break }
-                let b = inner.byte(i)
-                if b == 92u8 && i + 1 < m {
-                    let e = inner.byte(i + 1)
-                    if e == 110u8 { out.push_byte(10u8) }
-                    else if e == 116u8 { out.push_byte(9u8) }
-                    else if e == 114u8 { out.push_byte(13u8) }
-                    else if e == 34u8 { out.push_byte(34u8) }
-                    else if e == 92u8 { out.push_byte(92u8) }
-                    else { out.push_byte(e) }
-                    continue(i + 2)
-                }
-                out.push_byte(b)
-                continue(i + 1)
-            }
-            return out.to_str() ?? ""
-        }
+        let l = s.byte(n - 1u64)
+        if f == 39u8 && l == 39u8 { return wa_y_unquote_single(s) }
+        if f == 34u8 && l == 34u8 { return wa_y_unquote_double(s) }
     }
     s.clone()
 }
 
-fn wa_is_num_text(s: str) -> bool {
+fn wa_y_is_int_digits(s: str) -> bool {
     let n = s.len()
-    if n == 0 { return false }
-    let mut_i: u64 = 0
-    if s.byte(0) == 45u8 || s.byte(0) == 43u8 { mut_i = 1 }
-    if mut_i >= n { return false }
-    let dots: u64 = 0
-    let digits: u64 = 0
-    loop (i: u64 = mut_i) {
+    if n == 0u64 { return false }
+    loop (i: u64 = 0) {
         if i >= n { break }
         let b = s.byte(i)
-        if b >= 48u8 && b <= 57u8 { digits += 1; continue(i + 1) }
-        if b == 46u8 { dots += 1; continue(i + 1) }
-        return false
+        if b < 48u8 || b > 57u8 { return false }
+        continue(i + 1)
     }
-    digits > 0 && dots <= 1
+    true
 }
 
-fn wa_parse_scalar(raw: str) -> WaYVal {
-    let s = raw.trim()
-    if s.len() == 0 { return WaYVal.Null }
-    let f = s.byte(0)
-    if f == 91u8 && s.byte(s.len() - 1) == 93u8 {
-        // flow sequence [a, b, c]
-        let inner = s[1..s.len() - 1].trim()
-        let items: Vec<WaYVal> = Vec.new<WaYVal>()
-        if inner.len() == 0 { return WaYVal.Arr(items) }
-        let parts = inner.split(",")
-        loop (i: u64 = 0) {
-            if i >= parts.len() { break }
-            items.push(move wa_parse_scalar(parts[i].trim()))
-            continue(i + 1)
+fn wa_y_parse_int_raw(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let neg = s.byte(0) == 45u8
+    let pos = s.byte(0) == 43u8
+    let start: u64 = if neg || pos { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let body = s[start..n].clone()
+    // hex / octal / binary
+    if body.len() > 2u64 && body.byte(0) == 48u8 {
+        let b1 = body.byte(1u64)
+        let base: u64 = if b1 == 120u8 || b1 == 88u8 { 16u64 }
+            else if b1 == 111u8 || b1 == 79u8 { 8u64 }
+            else if b1 == 98u8 || b1 == 66u8 { 2u64 }
+            else { 0u64 }
+        if base != 0u64 {
+            let val: u64 = 0u64
+            loop (i: u64 = 2u64) {
+                if i >= body.len() { break }
+                let c = body.byte(i)
+                let d: u64 = if c >= 48u8 && c <= 57u8 { c.to_u64() - 48u64 }
+                    else if c >= 65u8 && c <= 70u8 { c.to_u64() - 55u64 }
+                    else if c >= 97u8 && c <= 102u8 { c.to_u64() - 87u64 }
+                    else { return .None }
+                if d >= base { return .None }
+                val = val * base + d
+                continue(i + 1)
+            }
+            let signed: i64 = if neg { -(val.to_i64()) } else { val.to_i64() }
+            return .Some(std.text.show(signed))
         }
-        return WaYVal.Arr(items)
     }
-    if s == "{}" { return WaYVal.Obj(Vec.new<WaYMember>()) }
-    if f == 39u8 || f == 34u8 { return WaYVal.Str(wa_unquote(s)) }
-    if s == "null" || s == "~" || s == "Null" || s == "NULL" { return WaYVal.Null }
-    if s == "true" || s == "True" || s == "TRUE" { return WaYVal.Bool(true) }
-    if s == "false" || s == "False" || s == "FALSE" { return WaYVal.Bool(false) }
-    if wa_is_num_text(s) { return WaYVal.Num(s.clone()) }
-    WaYVal.Str(s.clone())
+    if !wa_y_is_int_digits(body.clone()) { return .None }
+    // leading zeros are not YAML 1.2 ints (except "0")
+    if body.len() > 1u64 && body.byte(0) == 48u8 { return .None }
+    let txt = if neg { "-${body}" } else { body }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(txt.clone())?) } catch { e => .None }
+    match parsed {
+        .Some(v) => .Some(std.text.show(v)),
+        .None => .None,
+    }
 }
 
-fn wa_find_colon(s: str) -> u64 {
-    // First ": " or trailing ":" outside quotes.
+fn wa_y_parse_float_text(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let lower = wa_ascii_lower(s)
+    if lower == ".inf" { return .Some(".inf".clone()) }
+    if lower == "-.inf" { return .Some("-.inf".clone()) }
+    if lower == "+.inf" { return .Some(".inf".clone()) }
+    if lower == ".nan" { return .Some(".nan".clone()) }
+    // must contain '.' or exponent
+    let has_dot = wa_contains(s.clone(), ".")
+    let has_exp = wa_contains(lower.clone(), "e")
+    if !has_dot && !has_exp { return .None }
+    // normalize leading/trailing dot
+    let body = s.clone()
+    if body.byte(0) == 46u8 { body = "0${body}" }
+    if body.len() > 0u64 && body.byte(body.len() - 1u64) == 46u8 { body = "${body}0" }
+    // handle exponent after trailing dot like 1.e5
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(body)?) } catch { e => .None }
+    match parsed {
+        .Some(v) => {
+            let finite = v == v && v < 1e308 && v > -1e308
+            if !finite { return .None }
+            .Some(wa_fmt_f64_mode(v, false))
+        }
+        .None => .None,
+    }
+}
+
+fn wa_y_is_quoted(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 { return false }
+    let f = s.byte(0)
+    let l = s.byte(n - 1u64)
+    (f == 39u8 && l == 39u8) || (f == 34u8 && l == 34u8)
+}
+
+fn wa_y_split_flow(inner: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = inner.len()
+    let cur = std.bytes.Bytes.new()
+    let sq: bool = false
+    let dq: bool = false
+    let depth: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = inner.byte(i)
+        if b == 39u8 && !dq { sq = !sq }
+        if b == 34u8 && !sq { dq = !dq }
+        if !sq && !dq {
+            if b == 91u8 || b == 123u8 { depth += 1u64 }
+            if b == 93u8 || b == 125u8 { if depth > 0u64 { depth -= 1u64 } }
+            if b == 44u8 && depth == 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+                continue(i + 1)
+            }
+        }
+        cur.push_byte(b)
+        continue(i + 1)
+    }
+    let tail = cur.to_str() ?? ""
+    if tail.trim().len() > 0u64 { out.push(tail) }
+    out
+}
+
+fn wa_y_find_colon_q(s: str) -> u64 {
     let n = s.len()
     let sq: bool = false
     let dq: bool = false
@@ -190,133 +355,411 @@ fn wa_find_colon(s: str) -> u64 {
         if b == 39u8 && !dq { sq = !sq }
         if b == 34u8 && !sq { dq = !dq }
         if b == 58u8 && !sq && !dq {
-            if i + 1 >= n || s.byte(i + 1) == 32u8 || s.byte(i + 1) == 9u8 { return i }
+            if i + 1u64 >= n { return i }
+            let nx = s.byte(i + 1u64)
+            if nx == 32u8 || nx == 9u8 { return i }
         }
         continue(i + 1)
     }
     std.u64.MAX
 }
 
-fn wa_parse_lines(text: str) -> Vec<WaYLine> {
-    let out: Vec<WaYLine> = Vec.new<WaYLine>()
-    let lines = text.split("\n")
-    loop (i: u64 = 0) {
-        if i >= lines.len() { break }
-        let raw = lines[i]
-        let stripped = wa_strip_comment(raw).replace("\r", "")
-        let trimmed = stripped.trim()
-        if trimmed != "---" && trimmed != "..." && trimmed.len() > 0 {
-            let ind = wa_leading_spaces(stripped)
-            if ind < stripped.len() {
-                let rest = stripped[ind..stripped.len()]
-                let rest_trimmed = rest.trim()
-                if rest_trimmed.len() > 0 {
-                    let out_ws: u64 = 0
-                    out.push(move WaYLine { indent: ind, text: rest_trimmed.clone() })
-                }
-            }
+fn wa_y_scalar(raw0: str, anchors: Vec<WaYAnchor>) -> WaYVal {
+    let s = raw0.trim()
+    let n = s.len()
+    if n == 0u64 { return WaYVal.Null }
+    let f = s.byte(0)
+    if f == 42u8 {
+        // alias *name
+        let name = s[1u64..n].clone()
+        loop (i: u64 = 0) {
+            if i >= anchors.len() { break }
+            if anchors[i].name == name { return wa_yclone(anchors[i].val.clone()) }
+            continue(i + 1)
         }
+        return WaYVal.Null
+    }
+    if f == 39u8 || f == 34u8 {
+        if wa_y_is_quoted(s.clone()) { return WaYVal.Str(wa_y_unquote(s)) }
+        return WaYVal.Str(s.clone())
+    }
+    if f == 91u8 && s.byte(n - 1u64) == 93u8 {
+        let inner = std.text.trim(s[1u64..n - 1u64].clone())
+        let items: Vec<WaYVal> = Vec.new<WaYVal>()
+        if inner.len() == 0u64 { return WaYVal.Arr(items) }
+        let parts = wa_y_split_flow(inner)
+        loop (i: u64 = 0) {
+            if i >= parts.len() { break }
+            items.push(move wa_y_scalar(parts[i].clone(), anchors.clone()))
+            continue(i + 1)
+        }
+        return WaYVal.Arr(items)
+    }
+    if f == 123u8 && s.byte(n - 1u64) == 125u8 {
+        let inner = std.text.trim(s[1u64..n - 1u64].clone())
+        let members: Vec<WaYMember> = Vec.new<WaYMember>()
+        if inner.len() == 0u64 { return WaYVal.Obj(members) }
+        let parts = wa_y_split_flow(inner)
+        loop (i: u64 = 0) {
+            if i >= parts.len() { break }
+            let part = parts[i]
+            let ci = wa_y_find_colon_q(part.clone())
+            if ci != std.u64.MAX {
+                let k = wa_y_unquote(std.text.trim(part[0..ci].clone()))
+                let v = wa_y_scalar(std.text.trim(part[ci + 1u64..part.len()].clone()), anchors.clone())
+                members.push(move WaYMember { key: k, key_plain: false, val: v })
+            }
+            continue(i + 1)
+        }
+        return WaYVal.Obj(members)
+    }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" { return WaYVal.Null }
+    if s == "true" || s == "True" || s == "TRUE" { return WaYVal.Bool(true) }
+    if s == "false" || s == "False" || s == "FALSE" { return WaYVal.Bool(false) }
+    match wa_y_parse_int_raw(s.clone()) {
+        .Some(c) => return WaYVal.Num(c),
+        .None => {}
+    }
+    match wa_y_parse_float_text(s.clone()) {
+        .Some(c) => return WaYVal.Num(c),
+        .None => {}
+    }
+    WaYVal.Str(s.clone())
+}
+
+fn wa_y_strip_anchor(rest: str) -> (Option<str>, str) {
+    let s = rest.trim()
+    if s.len() == 0u64 || s.byte(0) != 38u8 { return (.None, s.clone()) }
+    let n = s.len()
+    let e: u64 = loop (i: u64 = 1u64) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 { break i }
         continue(i + 1)
     }
-    out
+    let name = s[1u64..e].clone()
+    let tail = std.text.trim(s[e..n].clone())
+    (.Some(name), tail)
 }
 
-fn wa_parse_block(mut p: WaYParser, indent: u64) -> WaYVal {
-    if p.i >= p.lines.len() { return WaYVal.Null }
-    let txt = p.lines[p.i].text
-    if txt.starts_with("- ") || txt == "-" {
-        return wa_parse_seq(mut p, p.lines[p.i].indent)
+fn wa_y_strip_tag(rest: str) -> (Option<str>, str) {
+    let s = rest.trim()
+    if s.len() == 0u64 || s.byte(0) != 33u8 { return (.None, s.clone()) }
+    let n = s.len()
+    let e: u64 = loop (i: u64 = 1u64) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 { break i }
+        continue(i + 1)
     }
-    wa_parse_map(mut p, indent)
+    let tag = s[1u64..e].clone()
+    let tail = std.text.trim(s[e..n].clone())
+    (.Some(tag), tail)
 }
 
-fn wa_parse_seq(mut p: WaYParser, indent: u64) -> WaYVal {
-    let items: Vec<WaYVal> = Vec.new<WaYVal>()
+fn wa_y_is_block_header(rest: str) -> bool {
+    let s = rest.trim()
+    let n = s.len()
+    if n == 0u64 { return false }
+    let f = s.byte(0)
+    if f != 124u8 && f != 62u8 { return false } // | or >
+    loop (i: u64 = 1u64) {
+        if i >= n { break true }
+        let b = s.byte(i)
+        if b == 43u8 || b == 45u8 { continue(i + 1) }
+        if b >= 49u8 && b <= 57u8 { continue(i + 1) }
+        return false
+    }
+    true
+}
+
+fn wa_y_block_chomp(header: str) -> str {
+    let n = header.len()
+    loop (i: u64 = 1u64) {
+        if i >= n { break }
+        if header.byte(i) == 43u8 { return "keep".clone() }
+        if header.byte(i) == 45u8 { return "strip".clone() }
+        continue(i + 1)
+    }
+    "clip".clone()
+}
+
+fn wa_y_block_explicit_indent(header: str) -> u64 {
+    let n = header.len()
+    loop (i: u64 = 1u64) {
+        if i >= n { break }
+        let b = header.byte(i)
+        if b >= 49u8 && b <= 57u8 { return b.to_u64() - 48u64 }
+        continue(i + 1)
+    }
+    0u64
+}
+
+fn wa_y_parse_block_scalar(mut p: WaYParser, parent_indent: u64, header: str) -> WaYVal {
+    let folded = header.byte(0) == 62u8
+    let chomp = wa_y_block_chomp(header.clone())
+    let explicit = wa_y_block_explicit_indent(header.clone())
+    let total = p.lines.len()
+    // determine block indent from first non-blank line after key
+    let block_indent: u64 = if explicit > 0u64 { parent_indent + explicit } else { 0u64 }
+    if block_indent == 0u64 {
+        let j: u64 = p.i
+        loop {
+            if j >= total { break }
+            if p.lines[j].blank { j += 1u64; continue }
+            block_indent = p.lines[j].indent
+            break
+        }
+        if block_indent <= parent_indent { block_indent = parent_indent + 1u64 }
+    }
+    // collect lines while blank or indent >= block_indent
+    let body_lines: Vec<str> = Vec.new<str>()
     loop {
-        if p.i >= p.lines.len() { break }
-        let ln_indent = p.lines[p.i].indent
-        let txt = p.lines[p.i].text
-        if ln_indent != indent { break }
-        if !(txt.starts_with("- ") || txt == "-") { break }
-        let rest = if txt == "-" { "" } else { txt[2..txt.len()].clone() }
-        if rest.trim().len() == 0 {
-            p.i += 1
-            if p.i >= p.lines.len() { items.push(move WaYVal.Null); break }
-            let child_indent = p.lines[p.i].indent
-            if child_indent <= indent {
-                items.push(move WaYVal.Null)
+        if p.i >= total { break }
+        let ln = p.lines[p.i]
+        if ln.blank {
+            body_lines.push("".clone())
+            p.i += 1u64
+            continue
+        }
+        if ln.indent < block_indent { break }
+        let raw = ln.raw
+        if raw.len() >= block_indent {
+            body_lines.push(raw[block_indent..raw.len()].clone())
+        } else {
+            body_lines.push("".clone())
+        }
+        p.i += 1u64
+    }
+    // trim trailing blank lines for clip/strip chomping
+    let out = std.bytes.Bytes.new()
+    let blen = body_lines.len()
+    if folded {
+        let idx: u64 = 0u64
+        loop {
+            if idx >= blen { break }
+            let line = body_lines[idx]
+            if line.len() == 0u64 {
+                out.push_byte(10u8)
+                idx += 1u64
                 continue
             }
-            items.push(move wa_parse_block(mut p, child_indent))
-            continue
-        }
-        if wa_find_colon(rest) == std.u64.MAX {
-            items.push(move wa_parse_scalar(rest))
-            p.i += 1
-            continue
-        }
-        // Mapping item: rewrite the "- key: ..." line into a mapping line at indent+2.
-        p.lines[p.i].indent = indent + 2u64
-        p.lines[p.i].text = rest.clone()
-        items.push(move wa_parse_map(mut p, indent + 2u64))
-        continue
-    }
-    WaYVal.Arr(items)
-}
-
-fn wa_parse_map(mut p: WaYParser, indent: u64) -> WaYVal {
-    let members: Vec<WaYMember> = Vec.new<WaYMember>()
-    loop {
-        if p.i >= p.lines.len() { break }
-        let ln_indent = p.lines[p.i].indent
-        if ln_indent != indent { break }
-        let txt = p.lines[p.i].text
-        if txt.starts_with("- ") || txt == "-" { break }
-        let ci = wa_find_colon(txt)
-        if ci == std.u64.MAX {
-            p.i += 1
-            continue
-        }
-        let key_raw = txt[0..ci].trim()
-        let key = wa_unquote(key_raw)
-        let rest = txt[ci + 1..txt.len()].trim()
-        p.i += 1
-        let val: WaYVal = if rest.len() > 0 {
-            wa_parse_scalar(rest)
-        } else {
-            if p.i >= p.lines.len() {
-                WaYVal.Null
-            } else {
-                let ni = p.lines[p.i].indent
-                let ntxt = p.lines[p.i].text
-                if ni > indent {
-                    wa_parse_block(mut p, ni)
-                } else if ni == indent && (ntxt.starts_with("- ") || ntxt == "-") {
-                    wa_parse_seq(mut p, indent)
+            out.push_str(line.clone())
+            if idx + 1u64 < blen {
+                if body_lines[idx + 1u64].len() == 0u64 {
+                    out.push_byte(10u8)
+                    idx += 2u64
+                    continue
                 } else {
-                    WaYVal.Null
+                    out.push_byte(32u8)
                 }
             }
+            idx += 1u64
         }
-        members.push(move WaYMember { key: key, val: val })
-        continue
+        out.push_byte(10u8)
+    } else {
+        loop (k: u64 = 0) {
+            if k >= blen { break }
+            out.push_str(body_lines[k].clone())
+            out.push_byte(10u8)
+            continue(k + 1)
+        }
+    }
+    let txt = out.to_str() ?? ""
+    if chomp == "strip" {
+        return WaYVal.Str(wa_trim_end_nl(txt))
+    }
+    if chomp == "clip" {
+        let t = wa_trim_end_nl(txt.clone())
+        if t.len() == 0u64 { return WaYVal.Str("".clone()) }
+        return WaYVal.Str("${t}\n".clone())
+    }
+    WaYVal.Str(txt)
+}
+
+// ---- parser ----
+
+fn wa_y_child_or_null(mut p: WaYParser, indent: u64) -> WaYVal {
+    wa_yskip(mut p)
+    if p.i >= p.lines.len() { return WaYVal.Null }
+    let ln = p.lines[p.i]
+    if ln.indent > indent {
+        return wa_y_parse_block(mut p, ln.indent)
+    }
+    if ln.indent == indent && (wa_starts_at(ln.text.clone(), 0, "- ") || ln.text == "-") {
+        return wa_y_parse_seq(mut p, indent)
+    }
+    WaYVal.Null
+}
+
+fn wa_y_inline_value(rest0: str, mut p: WaYParser, indent: u64) -> WaYVal {
+    let rest = std.text.trim(rest0)
+    if wa_y_is_block_header(rest.clone()) {
+        return wa_y_parse_block_scalar(mut p, indent, rest.clone())
+    }
+    // tag
+    let (tag, rest1) = wa_y_strip_tag(rest.clone())
+    match tag.clone() {
+        .Some(t) => {
+            if t == "!str" || t == "!!str" || t == "tag:yaml.org,2002:str" {
+                let inner = rest1.clone()
+                if wa_y_is_quoted(inner.clone()) { return WaYVal.Str(wa_y_unquote(inner)) }
+                return WaYVal.Str(inner)
+            }
+            return wa_y_scalar(rest1, p.anchors.clone())
+        }
+        .None => {}
+    }
+    wa_y_scalar(rest, p.anchors.clone())
+}
+
+fn wa_y_after_key_value(rest: str, mut p: WaYParser, indent: u64) -> WaYVal {
+    let s = std.text.trim(rest)
+    if s.len() == 0u64 {
+        return wa_y_child_or_null(mut p, indent)
+    }
+    // anchor?
+    let (anchor, tail) = wa_y_strip_anchor(s.clone())
+    match anchor.clone() {
+        .Some(name) => {
+            let v = if tail.len() == 0u64 {
+                wa_y_child_or_null(mut p, indent)
+            } else {
+                wa_y_inline_value(tail.clone(), mut p, indent)
+            }
+            p.anchors.push(move WaYAnchor { name: name.clone(), val: wa_yclone(v.clone()) })
+            return v
+        }
+        .None => {}
+    }
+    // plain scalar continuation lines (folded with spaces)
+    let f = s.byte(0)
+    let simple = f != 34u8 && f != 39u8 && f != 91u8 && f != 123u8 && f != 33u8 && f != 124u8 && f != 62u8
+    if simple {
+        let combined = s.clone()
+        loop {
+            if p.i >= p.lines.len() { break }
+            if p.lines[p.i].blank { break }
+            if p.lines[p.i].indent <= indent { break }
+            let t = p.lines[p.i].text
+            if wa_starts_at(t.clone(), 0, "- ") || t == "-" { break }
+            combined = "${combined} ${t}"
+            p.i += 1u64
+        }
+        return wa_y_scalar(combined, p.anchors.clone())
+    }
+    wa_y_inline_value(s, mut p, indent)
+}
+
+fn wa_y_parse_map(mut p: WaYParser, indent: u64) -> WaYVal {
+    let members: Vec<WaYMember> = Vec.new<WaYMember>()
+    loop {
+        wa_yskip(mut p)
+        if p.i >= p.lines.len() { break }
+        let ln = p.lines[p.i]
+        if ln.indent != indent { break }
+        let txt = ln.text
+        if wa_starts_at(txt.clone(), 0, "- ") || txt == "-" { break }
+        let ci = wa_y_find_colon_q(txt.clone())
+        if ci == std.u64.MAX {
+            p.i += 1u64
+            continue
+        }
+        let key_raw = std.text.trim(txt[0..ci].clone())
+        let key = wa_y_unquote(key_raw.clone())
+        let key_plain = !wa_y_is_quoted(key_raw.clone()) && wa_y_is_special_resolved(key.clone())
+        let rest = std.text.trim(txt[ci + 1u64..txt.len()].clone())
+        p.i += 1u64
+        let val = wa_y_after_key_value(rest, mut p, indent)
+        members.push(move WaYMember { key: key, key_plain: key_plain, val: val })
     }
     WaYVal.Obj(members)
 }
 
+fn wa_y_parse_seq(mut p: WaYParser, indent: u64) -> WaYVal {
+    let items: Vec<WaYVal> = Vec.new<WaYVal>()
+    loop {
+        wa_yskip(mut p)
+        if p.i >= p.lines.len() { break }
+        let ln = p.lines[p.i]
+        if ln.indent != indent { break }
+        let txt = ln.text
+        let is_dash = wa_starts_at(txt.clone(), 0, "- ") || txt == "-"
+        if !is_dash { break }
+        let rest = if txt == "-" { "".clone() } else { txt[2u64..txt.len()].clone() }
+        let rest_t = std.text.trim(rest.clone())
+        if rest_t.len() == 0u64 {
+            p.i += 1u64
+            items.push(move wa_y_child_or_null(mut p, indent))
+            continue
+        }
+        // anchor on sequence item
+        let (anchor, tail) = wa_y_strip_anchor(rest_t.clone())
+        match anchor.clone() {
+            .Some(name) => {
+                let v = if tail.len() == 0u64 {
+                    p.i += 1u64
+                    wa_y_child_or_null(mut p, indent)
+                } else if wa_y_find_colon_q(tail.clone()) != std.u64.MAX {
+                    p.lines[p.i].indent = indent + 2u64
+                    p.lines[p.i].text = tail.clone()
+                    wa_y_parse_map(mut p, indent + 2u64)
+                } else {
+                    p.i += 1u64
+                    wa_y_inline_value(tail.clone(), mut p, indent)
+                }
+                p.anchors.push(move WaYAnchor { name: name.clone(), val: wa_yclone(v.clone()) })
+                items.push(move v)
+                continue
+            }
+            .None => {}
+        }
+        if wa_y_find_colon_q(rest_t.clone()) != std.u64.MAX {
+            p.lines[p.i].indent = indent + 2u64
+            p.lines[p.i].text = rest_t.clone()
+            items.push(move wa_y_parse_map(mut p, indent + 2u64))
+            continue
+        }
+        // scalar/tagged/block item
+        let v = if wa_y_is_block_header(rest_t.clone()) {
+            p.i += 1u64
+            wa_y_parse_block_scalar(mut p, indent, rest_t.clone())
+        } else {
+            p.i += 1u64
+            wa_y_inline_value(rest_t.clone(), mut p, indent)
+        }
+        items.push(move v)
+    }
+    WaYVal.Arr(items)
+}
+
+fn wa_y_parse_block(mut p: WaYParser, indent: u64) -> WaYVal {
+    wa_yskip(mut p)
+    if p.i >= p.lines.len() { return WaYVal.Null }
+    let ln = p.lines[p.i]
+    if wa_starts_at(ln.text.clone(), 0, "- ") || ln.text == "-" {
+        return wa_y_parse_seq(mut p, ln.indent)
+    }
+    wa_y_parse_map(mut p, indent)
+}
+
 pub fn wa_yaml_parse(text: str) -> Option<WaYVal> {
-    let p = WaYParser { lines: wa_parse_lines(text), i: 0 }
-    if p.lines.len() == 0 { return .Some(WaYVal.Obj(Vec.new<WaYMember>())) }
-    let first_indent = p.lines[0].indent
-    let v = wa_parse_block(mut p, first_indent)
+    let lines = wa_y_parse_lines(text.clone())
+    let p = WaYParser { lines: lines, i: 0u64, anchors: Vec.new<WaYAnchor>() }
+    wa_yskip(mut p)
+    if p.i >= p.lines.len() { return .Some(WaYVal.Obj(Vec.new<WaYMember>())) }
+    let first_indent = p.lines[p.i].indent
+    let v = wa_y_parse_block(mut p, first_indent)
     .Some(v)
 }
+
+// ---- accessors ----
 
 pub fn wa_ym_get(ms: Vec<WaYMember>, key: str) -> Option<WaYVal> {
     let i: u64 = 0
     loop {
         if i >= ms.len() { break }
-        if ms[i].key == key { return .Some(wa_yclone(ms[i].val)) }
+        if ms[i].key == key { return .Some(wa_yclone(ms[i].val.clone())) }
         i += 1
     }
     .None
@@ -341,12 +784,12 @@ pub fn wa_ym_remove(mut ms: Vec<WaYMember>, key: str) -> bool {
     if found == std.u64.MAX { return false }
     let i: u64 = found
     loop {
-        if i + 1 >= ms.len() { break }
-        ms[i].key = ms[i + 1].key.clone()
-        ms[i].val = wa_yclone(ms[i + 1].val)
+        if i + 1u64 >= ms.len() { break }
+        ms[i].key = ms[i + 1u64].key.clone()
+        ms[i].val = wa_yclone(ms[i + 1u64].val.clone())
         i += 1
     }
-    let _ = ms.pop() catch { std.NotFound { .. } => WaYMember { key: "".clone(), val: WaYVal.Null } }
+    let _ = ms.pop() catch { std.NotFound { .. } => WaYMember { key: "".clone(), key_plain: false, val: WaYVal.Null } }
     true
 }
 
@@ -360,7 +803,7 @@ pub fn wa_ym_set(mut ms: Vec<WaYMember>, key: str, move val: WaYVal) -> bool {
         }
         i += 1
     }
-    ms.push(move WaYMember { key: key.clone(), val: val })
+    ms.push(move WaYMember { key: key.clone(), key_plain: false, val: val })
     false
 }
 
@@ -374,7 +817,7 @@ pub fn wa_ym_insert(mut ms: Vec<WaYMember>, key: str, move val: WaYVal) -> bool 
         }
         i += 1
     }
-    ms.push(move WaYMember { key: key.clone(), val: val })
+    ms.push(move WaYMember { key: key.clone(), key_plain: false, val: val })
     false
 }
 
@@ -392,69 +835,184 @@ pub fn wa_yarr_items(move v: WaYVal) -> Vec<WaYVal> {
     }
 }
 
-fn wa_y_scalar_plain_ok(s: str) -> bool {
+// ---- serializer (serde_yaml emitter parity) ----
+
+fn wa_y_num_text(v: WaYVal) -> str {
+    match v {
+        .Num(n) => n.clone(),
+        _ => "0".clone(),
+    }
+}
+
+fn wa_y_str_bytes_need_double(s: str) -> bool {
     let n = s.len()
-    if n == 0 { return false }
-    let f = s.byte(0)
-    if f == 32u8 || f == 9u8 || f == 45u8 || f == 63u8 || f == 58u8 || f == 44u8 || f == 91u8 || f == 93u8 || f == 123u8 || f == 125u8 || f == 35u8 || f == 38u8 || f == 42u8 || f == 33u8 || f == 124u8 || f == 62u8 || f == 39u8 || f == 34u8 || f == 64u8 || f == 96u8 || f == 37u8 { return false }
-    if f == 32u8 { return false }
-    if s == "true" || s == "false" || s == "null" || s == "True" || s == "False" || s == "Null" || s == "TRUE" || s == "FALSE" || s == "NULL" || s == "~" { return false }
-    if wa_is_num_text(s) { return false }
+    let hit = false
     loop (i: u64 = 0) {
         if i >= n { break }
         let b = s.byte(i)
-        if b == 10u8 || b == 13u8 || b == 9u8 { return false }
-        if b == 58u8 && i + 1 < n && s.byte(i + 1) == 32u8 { return false }
-        if b == 35u8 && i > 0 && s.byte(i - 1) == 32u8 { return false }
+        if b < 32u8 || b == 127u8 { hit = true; break }
+        if b == 194u8 && i + 1u64 < n && s.byte(i + 1u64) == 133u8 { hit = true; break }
+        if b == 226u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            if b1 == 128u8 && (b2 == 168u8 || b2 == 169u8) { hit = true; break }
+        }
         continue(i + 1)
     }
+    hit
+}
+
+fn wa_y_is_special_resolved(s: str) -> bool {
+    if s == "true" || s == "True" || s == "TRUE" { return true }
+    if s == "false" || s == "False" || s == "FALSE" { return true }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" { return true }
+    let lower = wa_ascii_lower(s.clone())
+    if lower == ".inf" || lower == "-.inf" || lower == "+.inf" || lower == ".nan" { return true }
+    if wa_y_looks_numeric(s) { return true }
+    false
+}
+
+fn wa_y_looks_numeric(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let mut_i: u64 = 0u64
+    let f = s.byte(0)
+    if f == 43u8 || f == 45u8 { mut_i = 1u64 }
+    if mut_i >= n { return false }
+    let rest = s[mut_i..n].clone()
+    if rest.len() > 2u64 && rest.byte(0) == 48u8 {
+        let b1 = rest.byte(1u64)
+        if b1 == 120u8 || b1 == 88u8 || b1 == 111u8 || b1 == 79u8 || b1 == 98u8 || b1 == 66u8 {
+            return true
+        }
+    }
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    let exps: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits += 1u64 }
+        else if b == 46u8 { dots += 1u64 }
+        else if b == 101u8 || b == 69u8 {
+            if exps > 0u64 { return false }
+            exps += 1u64
+            if i + 1u64 < rest.len() {
+                let nx = rest.byte(i + 1u64)
+                if nx == 43u8 || nx == 45u8 {
+                    i += 1u64
+                    if i + 1u64 >= rest.len() { return false }
+                    if !(rest.byte(i + 1u64) >= 48u8 && rest.byte(i + 1u64) <= 57u8) { return false }
+                } else if !(nx >= 48u8 && nx <= 57u8) { return false }
+            } else { return false }
+        }
+        else { return false }
+        continue(i + 1)
+    }
+    dots <= 1u64 && digits > 0u64
+}
+
+fn wa_y_plain_ok(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let f = s.byte(0)
+    if f == 32u8 || f == 9u8 { return false }
+    if s.byte(n - 1u64) == 32u8 || s.byte(n - 1u64) == 9u8 { return false }
+    // indicator starts
+    if f == 35u8 || f == 38u8 || f == 42u8 || f == 33u8 || f == 124u8 || f == 62u8 || f == 39u8 || f == 34u8 || f == 91u8 || f == 93u8 || f == 123u8 || f == 125u8 || f == 64u8 || f == 96u8 || f == 37u8 || f == 44u8 { return false }
+    if f == 45u8 || f == 63u8 || f == 58u8 {
+        if n == 1u64 { return true }
+        let nx = s.byte(1u64)
+        if nx == 32u8 || nx == 9u8 { return false }
+    }
+    if wa_y_str_bytes_need_double(s.clone()) { return false }
+    if wa_contains(s.clone(), "\n") || wa_contains(s.clone(), "\r") { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 58u8 && i + 1u64 < n && (s.byte(i + 1u64) == 32u8 || s.byte(i + 1u64) == 9u8) { return false }
+        if b == 58u8 && i + 1u64 == n { return false }
+        if b == 35u8 && i > 0u64 && s.byte(i - 1u64) == 32u8 { return false }
+        continue(i + 1)
+    }
+    if wa_y_is_special_resolved(s.clone()) { return false }
     true
+}
+
+fn wa_y_double_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    out.push_byte(34u8)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 0u8 { out.push_str("\\0") }
+        else if b < 32u8 || b == 127u8 {
+            out.push_str("\\x")
+            let hi = wa_hex_upper(b >> 4u8)
+            let lo = wa_hex_upper(b & 15u8)
+            out.push_byte(hi)
+            out.push_byte(lo)
+        }
+        else if b == 194u8 && i + 1u64 < n && s.byte(i + 1u64) == 133u8 {
+            out.push_str("\\N")
+            i += 1u64
+        }
+        else if b == 226u8 && i + 2u64 < n && s.byte(i + 1u64) == 128u8 && (s.byte(i + 2u64) == 168u8 || s.byte(i + 2u64) == 169u8) {
+            out.push_str("\\L")
+            i += 2u64
+        }
+        else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+fn wa_hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+fn wa_y_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39u8)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 39u8 { out.push_str("''") } else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    out.push_byte(39u8)
+    out.to_str() ?? ""
+}
+
+fn wa_y_quote_scalar(s: str) -> str {
+    if wa_y_plain_ok(s.clone()) { return s.clone() }
+    if wa_y_str_bytes_need_double(s.clone()) { return wa_y_double_quote(s) }
+    wa_y_single_quote(s)
+}
+
+fn wa_y_key_str(k: str, plain: bool) -> str {
+    if plain { return k.clone() }
+    wa_y_quote_scalar(k)
 }
 
 fn wa_y_scalar_str(v: WaYVal) -> str {
     match v {
         .Null => "null".clone(),
-        .Bool(b) => { if b { "true".clone() } else { "false".clone() } }
+        .Bool(b) => { if b { "true".clone() } else { "false".clone() } },
         .Num(n) => wa_dup_str(n),
-        .Str(s) => {
-            if wa_y_scalar_plain_ok(s) { wa_dup_str(s) }
-            else {
-                let out = std.bytes.Bytes.new()
-                out.push_byte(34u8)
-                let n = s.len()
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let b = s.byte(i)
-                    if b == 34u8 { out.push_str("\\\"") }
-                    else if b == 92u8 { out.push_str("\\\\") }
-                    else if b == 10u8 { out.push_str("\\n") }
-                    else { out.push_byte(b) }
-                    continue(i + 1)
-                }
-                out.push_byte(34u8)
-                wa_bt(out)
-            }
-        }
+        .Str(s) => wa_y_quote_scalar(s),
         .Obj(_) => "{}".clone(),
         .Arr(_) => "[]".clone(),
-    }
-}
-
-fn wa_y_key_str(k: str) -> str {
-    if wa_y_scalar_plain_ok(k) { k } else {
-        let out = std.bytes.Bytes.new()
-        out.push_byte(34u8)
-        let n = k.len()
-        loop (i: u64 = 0) {
-            if i >= n { break }
-            let b = k.byte(i)
-            if b == 34u8 { out.push_str("\\\"") }
-            else if b == 92u8 { out.push_str("\\\\") }
-            else { out.push_byte(b) }
-            continue(i + 1)
-        }
-        out.push_byte(34u8)
-        wa_bt(out)
     }
 }
 
@@ -465,33 +1023,99 @@ fn wa_y_indent(n: u64) -> str {
         out.push_byte(32u8)
         continue(i + 1)
     }
-    wa_bt(out)
+    out.to_str() ?? ""
 }
 
 fn wa_y_is_container(v: WaYVal) -> bool {
     match v {
-        .Obj(ms) => ms.len() > 0,
-        .Arr(xs) => xs.len() > 0,
+        .Obj(ms) => ms.len() > 0u64,
+        .Arr(xs) => xs.len() > 0u64,
         _ => false,
     }
 }
 
 fn wa_y_empty_container(v: WaYVal) -> bool {
     match v {
-        .Obj(ms) => ms.len() == 0,
-        .Arr(xs) => xs.len() == 0,
+        .Obj(ms) => ms.len() == 0u64,
+        .Arr(xs) => xs.len() == 0u64,
         _ => false,
     }
 }
 
-// Render lines without trailing newline; caller joins with "\n" + final "\n".
+fn wa_y_multiline_str(v: WaYVal) -> Option<str> {
+    let ss = match v.clone() {
+        .Str(s) => s.clone(),
+        _ => return .None,
+    }
+    if wa_contains(ss.clone(), "\n") { return .Some(ss) }
+    .None
+}
+
+// Emit block scalar lines (without header line); returns lines in `out`.
+fn wa_y_block_lines(s: str, indent: u64, mut out: Vec<str>) {
+    let pad = wa_y_indent(indent)
+    // content lines: split after trailing newline handling
+    let lines = s.split("\n")
+    let n = lines.len()
+    // trailing empties represent final newline(s)
+    let mut_end = n
+    // count trailing empty elements
+    let trail: u64 = loop {
+        if mut_end == 0u64 { break 0u64 }
+        if lines[mut_end - 1u64].len() == 0u64 { mut_end -= 1u64; continue }
+        break n - mut_end
+    }
+    let _ = trail
+    loop (i: u64 = 0) {
+        if i >= mut_end { break }
+        let l = lines[i]
+        if l.len() == 0u64 {
+            out.push("".clone())
+        } else {
+            out.push("${pad}${l}".clone())
+        }
+        continue(i + 1)
+    }
+    // trailing newlines: for keep (|+) emit trailing blank lines count = trail - ... handled by caller via header
+    if trail >= 1u64 {
+        let extra = trail - 1u64
+        loop (i: u64 = 0) {
+            if i >= extra { break }
+            out.push("".clone())
+            continue(i + 1)
+        }
+    }
+}
+
+fn wa_y_block_header(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "|-".clone() }
+    let trail: u64 = loop (k: u64 = 0) {
+        if k >= n { break n }
+        if s.byte(n - 1u64 - k) == 10u8 { continue(k + 1) }
+        break k
+    }
+    if trail == 0u64 { "|-".clone() }
+    else if trail == 1u64 { "|".clone() }
+    else { "|+".clone() }
+}
+
 fn wa_y_map_lines(ms: Vec<WaYMember>, indent: u64, mut out: Vec<str>) {
     let pad = wa_y_indent(indent)
     loop (i: u64 = 0) {
         if i >= ms.len() { break }
-        let k = wa_y_key_str(ms[i].key)
-        let v = wa_yclone(ms[i].val)
-        if wa_y_is_container(v) {
+        let k = wa_y_key_str(ms[i].key.clone(), ms[i].key_plain)
+        let v = wa_yclone(ms[i].val.clone())
+        match wa_y_multiline_str(v.clone()) {
+            .Some(text) => {
+                let hdr = wa_y_block_header(text.clone())
+                out.push("${pad}${k}: ${hdr}".clone())
+                wa_y_block_lines(text.clone(), indent + 2u64, mut out)
+                continue(i + 1)
+            }
+            .None => {}
+        }
+        if wa_y_is_container(v.clone()) {
             out.push("${pad}${k}:".clone())
             match v {
                 .Obj(ch) => wa_y_map_lines(ch, indent + 2u64, mut out),
@@ -515,18 +1139,27 @@ fn wa_y_seq_lines(xs: Vec<WaYVal>, indent: u64, mut out: Vec<str>) {
     let pad = wa_y_indent(indent)
     loop (i: u64 = 0) {
         if i >= xs.len() { break }
-        let v = wa_yclone(xs[i])
-        if wa_y_is_container(v) {
+        let v = wa_yclone(xs[i].clone())
+        match wa_y_multiline_str(v.clone()) {
+            .Some(text) => {
+                let hdr = wa_y_block_header(text.clone())
+                out.push("${pad}- ${hdr}".clone())
+                wa_y_block_lines(text.clone(), indent + 2u64, mut out)
+                continue(i + 1)
+            }
+            .None => {}
+        }
+        if wa_y_is_container(v.clone()) {
             match v {
                 .Obj(ms) => {
                     let sub: Vec<str> = Vec.new<str>()
                     wa_y_map_lines(ms, indent + 2u64, mut sub)
-                    // prefix first line "- ", keep remaining lines as-is
-                    if sub.len() > 0 {
+                    if sub.len() > 0u64 {
                         let first = sub[0]
-                        let stripped = if first.len() >= 2 { first[2..first.len()].clone() } else { first }
+                        let cut = indent + 2u64
+                        let stripped = if first.len() >= cut { first[cut..first.len()].clone() } else { first.clone() }
                         out.push("${pad}- ${stripped}".clone())
-                        loop (j: u64 = 1) {
+                        loop (j: u64 = 1u64) {
                             if j >= sub.len() { break }
                             out.push(sub[j].clone())
                             continue(j + 1)
@@ -536,11 +1169,12 @@ fn wa_y_seq_lines(xs: Vec<WaYVal>, indent: u64, mut out: Vec<str>) {
                 .Arr(inner) => {
                     let sub: Vec<str> = Vec.new<str>()
                     wa_y_seq_lines(inner, indent + 2u64, mut sub)
-                    if sub.len() > 0 {
+                    if sub.len() > 0u64 {
                         let first = sub[0]
-                        let stripped = if first.len() >= 2 { first[2..first.len()].clone() } else { first }
+                        let cut = indent + 2u64
+                        let stripped = if first.len() >= cut { first[cut..first.len()].clone() } else { first.clone() }
                         out.push("${pad}- ${stripped}".clone())
-                        loop (j: u64 = 1) {
+                        loop (j: u64 = 1u64) {
                             if j >= sub.len() { break }
                             out.push(sub[j].clone())
                             continue(j + 1)
@@ -566,11 +1200,11 @@ pub fn wa_yaml_serialize(v: WaYVal) -> str {
     let lines: Vec<str> = Vec.new<str>()
     match v {
         .Obj(ms) => {
-            if ms.len() == 0 { return "{}\n" }
+            if ms.len() == 0u64 { return "{}\n" }
             wa_y_map_lines(ms, 0u64, mut lines)
         }
         .Arr(xs) => {
-            if xs.len() == 0 { return "[]\n" }
+            if xs.len() == 0u64 { return "[]\n" }
             wa_y_seq_lines(xs, 0u64, mut lines)
         }
         other => return "${wa_y_scalar_str(other)}\n",
@@ -578,9 +1212,9 @@ pub fn wa_yaml_serialize(v: WaYVal) -> str {
     let out = std.bytes.Bytes.new()
     loop (i: u64 = 0) {
         if i >= lines.len() { break }
-        out.push_str(lines[i])
+        out.push_str(lines[i].clone())
         out.push_byte(10u8)
         continue(i + 1)
     }
-    wa_bt(out)
+    out.to_str() ?? ""
 }

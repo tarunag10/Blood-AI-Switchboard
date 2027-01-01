@@ -23,10 +23,13 @@ ROOT = Path(__file__).resolve().parent
 BLOOD = ROOT.parent / "switchboard"
 SEM_ORACLE = Path("/tmp/wb-oracle/target/debug/wb-oracle")
 XRAY_ORACLE = Path("/tmp/wb-xray-oracle/target/debug/wb-xray-oracle")
+EXACT_ORACLE = Path("/tmp/wb-exact-oracle/target/debug/wb-exact-oracle")
 SEM_ORACLE_SRC = ROOT / "semantic_oracle"
 XRAY_ORACLE_SRC = ROOT / "xray_oracle"
+EXACT_ORACLE_SRC = ROOT / "exact_oracle"
 SEM_ORACLE_TARGET = "/tmp/wb-oracle/target"
 XRAY_ORACLE_TARGET = "/tmp/wb-xray-oracle/target"
+EXACT_ORACLE_TARGET = "/tmp/wb-exact-oracle/target"
 
 passed = 0
 failed = 0
@@ -44,10 +47,15 @@ def ensure_oracles():
                         str(XRAY_ORACLE_SRC / "Cargo.toml")], check=True,
                        env={**os.environ, "CARGO_TARGET_DIR": XRAY_ORACLE_TARGET},
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not EXACT_ORACLE.exists():
+        subprocess.run(["cargo", "build", "--manifest-path",
+                        str(EXACT_ORACLE_SRC / "Cargo.toml")], check=True,
+                       env={**os.environ, "CARGO_TARGET_DIR": EXACT_ORACLE_TARGET},
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True)
+def run(cmd, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
 
 def check(name, actual, expected):
@@ -533,6 +541,313 @@ def build_exact_inspect_case(tmp, name, now, rows, stats, create_stats=True):
     return db_path, json.dumps(out, separators=(",", ":"))
 
 
+# ---------------- DashboardState-shaped fixtures ----------------
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ds_insight(id, severity, title, evidence, category="savings"):
+    return {"id": id, "category": category, "severity": severity,
+            "title": title, "recommendation": "r", "evidence": evidence,
+            "relatedWorkspace": None}
+
+
+def dashboard_state(usage, insights=None, output_reduction=None):
+    return {
+        "appVersion": "1.2.3", "launchExperience": "dashboard",
+        "bootstrapComplete": True, "pythonRuntimeInstalled": False,
+        "lifetimeRequests": 3, "lifetimeEstimatedSavingsUsd": 1.25,
+        "lifetimeEstimatedTokensSaved": 125, "sessionRequests": 1,
+        "sessionEstimatedSavingsUsd": 0.5, "sessionEstimatedTokensSaved": 25,
+        "sessionSavingsPct": 20.0, "outputReduction": output_reduction,
+        "dailySavings": [{"date": "2026-12-31", "estimatedSavingsUsd": 0.5,
+                          "estimatedTokensSaved": 25, "actualCostUsd": 0.01,
+                          "totalTokensSent": 100}],
+        "hourlySavings": [{"hour": "2026-12-31T10:00:00Z",
+                           "estimatedSavingsUsd": 0.5,
+                           "estimatedTokensSaved": 25, "actualCostUsd": 0.01,
+                           "totalTokensSent": 100, "byProvider": []}],
+        "savingsHistoryLoaded": True,
+        "tools": [{"id": "t1", "name": "headroom", "description": "d",
+                   "runtime": "python", "required": True, "enabled": True,
+                   "status": "healthy", "sourceUrl": "https://example.test",
+                   "version": "1.0", "checksum": None}],
+        "clients": [{"id": "codex", "name": "Codex", "installed": True,
+                     "configured": False, "health": "attention",
+                     "notes": []}],
+        "recentUsage": usage,
+        "insights": insights if insights is not None else [],
+        "requiredTermsVersion": 1, "acceptedTermsVersion": 1,
+        "termsUrl": "https://example.test/terms",
+    }
+
+
+def build_dashboard_state_cases():
+    base = datetime.now(timezone.utc).replace(microsecond=0)
+    now = iso(base)
+    usage = [usage_ev(base, "ds1", "codex?token=should-not-leak",
+                      "https://api.openai.com/gpt-4o", 96_000, 8_000, dts=-30)]
+    cases = []
+    ds = dashboard_state(usage, [
+        ds_insight("i1", "info", "Info", "e1"),
+        ds_insight("i2", "warning", "Warn", "e2"),
+    ])
+    ds["now"] = now
+    cases.append(("ds_plain", ds))
+
+    ds2 = dashboard_state([], [ds_insight("i1", "critical", "Crit", "e1")],
+                          output_reduction={
+                              "method": "measured", "reductionPercent": 12.5,
+                              "ciLowPercent": 8.0, "ciHighPercent": 17.0,
+                              "requests": 4})
+    ds2["now"] = now
+    cases.append(("ds_no_usage", ds2))
+
+    ds3 = dashboard_state(usage, [])
+    ds3["attribution"] = [attr_ev(base, "a1", "repo_intelligence", "measured", dts=-20)]
+    ds3["cacheMetrics"] = {"promptTokens": 1, "completionTokens": 2,
+                           "cacheCreationTokens": 3, "cacheReadTokens": 4,
+                           "observedAt": iso(base - timedelta(seconds=30))}
+    ds3["headroomProviderBilled"] = {"sent": 1000, "saved": 250}
+    ds3["contentClass"] = {"toolResultTokens": 7, "historyTokens": 8, "userMessageTokens": 9}
+    ds3["now"] = now
+    cases.append(("ds_with_extensions", ds3))
+
+    ds4 = dashboard_state([
+        usage_ev(base, f"m{i}", "claude", "https://api.anthropic.com/claude-sonnet-4",
+                 i * 100, 50, outcome="bypassed" if i % 2 else "success", dts=-100 + i)
+        for i in range(6)
+    ])
+    ds4["launchExperience"] = "resume"
+    ds4["tools"][0]["status"] = "not_installed"
+    ds4["clients"][0]["health"] = "not_detected"
+    ds4["now"] = now
+    cases.append(("ds_multi_usage", ds4))
+
+    ds5 = dashboard_state(usage)
+    ds5["launchExperience"] = "first_run"
+    ds5["outputReduction"] = None
+    ds5["now"] = now
+    cases.append(("ds_first_run", ds5))
+    return cases
+
+
+def build_xray_live_cases():
+    base = datetime.now(timezone.utc).replace(microsecond=0)
+    now = iso(base)
+    return [
+        ("live_basic", {"now": now, "usage": [
+            usage_ev(base, "u1", "codex", "https://api.openai.com/gpt-4o", 10, 2, dts=-30)]}),
+        ("live_empty", {"now": now}),
+        ("live_bounded", {"now": now, "usage": [
+            usage_ev(base, f"u{i:03d}", "codex", "https://api.openai.com/gpt-4o", i, 1, dts=-500 + i)
+            for i in range(20)]}),
+    ]
+
+
+def build_coalescer_cases():
+    base = datetime.now(timezone.utc).replace(microsecond=0)
+    now = iso(base)
+    first = {"now": now, "usage": [
+        usage_ev(base, "u1", "codex", "https://api.openai.com/gpt-4o", 10, 2, dts=-30)]}
+    same = json.loads(json.dumps(first))
+    changed = {"now": now, "usage": [
+        usage_ev(base, "u1", "codex", "https://api.openai.com/gpt-4o", 11, 2, dts=-30)]}
+    return [("emit", first), ("suppress", same), ("emit_changed", changed)]
+
+
+def build_day_key_cases():
+    return [
+        "2023-11-14T23:30:00Z",
+        "2023-11-15T00:30:00Z",
+        "2024-02-29T12:00:00Z",
+        "2023-01-01T00:00:00Z",
+        "2023-12-31T23:59:59Z",
+        "2026-01-01T00:00:00+05:30",
+    ]
+
+
+# ---------------- semantic quality gate fixtures ----------------
+
+def build_quality_cases():
+    passing = {
+        "measured": True, "sampleCount": 200, "truePositiveHits": 100,
+        "falsePositiveHits": 2, "successfulCachedTasks": 99, "unsafeHits": 0,
+    }
+    rep = sem_rep()
+    return [
+        ("passing_verified", {**passing, "representation": rep}),
+        ("passing_unverified", {**passing, "representation": {**rep, "providerVerified": False}}),
+        ("passing_no_representation", {**passing}),
+        ("passing_null_representation", {**passing, "representation": None}),
+        ("passing_nested_benchmark", {"benchmark": passing, "representation": rep}),
+        ("unmeasured", {**passing, "measured": False, "representation": rep}),
+        ("insufficient_samples_99", {**passing, "sampleCount": 99, "representation": rep}),
+        ("boundary_samples_100", {**passing, "sampleCount": 100, "representation": rep}),
+        ("unsafe_hit", {**passing, "unsafeHits": 1, "representation": rep}),
+        ("precision_boundary", {**passing, "truePositiveHits": 980, "falsePositiveHits": 20,
+                                "successfulCachedTasks": 980, "representation": rep}),
+        ("precision_below", {**passing, "truePositiveHits": 979, "falsePositiveHits": 21,
+                             "successfulCachedTasks": 979, "representation": rep}),
+        ("precision_ok_tasks_below", {**passing, "truePositiveHits": 100,
+                                      "falsePositiveHits": 0, "successfulCachedTasks": 97,
+                                      "representation": rep}),
+        ("no_hits", {**passing, "truePositiveHits": 0, "falsePositiveHits": 0,
+                     "successfulCachedTasks": 0, "representation": rep}),
+        ("only_false_positive", {**passing, "truePositiveHits": 0, "falsePositiveHits": 5,
+                                 "successfulCachedTasks": 0, "representation": rep}),
+        ("empty_representation_encoder", {**passing, "representation": {**rep, "encoderId": " "}}),
+        ("zero_embedding", {**passing, "representation": {**rep, "quantizedEmbedding": [0, 0, 0]}}),
+        ("short_embedding", {**passing, "representation": {**rep, "quantizedEmbedding": [1, 2]}}),
+        ("missing_fields", {"measured": True, "representation": rep}),
+    ]
+
+
+# ---------------- exact cache service scenarios ----------------
+
+def service_request(prompt, ns=None):
+    return {
+        "namespace": ns or {"provider": "local", "model": "m", "account": "a",
+                            "workspace": "w", "policy": "p"},
+        "prompt": prompt,
+    }
+
+
+def service_response(body="world", metadata=None, ttl=3600, no_cache=False, status=200):
+    return {"body": body, "metadata": metadata if metadata is not None else {"tokens": 2},
+            "ttlSeconds": ttl, "noCache": no_cache, "statusCode": status}
+
+
+def normalize_service_result(text):
+    try:
+        root = json.loads(text)
+    except Exception:
+        return text
+
+    def walk(v):
+        if isinstance(v, dict):
+            out = {}
+            for k, val in v.items():
+                if k in ("databasePath", "storagePath"):
+                    out[k] = "<PATH>"
+                elif k == "lastHitAt":
+                    out[k] = "<TS>" if val is not None else None
+                else:
+                    out[k] = walk(val)
+            return out
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+
+    return json.dumps({"results": [walk(x) for x in root.get("results", [])]},
+                      separators=(",", ":"))
+
+
+def build_service_scenarios(tmp, now):
+    name = {"provider": "local", "model": "m", "account": "a",
+            "workspace": "w", "policy": "p"}
+    req = service_request("hello")
+    resp = service_response()
+    full = [
+        {"op": "status"},
+        {"op": "diagnostics"},
+        {"op": "stats"},
+        {"op": "get", "request": req},
+        {"op": "setSemanticV2Enabled", "enabled": True},
+        {"op": "setEnabled", "enabled": True},
+        {"op": "put", "request": req, "response": resp},
+        {"op": "get", "request": req},
+        {"op": "get", "request": service_request("miss")},
+        {"op": "put", "request": service_request("nocache"),
+         "response": service_response(ttl=0)},
+        {"op": "put", "request": service_request("marked"),
+         "response": service_response(no_cache=True)},
+        {"op": "put", "request": service_request("unscoped", {**name, "account": ""}),
+         "response": service_response()},
+        {"op": "status"},
+        {"op": "stats"},
+        {"op": "diagnostics"},
+        {"op": "clearConfirmed", "confirmationPhrase": "wrong"},
+        {"op": "clearWithReceipt"},
+        {"op": "status"},
+        {"op": "setEnabled", "enabled": False},
+        {"op": "status"},
+        {"op": "setEnabled", "enabled": True},
+        {"op": "put", "request": req, "response": resp},
+        {"op": "clearNamespaceConfirmed", "request": {
+            **name, "confirmationPhrase": "clear cache namespace"}},
+        {"op": "status"},
+    ]
+    varied = [
+        {"op": "status"},
+        {"op": "setSemanticV2Enabled", "enabled": False},
+        {"op": "setEnabled", "enabled": True},
+        {"op": "put", "request": service_request("p1", {**name, "request_variant": "v1"}),
+         "response": service_response(body="v1-response", status=201)},
+        {"op": "put", "request": service_request("p1"),
+         "response": service_response(body="base-response")},
+        {"op": "put", "request": service_request("p1", {**name, "workspace": "w2"}),
+         "response": service_response(body="w2-response")},
+        {"op": "get", "request": service_request("p1", {**name, "request_variant": "v1"})},
+        {"op": "get", "request": service_request("p1")},
+        {"op": "get", "request": service_request("p1", {**name, "workspace": "w2"})},
+        {"op": "stats"},
+        {"op": "clearNamespace", "namespace": name},
+        {"op": "stats"},
+        {"op": "status"},
+    ]
+    scenarios = [
+        ("legacy_camel_v2_migrated", '{"version":1,"enabled":true,"semanticV2Enabled":true}', full),
+        ("legacy_snake_v2_migrated", '{"version":1,"enabled":true,"semantic_v2_enabled":true}', full),
+        ("fresh_state", None, full),
+        ("legacy_v2_disabled", '{"version":1,"enabled":false,"semanticV2Enabled":false}', varied),
+        ("enabled_only_state", '{"version":1,"enabled":true}', [
+            {"op": "status"},
+            {"op": "put", "request": req, "response": resp},
+            {"op": "get", "request": req},
+            {"op": "status"},
+        ]),
+        ("malformed_state_defaults_disabled", '{not json', [
+            {"op": "status"},
+            {"op": "put", "request": req, "response": resp},
+            {"op": "get", "request": req},
+            {"op": "status"},
+        ]),
+        ("wrong_shape_state_defaults_disabled", '{"version":"x","enabled":true}', [
+            {"op": "status"},
+            {"op": "get", "request": req},
+            {"op": "status"},
+        ]),
+        ("state_summary_after_enable", None, [
+            {"op": "setEnabled", "enabled": True},
+            {"op": "stateSummary"},
+            {"op": "setSemanticV2Enabled", "enabled": True},
+            {"op": "stateSummary"},
+            {"op": "setEnabled", "enabled": False},
+            {"op": "stateSummary"},
+        ]),
+    ]
+    cases = []
+    for i, (cname, state_content, steps) in enumerate(scenarios):
+        d1 = Path(tmp) / f"svc_oracle_{i}_{cname}"
+        d2 = Path(tmp) / f"svc_blood_{i}_{cname}"
+        d1.mkdir(parents=True, exist_ok=True)
+        d2.mkdir(parents=True, exist_ok=True)
+        for d in (d1, d2):
+            if state_content is not None:
+                (d / "semantic-cache.json").write_text(state_content)
+        scen1 = {"databasePath": str(d1 / "semantic-cache.sqlite3"),
+                 "statePath": str(d1 / "semantic-cache.json"), "now": now, "steps": steps}
+        scen2 = {"databasePath": str(d2 / "semantic-cache.sqlite3"),
+                 "statePath": str(d2 / "semantic-cache.json"), "now": now, "steps": steps}
+        p1 = write_json(tmp, f"svc_oracle_{i}_{cname}.json", scen1)
+        p2 = write_json(tmp, f"svc_blood_{i}_{cname}.json", scen2)
+        cases.append((cname, p1, p2, str(d1 / "semantic-cache.json"),
+                      str(d2 / "semantic-cache.json")))
+    return cases
+
+
 def main():
     ensure_oracles()
     tmp = tempfile.mkdtemp(prefix="wb-diff-")
@@ -600,6 +915,217 @@ def main():
             check(f"exact_inspect_{i}", f"rc {a.returncode} {a.stderr}", "rc 0")
         else:
             check(f"exact_inspect_{i}", a.stdout.strip(), expected)
+
+    # DashboardState-shaped Token X-Ray differential cases.
+    for name, ds in build_dashboard_state_cases():
+        p = write_json(tmp, name + ".json", ds)
+        a = run([str(BLOOD), "--print-token-xray", "--dashboard-state", str(p)])
+        b = run([str(XRAY_ORACLE), str(p), "--dashboard-state"])
+        if a.returncode != 0 or b.returncode != 0:
+            check(name, f"rc {a.returncode}/{b.returncode} {a.stderr} {b.stderr}", "rc 0/0")
+            continue
+        aa = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', a.stdout.strip())
+        bb = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', b.stdout.strip())
+        check(name, aa, bb)
+
+    # DashboardState schema validation errors (Blood CLI rejects malformed state).
+    base_ds = build_dashboard_state_cases()[0][1]
+    bad_cases = [
+        ("missing_app_version", {k: v for k, v in base_ds.items() if k != "appVersion"}, "missing dashboardState.appVersion"),
+        ("bad_launch_experience", {**base_ds, "launchExperience": "bogus"}, "bad dashboardState.launchExperience"),
+        ("bad_usage_timestamp", {**base_ds, "recentUsage": [{**base_ds["recentUsage"][0], "timestamp": "nope"}]}, "bad recentUsage[0].timestamp"),
+        ("bad_usage_outcome", {**base_ds, "recentUsage": [{**base_ds["recentUsage"][0], "outcome": "weird"}]}, "bad recentUsage[0].outcome"),
+        ("bad_insight_category", {**base_ds, "insights": [{**ds_insight("i1", "info", "T", "E"), "category": "other"}]}, "bad insights[0].category"),
+        ("bad_output_reduction", {**base_ds, "outputReduction": {"method": "x"}}, "missing outputReduction.reductionPercent"),
+        ("bad_tool_status", {**base_ds, "tools": [{**base_ds["tools"][0], "status": "exploded"}]}, "bad tools[0].status"),
+        ("missing_terms_url", {k: v for k, v in base_ds.items() if k != "termsUrl"}, "missing dashboardState.termsUrl"),
+    ]
+    for name, ds, needle in bad_cases:
+        p = write_json(tmp, "bad_" + name + ".json", ds)
+        a = run([str(BLOOD), "--print-token-xray", "--dashboard-state", str(p)])
+        ok = a.returncode == 1 and needle in a.stderr and a.stdout.strip() == ""
+        check("ds_validate_" + name, ok, True)
+
+    # Rust-emitted DashboardState fixtures (serde_json serialization from models).
+    for name, root in build_xray_cases()[:6]:
+        p = write_json(tmp, "ds_src_" + name + ".json", root)
+        out_path = Path(tmp) / ("ds_emit_" + name + ".json")
+        r = run([str(XRAY_ORACLE), str(p), "--emit-dashboard-state", str(out_path)])
+        if r.returncode != 0 or not out_path.exists():
+            check("ds_emit_" + name, f"rc {r.returncode} {r.stderr}", "rc 0")
+            continue
+        emitted = json.loads(out_path.read_text())
+        emitted["now"] = root["now"]
+        ep = write_json(tmp, "ds_emitted_" + name + ".json", emitted)
+        a = run([str(BLOOD), "--print-token-xray", "--dashboard-state", str(ep)])
+        b = run([str(XRAY_ORACLE), str(ep), "--dashboard-state"])
+        if a.returncode != 0 or b.returncode != 0:
+            check("ds_emit_" + name, f"rc {a.returncode}/{b.returncode} {a.stderr} {b.stderr}", "rc 0/0")
+            continue
+        aa = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', a.stdout.strip())
+        bb = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', b.stdout.strip())
+        check("ds_emit_" + name, aa, bb)
+
+    # Live projection differential cases.
+    for name, root in build_xray_live_cases():
+        p = write_json(tmp, name + ".json", root)
+        a = run([str(BLOOD), "--xray-live", "--input", str(p), "--revision", "7"])
+        b = run([str(XRAY_ORACLE), str(p), "--live", "7"])
+        if a.returncode != 0 or b.returncode != 0:
+            check(name, f"rc {a.returncode}/{b.returncode} {a.stderr} {b.stderr}", "rc 0/0")
+            continue
+        try:
+            parsed = json.loads(a.stdout)
+            actual_text = json.dumps(parsed["update"], separators=(",", ":"))
+        except Exception as exc:
+            check(name, f"bad output {a.stdout[:200]} {exc}", "json")
+            continue
+        aa = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', actual_text)
+        bb = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', b.stdout.strip())
+        check(name, aa, bb)
+
+    # Coalescer sequence differential: oracle runs one in-process coalescer;
+    # Blood persists coalescer state in a file between invocations.
+    seq = build_coalescer_cases()
+    seq_paths = [str(write_json(tmp, "coal_" + n + ".json", r)) for n, r in seq]
+    oracle_cmd = [str(XRAY_ORACLE), "--coalesce"]
+    for p in seq_paths:
+        oracle_cmd.extend([p, "1"])
+    o = run(oracle_cmd)
+    coal_state = Path(tmp) / "coalescer-state.json"
+    blood_out = []
+    for idx, p in enumerate(seq_paths):
+        cmd = [str(BLOOD), "--xray-live", "--input", p, "--revision", "1",
+               "--state", str(coal_state)]
+        a = run(cmd)
+        if a.returncode != 0:
+            blood_out.append("rc")
+            continue
+        parsed = json.loads(a.stdout)
+        blood_out.append("null" if not parsed.get("emitted")
+                         else json.dumps(parsed["update"], separators=(",", ":")))
+    oracle_lines = o.stdout.strip().splitlines() if o.returncode == 0 else []
+    for i, (name, _) in enumerate(seq):
+        ob = oracle_lines[i] if i < len(oracle_lines) else f"missing rc {o.returncode}"
+        aa = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', blood_out[i]) if blood_out[i] != "null" else "null"
+        bb = re.sub(r'"generatedAt":"[^"]*"', '"generatedAt":"X"', ob) if ob != "null" else "null"
+        check("coalesce_" + name, aa, bb)
+
+    # analytics_normalization local_day_key/is_today parity across timezones.
+    for tz in ["UTC", "America/New_York", "Asia/Kolkata", "Europe/Berlin"]:
+        env = {**os.environ, "TZ": tz}
+        for ts in build_day_key_cases():
+            for day_key in [None, "2023-11-14", "2023-11-15"]:
+                cmd = [str(BLOOD), "--local-day-key", ts]
+                if day_key:
+                    cmd.extend(["--day-key", day_key])
+                a = run(cmd, env=env)
+                ocmd = [str(XRAY_ORACLE), "--day-key", ts]
+                if day_key:
+                    ocmd.append(day_key)
+                b = run(ocmd, env=env)
+                label = f"daykey_{tz}_{ts}_{day_key}"
+                if a.returncode != 0 or b.returncode != 0:
+                    check(label, f"rc {a.returncode}/{b.returncode} {a.stderr} {b.stderr}", "rc 0/0")
+                    continue
+                check(label, a.stdout.strip(), b.stdout.strip())
+
+    # Semantic quality benchmark / promotion gate parity.
+    for name, case in build_quality_cases():
+        p = write_json(tmp, "qg_" + name + ".json", case)
+        a = run([str(BLOOD), "--semantic-quality-gate", str(p)])
+        b = run([str(SEM_ORACLE), "--quality-gate", str(p)])
+        label = "quality_" + name
+        if a.returncode != 0 or b.returncode != 0:
+            check(label, a.returncode != 0 and b.returncode != 0, True)
+            continue
+        try:
+            check(label, json.loads(a.stdout), json.loads(b.stdout))
+        except Exception as exc:
+            check(label, f"bad json {a.stdout[:120]} {b.stdout[:120]} {exc}", "json")
+
+    fixture = Path("/home/tarun/work/Blood-AI-Switchboard/benchmarks/fixtures/semantic-cache-quality-evidence.json")
+    if fixture.exists():
+        raw = json.loads(fixture.read_text())
+        for name, case in [
+            ("repo_fixture_bare", raw),
+            ("repo_fixture_with_rep", {**raw, "representation": sem_rep()}),
+        ]:
+            p = write_json(tmp, name + ".json", case)
+            a = run([str(BLOOD), "--semantic-quality-gate", str(p)])
+            b = run([str(SEM_ORACLE), "--quality-gate", str(p)])
+            if a.returncode != 0 or b.returncode != 0:
+                check(name, a.returncode != 0 and b.returncode != 0, True)
+                continue
+            check(name, json.loads(a.stdout), json.loads(b.stdout))
+
+    # Exact cache service scenarios vs real Rust ExactResponseCacheService.
+    svc_now = int(datetime.now(timezone.utc).timestamp())
+    for cname, p_oracle, p_blood, st_oracle, st_blood in build_service_scenarios(tmp, svc_now):
+        b = run([str(EXACT_ORACLE), str(p_oracle)])
+        a = run([str(BLOOD), "--exact-cache-service", str(p_blood)])
+        label = "service_" + cname
+        if a.returncode != 0 or b.returncode != 0:
+            check(label, f"rc {a.returncode}/{b.returncode} {a.stderr[:200]} {b.stderr[:200]}", "rc 0/0")
+            continue
+        check(label, normalize_service_result(a.stdout), normalize_service_result(b.stdout))
+
+        def state_summary(path):
+            try:
+                st = json.loads(Path(path).read_text())
+            except Exception:
+                return None
+            v2 = st.get("semantic_v2_enabled", st.get("semanticV2Enabled", False))
+            return {"enabled": st.get("enabled"), "semanticV2Enabled": v2}
+
+        check(label + "_state", json.dumps(state_summary(st_blood)),
+              json.dumps(state_summary(st_oracle)))
+
+    # Blood extension: persisted counters survive reopen (Rust counters reset).
+    reopen_dir = Path(tmp) / "svc_reopen_persistence"
+    reopen_dir.mkdir(parents=True, exist_ok=True)
+    reopen_state = str(reopen_dir / "semantic-cache.json")
+    reopen_req = service_request("hello")
+    reopen_resp = service_response()
+    reopen_scen = {
+        "databasePath": str(reopen_dir / "semantic-cache.sqlite3"),
+        "statePath": reopen_state,
+        "now": svc_now,
+        "steps": [
+            {"op": "setEnabled", "enabled": True},
+            {"op": "put", "request": reopen_req, "response": reopen_resp},
+            {"op": "get", "request": reopen_req},
+            {"op": "get", "request": service_request("miss")},
+            {"op": "reopen"},
+            {"op": "status"},
+            {"op": "diagnostics"},
+        ],
+    }
+    rp = write_json(tmp, "svc_reopen_persistence.json", reopen_scen)
+    a = run([str(BLOOD), "--exact-cache-service", str(rp)])
+    if a.returncode != 0:
+        check("service_reopen_persisted_counters", f"rc {a.returncode} {a.stderr}", "rc 0")
+    else:
+        res = json.loads(a.stdout)["results"]
+        st_after = res[5]
+        diag_after = res[6]
+        persisted = (st_after.get("entries") == 1 and st_after.get("hits") == 1
+                     and st_after.get("misses") == 1 and st_after.get("enabled") is True
+                     and diag_after.get("hits") == 1 and diag_after.get("misses") == 1
+                     and diag_after.get("entries") == 1)
+        check("service_reopen_persisted_counters", persisted, True)
+        try:
+            sf = json.loads(Path(reopen_state).read_text())
+        except Exception:
+            sf = {}
+        check("service_state_v2_counters",
+              {"version": sf.get("version"), "enabled": sf.get("enabled"),
+               "semantic_v2_enabled": sf.get("semantic_v2_enabled"),
+               "hits": sf.get("hits"), "misses": sf.get("misses"),
+               "read_failures": sf.get("read_failures"),
+               "write_failures": sf.get("write_failures")},
+              {"version": 2, "enabled": True, "semantic_v2_enabled": False,
+               "hits": 1, "misses": 1, "read_failures": 0, "write_failures": 0})
 
     total = passed + failed
     print(f"cases={total} match={passed} mismatches={failed}")

@@ -354,13 +354,15 @@ parity against the Rust/Node reference implementations:
   `--disable-markitdown`, `--disable-caveman`, `--uninstall-managed-config`,
   full `--doctor-reset`, `--purge-logs`)
 - Blood-native utilities: `bench` (engine benchmark/audit), `selfcheck`
-  (end-to-end engine self-verification) and `tui` (interactive/plain dashboard)
+  (end-to-end engine self-verification), `tui` (interactive/plain dashboard),
+  `dashboard` (DashboardState builder), `mcp-http` (loopback HTTP MCP transport),
+  client apply/configure flows, doctor `/proc` probing and full rollback center
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$(command -v clang)   # Clang 16+ is required for native tests/builds
 cd blood
-blood test          # 394 tests
+blood test          # 543 tests
 blood build         # -> blood/switchboard
 ./switchboard selfcheck && ./switchboard bench --iterations 2
 python3 parity/difftest.py && python3 parity/diff_test.py \

@@ -1,0 +1,378 @@
+namespace switchboard
+// Live Linux process/port probing over an injectable /proc root.
+// Reads /proc/net/tcp(+tcp6) for LISTEN sockets on the Headroom ports
+// (6767, 6771, 6772) and /proc/<pid>/cmdline for Headroom proxy and known
+// coding-client processes. All parsing takes a proc root so tests can use
+// fixture trees without touching the host /proc.
+
+pub struct WdProcProbe {
+    pub proc_root: str,
+    pub listening_ports: Vec<u64>,
+    pub proxy_pids: Vec<u64>,
+    pub headroom_pid: Option<u64>,
+    pub client_processes: Vec<(str, u64)>,
+}
+
+pub struct WdProcPort {
+    pub port: u64,
+    pub local_addr: str,
+    pub inode: u64,
+}
+
+pub fn wd_proc_split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = line.len()
+    let start: u64 = 0
+    let in_tok = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            if in_tok {
+                let item = line[start..i].clone()
+                if item.len() > 0u64 { out.push(item) }
+                in_tok = false
+            }
+        } else {
+            if !in_tok { start = i; in_tok = true }
+        }
+        continue(i + 1)
+    }
+    if in_tok {
+        let item = line[start..n].clone()
+        if item.len() > 0u64 { out.push(item) }
+    }
+    out
+}
+
+pub fn wd_proc_hex_u64(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 || n > 16u64 { return .None }
+    let val: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+            else { return .None }
+        val = val * 16u64 + d
+        continue(i + 1)
+    }
+    .Some(val)
+}
+
+fn wd_proc_local_port(local_hex: str) -> Option<u64> {
+    // IPv4: 0100007F:1A67 ; IPv6: 00000000000000000000000001000000:1A67
+    let parts = local_hex.split(":")
+    if parts.len() < 2u64 { return .None }
+    let port_hex = parts[parts.len() - 1u64].clone()
+    wd_proc_hex_u64(port_hex)
+}
+
+pub fn wd_proc_listening_ports(proc_root: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = Vec.new<u64>()
+    let files: Vec<str> = wd_p("net/tcp".clone(), "net/tcp6".clone())
+    let i: u64 = 0
+    loop {
+        if i >= files.len() { break }
+        let path = wd_joinp(proc_root.clone(), files[i].clone())
+        let raw = wd_read_text(path) ?? "".clone()
+        let lines = raw.lines()
+        let j: u64 = 0
+        loop {
+            if j >= lines.len() { break }
+            let line = lines[j].clone()
+            let trimmed = line.trim()
+            if trimmed.len() > 0u64 && !wd_starts_at(trimmed.clone(), 0, "sl".clone()) {
+                let fields = wd_proc_split_ws(trimmed.clone())
+                if fields.len() >= 4u64 {
+                    let st = fields[3].clone()
+                    if st == "0A" {
+                        match wd_proc_local_port(fields[1].clone()) {
+                            .Some(port) => {
+                                if !out.contains(port) { out.push(port) }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn wd_p(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+pub fn wd_proc_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)? } catch { e => Vec.new<u8>() }
+}
+
+pub fn wd_proc_cmdline_tokens(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let bytes = wd_proc_read_bytes(path)
+    let out: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break }
+        let b = bytes[i]
+        if b == 0u8 {
+            if cur.len() > 0u64 {
+                let s = wd_bt(cur)
+                if s.len() > 0u64 { out.push(s) }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    if cur.len() > 0u64 {
+        let s = wd_bt(cur)
+        if s.len() > 0u64 { out.push(s) }
+    }
+    out
+}
+
+pub fn wd_proc_lower(s: str) -> str {
+    wd_ascii_lower(s)
+}
+
+fn wd_proc_token_contains(tokens: Vec<str>, needle: str) -> bool {
+    let needle_l = wd_proc_lower(needle.clone())
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        if wd_contains(wd_proc_lower(tokens[i].clone()), needle_l.clone()) { return true }
+        i += 1
+    }
+    false
+}
+
+/// A Headroom proxy command line: the headroom binary/python module, or the
+/// switchboard intercept process. Clients whose binary happens to be named
+/// "headroom" are still classified by the remaining argv tokens.
+pub fn wd_proc_is_proxy_cmdline(tokens: Vec<str>) -> bool {
+    if tokens.len() == 0u64 { return false }
+    let argv0 = wd_proc_lower(wd_basename(tokens[0].clone()))
+    let has_headroom = false
+    let has_proxy_arg = false
+    let has_serve_arg = false
+    let is_bridge_app = false
+    let has_proxy_token = false
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        let raw = tokens[i].clone()
+        let t = wd_proc_lower(raw.clone())
+        let base = wd_proc_lower(wd_basename(raw.clone()))
+        if base == "headroom-proxy" || base == "headroom_proxy" || base == "headroom-proxy-server" { has_proxy_token = true }
+        if wd_starts_at(t.clone(), 0, "headroom".clone()) || wd_contains(t.clone(), "headroom-proxy".clone()) { has_headroom = true }
+        if wd_contains(t.clone(), "headroom.proxy".clone()) { has_proxy_token = true; has_headroom = true }
+        if raw == "proxy" || raw == "--proxy" || raw == "proxy-server" { has_proxy_arg = true }
+        if raw == "serve" || raw == "--serve" || raw == "start" || raw == "--start" { has_serve_arg = true }
+        if base == "headroom" && i == 0u64 { has_headroom = true }
+        if base == "mac-ai-switchboard" || base == "ai-switchboard" { is_bridge_app = true }
+        if wd_contains(t.clone(), "proxy_intercept".clone()) { has_proxy_token = true }
+        i += 1
+    }
+    if is_bridge_app && !wd_proc_token_contains(tokens.clone(), "claude".clone()) { return true }
+    if has_proxy_token { return true }
+    if has_headroom && (has_proxy_arg || has_serve_arg) { return true }
+    if has_headroom && (argv0 == "headroom" || wd_contains(argv0.clone(), "headroom".clone())) { return true }
+    false
+}
+
+pub fn wd_proc_client_for_binary(name: str) -> Option<str> {
+    let n = wd_proc_lower(name.clone())
+    if n == "claude" || n == "claude-code" { return .Some("claude_code".clone()) }
+    if n == "codex" || n == "codex-cli" { return .Some("codex".clone()) }
+    if n == "gemini" || n == "gemini-cli" { return .Some("gemini_cli".clone()) }
+    if n == "opencode" || n == "open-code" { return .Some("opencode".clone()) }
+    if n == "cursor" { return .Some("cursor".clone()) }
+    if n == "grok" || n == "xai" { return .Some("grok_cli".clone()) }
+    if n == "aider" { return .Some("aider".clone()) }
+    if n == "continue" { return .Some("continue".clone()) }
+    if n == "goose" { return .Some("goose".clone()) }
+    if n == "qwen" || n == "qwen-code" { return .Some("qwen_code".clone()) }
+    if n == "q" { return .Some("amazon_q".clone()) }
+    if n == "windsurf" { return .Some("windsurf".clone()) }
+    if n == "zed" || n == "zed-ai" { return .Some("zed_ai".clone()) }
+    .None
+}
+
+pub fn wd_proc_client_for_cmdline(tokens: Vec<str>) -> Option<str> {
+    if tokens.len() == 0u64 { return .None }
+    let a0 = wd_basename(tokens[0].clone())
+    match wd_proc_client_for_binary(a0) {
+        .Some(id) => return .Some(id),
+        .None => {}
+    }
+    // Node/Python wrappers: the first non-option token after the interpreter.
+    let i: u64 = 1
+    loop {
+        if i >= tokens.len() { break }
+        let t = tokens[i].clone()
+        if wd_starts_at(t.clone(), 0, "--".clone()) || t == "-m".clone() || t == "-c".clone() { i += 1u64; continue }
+        let base = wd_basename(t.clone())
+        match wd_proc_client_for_binary(base) {
+            .Some(id) => return .Some(id),
+            .None => {}
+        }
+        match wd_path_parent(t.clone()) {
+            .Some(par) => {
+                let pbase = wd_basename(par)
+                match wd_proc_client_for_binary(pbase) {
+                    .Some(id) => return .Some(id),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn wd_proc_is_pid_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        let b = name.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        continue(i + 1)
+    }
+}
+
+pub fn wd_proc_probe(proc_root: str) -> WdProcProbe needs { std.sys.Fs } {
+    let all_ports = wd_proc_listening_ports(proc_root.clone())
+    let listening_ports: Vec<u64> = Vec.new<u64>()
+    let headroom_ports = wd_p("6767".clone(), "6771".clone())
+    let _ = headroom_ports
+    if all_ports.contains(6767u64) { listening_ports.push(6767u64) }
+    if all_ports.contains(6771u64) { listening_ports.push(6771u64) }
+    if all_ports.contains(6772u64) { listening_ports.push(6772u64) }
+
+    let proxy_pids: Vec<u64> = Vec.new<u64>()
+    let client_processes: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let names = wd_list_names(proc_root.clone())
+    let i: u64 = 0
+    loop {
+        if i >= names.len() { break }
+        let name = names[i].clone()
+        if wd_proc_is_pid_name(name.clone()) {
+            let pid = std.num.parse_u64(name.clone()) ?? 0u64
+            let cmd_path = wd_joinp(wd_joinp(proc_root.clone(), name.clone()), "cmdline".clone())
+            if wd_path_exists(cmd_path.clone()) {
+                let tokens = wd_proc_cmdline_tokens(cmd_path)
+                if tokens.len() > 0u64 {
+                    if wd_proc_is_proxy_cmdline(tokens.clone()) {
+                        proxy_pids.push(pid)
+                    } else {
+                        match wd_proc_client_for_cmdline(tokens) {
+                            .Some(cid) => { client_processes.push((cid.clone(), pid)) }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let headroom_pid: Option<u64> = if proxy_pids.len() > 0u64 { .Some(proxy_pids[0]) } else { .None }
+    WdProcProbe {
+        proc_root: proc_root.clone(),
+        listening_ports: listening_ports,
+        proxy_pids: proxy_pids,
+        headroom_pid: headroom_pid,
+        client_processes: client_processes,
+    }
+}
+
+pub fn wd_proc_proxy_reachable(p: WdProcProbe) -> bool {
+    p.listening_ports.len() > 0u64
+}
+
+pub fn wd_proc_preferred_port(p: WdProcProbe) -> u64 {
+    if p.listening_ports.contains(6767u64) { return 6767u64 }
+    if p.listening_ports.contains(6771u64) { return 6771u64 }
+    if p.listening_ports.contains(6772u64) { return 6772u64 }
+    6767u64
+}
+
+pub fn wd_proc_bind_address(p: WdProcProbe) -> str {
+    "127.0.0.1:${wd_proc_preferred_port(p.clone())}"
+}
+
+pub fn wd_proc_detected_client_ids(p: WdProcProbe) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= p.client_processes.len() { break }
+        let cid = p.client_processes[i].0.clone()
+        if !out.contains(cid.clone()) { out.push(cid) }
+        i += 1
+    }
+    out
+}
+
+pub fn wd_proc_pid_for_client(p: WdProcProbe, client_id: str) -> Option<u64> {
+    let i: u64 = 0
+    loop {
+        if i >= p.client_processes.len() { break }
+        if p.client_processes[i].0 == client_id { return .Some(p.client_processes[i].1) }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_proc_running_clients(p: WdProcProbe) -> Vec<str> {
+    wd_proc_detected_client_ids(p)
+}
+
+pub fn wd_proc_probe_json(p: WdProcProbe) -> str {
+    let ports: Vec<WdJVal> = Vec.new<WdJVal>()
+    let i: u64 = 0
+    loop {
+        if i >= p.listening_ports.len() { break }
+        ports.push(WdJVal.Num("${p.listening_ports[i]}".clone()))
+        i += 1
+    }
+    let pids: Vec<WdJVal> = Vec.new<WdJVal>()
+    let j: u64 = 0
+    loop {
+        if j >= p.proxy_pids.len() { break }
+        pids.push(WdJVal.Num("${p.proxy_pids[j]}".clone()))
+        j += 1
+    }
+    let procs: Vec<WdJVal> = Vec.new<WdJVal>()
+    let k: u64 = 0
+    loop {
+        if k >= p.client_processes.len() { break }
+        let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+        wd_jm_push(mut ms, "clientId", WdJVal.Str(p.client_processes[k].0.clone()))
+        wd_jm_push(mut ms, "pid", WdJVal.Num("${p.client_processes[k].1}".clone()))
+        procs.push(WdJVal.Obj(ms))
+        k += 1
+    }
+    let det = wd_proc_detected_client_ids(p.clone())
+    let root: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut root, "procRoot", WdJVal.Str(p.proc_root.clone()))
+    wd_jm_push(mut root, "listeningPorts", WdJVal.Arr(ports))
+    wd_jm_push(mut root, "proxyPids", WdJVal.Arr(pids))
+    wd_jm_push(mut root, "headroomPid", match p.headroom_pid { .Some(x) => WdJVal.Num("${x}".clone()), .None => WdJVal.Null })
+    wd_jm_push(mut root, "clientProcesses", WdJVal.Arr(procs))
+    wd_jm_push(mut root, "detectedClients", wd_jstrs(det))
+    wd_jm_push(mut root, "proxyRunning", WdJVal.Bool(p.proxy_pids.len() > 0u64))
+    wd_jm_push(mut root, "proxyReachable", WdJVal.Bool(wd_proc_proxy_reachable(p.clone())))
+    wd_jm_push(mut root, "proxyBindAddress", WdJVal.Str(wd_proc_bind_address(p)))
+    wd_jpretty(WdJVal.Obj(root))
+}

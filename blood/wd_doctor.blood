@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Doctor subsystem port: pure checks, deterministic report builder, repair plan
 // and repair execution. Mirrors src-tauri/src/doctor.rs and doctor/connector_issues.rs.
 

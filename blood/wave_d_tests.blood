@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Ported Rust unit tests (doctor.rs, connector_issues.rs, client_managed_config.rs,
 // client_sidecar_rollbacks.rs, dedicated_cleanup_rollback.rs, managed_files.rs)
 // plus rollback contract tests.
@@ -865,5 +864,624 @@ test "managed_files_backup_prunes_to_three_and_keeps_content" {
             i += 1
         }
         assert count == 3u64
+    }
+}
+
+
+// ---- wave-d gap-closure tests (proc probe, connectors, repairs, YAML,
+// ---- ponytail migration, keychain file store, platform inventory) ----
+
+fn t_overlay_home(root: str, path_env: str, move patch: std.sys.EnvPatch) -> std.sys.EnvPatch needs { std.sys.Env } {
+    let p = try { patch.set("HOME".clone(), root.clone())? } catch { e => std.sys.EnvPatch.new() }
+    let p2 = try { p.set("XDG_CONFIG_HOME".clone(), wd_joinp(root.clone(), ".config".clone()))? } catch { e => std.sys.EnvPatch.new() }
+    let p3 = try { p2.set("XDG_DATA_HOME".clone(), wd_joinp(root.clone(), ".local/share".clone()))? } catch { e => std.sys.EnvPatch.new() }
+    let p4 = try { p3.set("XDG_CACHE_HOME".clone(), wd_joinp(root.clone(), ".cache".clone()))? } catch { e => std.sys.EnvPatch.new() }
+    let p5 = try { p4.set("PATH".clone(), path_env)? } catch { e => std.sys.EnvPatch.new() }
+    p5
+}
+
+test "proc_listening_ports_parses_tcp_and_tcp6_fixture" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-proc-ports")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let _ = wd_make_dir_all(wd_joinp(root.clone(), "net"))
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1A6F 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1 1 0 0 100 0 0 10 0\n   1: 0100007F:1A73 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 2 1 0 0 100 0 0 10 0\n   2: 0100007F:1A74 00000000:0000 01 00000000:00000000 00:00000000 00000000 1000 0 3 1 0 0 100 0 0 10 0\n"
+        let _ = wd_write_text(wd_joinp(wd_joinp(root.clone(), "net".clone()), "tcp".clone()), tcp)
+        let tcp6 = "  sl  local_address rem_address   st\n   0: 00000000000000000000000001000000:1A74 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 4 1 0 0 100 0 0 10 0\n"
+        let _ = wd_write_text(wd_joinp(wd_joinp(root.clone(), "net".clone()), "tcp6".clone()), tcp6)
+        let ports = wd_proc_listening_ports(root)
+        assert ports.contains(6767u64)
+        assert ports.contains(6771u64)
+        assert ports.contains(6772u64)
+        assert !ports.contains(6768u64)
+    }
+}
+
+test "proc_probe_detects_proxy_and_client_processes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-proc-fixture")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let _ = wd_make_dir_all(wd_joinp(root.clone(), "net"))
+        let _ = wd_write_text(wd_joinp(wd_joinp(root.clone(), "net".clone()), "tcp".clone()), "  sl  local_address rem_address   st\n   0: 0100007F:1A6F 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 1\n")
+        let _ = wd_make_dir_all(wd_joinp(root.clone(), "101"))
+        let _ = wd_make_dir_all(wd_joinp(root.clone(), "202"))
+        let _ = wd_make_dir_all(wd_joinp(root.clone(), "303"))
+        let b1 = std.bytes.Bytes.new()
+        b1.push_str("python3"); b1.push_byte(0u8); b1.push_str("-m"); b1.push_byte(0u8); b1.push_str("headroom.proxy"); b1.push_byte(0u8)
+        let _ = wd_write_text(wd_joinp(wd_joinp(root.clone(), "101".clone()), "cmdline".clone()), wd_bt(b1))
+        let b2 = std.bytes.Bytes.new()
+        b2.push_str("/usr/bin/claude"); b2.push_byte(0u8); b2.push_str("--chat"); b2.push_byte(0u8)
+        let _ = wd_write_text(wd_joinp(wd_joinp(root.clone(), "202".clone()), "cmdline".clone()), wd_bt(b2))
+        let b3 = std.bytes.Bytes.new()
+        b3.push_str("node"); b3.push_byte(0u8); b3.push_str("/usr/lib/node_modules/codex/cli.js"); b3.push_byte(0u8)
+        let _ = wd_write_text(wd_joinp(wd_joinp(root.clone(), "303".clone()), "cmdline".clone()), wd_bt(b3))
+        let p = wd_proc_probe(root)
+        assert p.listening_ports.len() == 1u64
+        assert p.listening_ports[0] == 6767u64
+        assert p.proxy_pids.len() == 1u64
+        assert p.proxy_pids[0] == 101u64
+        assert p.headroom_pid is .Some(101u64)
+        assert wd_proc_proxy_reachable(p.clone())
+        assert wd_proc_bind_address(p.clone()) == "127.0.0.1:6767"
+        let cids = wd_proc_detected_client_ids(p.clone())
+        assert cids.contains("claude_code".clone())
+        assert cids.contains("codex".clone())
+        assert wd_proc_pid_for_client(p.clone(), "codex".clone()) is .Some(303u64)
+    }
+}
+
+test "proc_probe_empty_fixture_defaults_to_unreachable_6767" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-proc-empty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let p = wd_proc_probe(root)
+        assert p.listening_ports.len() == 0u64
+        assert !wd_proc_proxy_reachable(p.clone())
+        assert wd_proc_bind_address(p) == "127.0.0.1:6767"
+    }
+}
+
+test "proc_command_classifier_handles_proxy_client_and_wrappers" {
+    let proxy_tokens: Vec<str> = Vec.new<str>()
+    proxy_tokens.push("/opt/headroom/bin/headroom".clone())
+    proxy_tokens.push("proxy".clone())
+    proxy_tokens.push("--port".clone())
+    assert wd_proc_is_proxy_cmdline(proxy_tokens)
+    let app: Vec<str> = Vec.new<str>()
+    app.push("/usr/bin/mac-ai-switchboard".clone())
+    app.push("--autostart".clone())
+    assert wd_proc_is_proxy_cmdline(app)
+    let client: Vec<str> = Vec.new<str>()
+    client.push("cursor".clone())
+    assert wd_proc_client_for_cmdline(client) is .Some("cursor")
+    let wrapped: Vec<str> = Vec.new<str>()
+    wrapped.push("node".clone())
+    wrapped.push("/opt/opencode/bin/opencode".clone())
+    assert wd_proc_client_for_cmdline(wrapped) is .Some("opencode")
+    assert wd_proc_client_for_binary("qwen-code".clone()) is .Some("qwen_code")
+    assert wd_proc_client_for_binary("unknown-bin".clone()) is .None
+}
+
+test "connector_manifest_metadata_matches_manifest_contract" {
+    let ids = wd_manifest_ids()
+    assert ids.len() == 13u64
+    assert wd_manifest_support_status("cursor".clone()) == "planned"
+    assert wd_manifest_support_status("codex".clone()) == "managed"
+    assert wd_manifest_name("amazon_q".clone()) == "Amazon Q Developer CLI"
+    let sources = wd_manifest_detection_sources("gemini_cli".clone())
+    assert sources.contains("PATH: gemini".clone())
+    assert sources.contains("~/.gemini".clone())
+    let locs = wd_manifest_config_locations("codex".clone())
+    assert locs.contains("~/.codex/config.toml".clone())
+    let forb = wd_manifest_forbidden_reads("cursor".clone())
+    assert forb.contains("state.vscdb".clone())
+    assert wd_manifest_gates("claude_code".clone()).len() == 4u64
+    assert wd_manifest_manual_workflow("codex".clone()).len() == 3u64
+    let steps = wd_manifest_creation_steps()
+    assert steps.len() == 7u64
+    assert steps[0] == "Detect config surface"
+    assert steps[6] == "Clean up in Off mode"
+    let meta = wd_manifest_meta_json("windsurf".clone())
+    assert wd_contains(meta.clone(), "\"id\": \"windsurf\"".clone())
+    assert wd_contains(meta.clone(), "\"supportStatus\": \"managed\"".clone())
+}
+
+test "connector_detect_uses_config_surface_and_sidecar_verification" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-conn-detect")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let d0 = wd_connector_detect("gemini_cli".clone())
+            assert !d0.installed
+            assert d0.evidence.len() == 1u64
+            assert d0.evidence[0] == "Not detected on machine yet."
+            let _ = wd_make_dir_all(wd_joinp(root.clone(), ".gemini".clone()))
+            let d1 = wd_connector_detect("gemini_cli".clone())
+            assert d1.installed
+            assert d1.config_surfaces.len() == 1u64
+            assert wd_contains(wd_join(d1.evidence.clone(), "|".clone()), "Gemini config surface:".clone())
+            assert !wd_connector_matches("gemini_cli".clone())
+            let sidecar = wd_planned_sidecar_routing_path("gemini_cli".clone()) ?? "".clone()
+            let _ = wd_upsert_managed_block(sidecar, "gemini_cli".clone(), wd_rp_sidecar_body("gemini_cli".clone(), "Gemini CLI".clone()))
+            assert wd_connector_matches("gemini_cli".clone())
+        }
+    }
+}
+
+test "yaml_parser_handles_nested_maps_lists_and_anchors" {
+    let text = "name: Test\nversion: 0.0.1\nschema: v1\nmodels:\n  - &base\n    name: AI Switchboard\n    provider: openai\n    model: headroom\n    apiBase: http://127.0.0.1:6767/v1\n    roles: [chat, edit, apply]\n  - *base\nother:\n  nested:\n    deep: true\n"
+    let root = match wd_y_yaml_parse(text.clone()) { .Some(v) => v, .None => { assert false; return } }
+    let models = match wd_yaml_obj_get(root.clone(), "models".clone()) { .Some(v) => wd_y_yarr_items(v), .None => { assert false; return } }
+    assert models.len() == 2u64
+    let second = models[1].clone()
+    assert wd_yaml_scalar_of(second.clone(), "model".clone()) is .Some("headroom")
+    assert wd_yaml_scalar_of(second, "provider".clone()) is .Some("openai")
+    let nested = wd_yaml_obj_get(root.clone(), "other".clone()) ?? WdYVal.Null
+    let n2 = wd_yaml_obj_get(nested, "nested".clone()) ?? WdYVal.Null
+    assert wd_yaml_scalar_of(n2, "deep".clone()) is .Some("true")
+}
+
+test "yaml_continue_aider_and_goose_matchers_use_full_parse" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-yaml-match")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let cont = wd_joinp(root.clone(), "config.yaml".clone())
+        let ct = "models:\n  - name: AI Switchboard\n    provider: openai\n    model: headroom\n    apiBase: http://127.0.0.1:6767/v1\n"
+        let _ = wd_write_text(cont.clone(), ct)
+        assert wd_continue_matches(cont.clone())
+        let bad_cont = wd_joinp(root.clone(), "bad.yaml".clone())
+        let _ = wd_write_text(bad_cont.clone(), "models:\n  - name: AI Switchboard\n    provider: openai\n    model: headroom\n    apiBase: http://127.0.0.1:6768/v1\n")
+        assert !wd_continue_matches(bad_cont)
+        let aider = wd_joinp(root.clone(), ".aider.conf.yml".clone())
+        let _ = wd_write_text(aider.clone(), "# comment\nopenai-api-base: \"http://127.0.0.1:6767/v1\"\nmodel: gpt-4o\n")
+        assert wd_aider_matches(aider.clone())
+        let goose = wd_joinp(root.clone(), "goose.yaml".clone())
+        let gt = "active_provider: openai\nproviders:\n  openai:\n    model: gpt-4o\nOPENAI_BASE_URL: http://127.0.0.1:6767/v1\nOPENAI_BASE_PATH: v1/chat/completions\n"
+        let _ = wd_write_text(goose.clone(), gt)
+        assert wd_goose_matches(goose.clone())
+        let ga = wd_joinp(root.clone(), "goose-a.yaml".clone())
+        let _ = wd_write_text(ga.clone(), "active_provider: anthropic\nANTHROPIC_HOST: http://127.0.0.1:6767\n")
+        assert wd_goose_matches(ga)
+        let gx = wd_joinp(root.clone(), "goose-x.yaml".clone())
+        let _ = wd_write_text(gx.clone(), "active_provider: openrouter\nOPENAI_BASE_URL: http://127.0.0.1:6767/v1\n")
+        assert !wd_goose_matches(gx)
+    }
+}
+
+test "platform_aware_inventory_linux_paths_and_default_macos" {
+    let mac = wd_managed_change_records()
+    let lin = wd_managed_change_records_platform("linux".clone())
+    assert mac.len() == 23u64
+    assert lin.len() == 23u64
+    let m_cursor = match wd_find_record_in(mac.clone(), "cursor-routing".clone()) { .Some(r) => r, .None => { assert false; return } }
+    let l_cursor = match wd_find_record_in(lin.clone(), "cursor-routing".clone()) { .Some(r) => r, .None => { assert false; return } }
+    assert m_cursor.paths[0] == "~/Library/Application Support/Cursor/ai-switchboard-routing.md"
+    assert l_cursor.paths[0] == "~/.config/Cursor/ai-switchboard-routing.md"
+    let l_wind = match wd_find_record_in(lin.clone(), "windsurf-routing".clone()) { .Some(r) => r, .None => { assert false; return } }
+    assert l_wind.paths[0] == "~/.config/Windsurf/User/settings.json"
+    let l_storage = match wd_find_record_in(lin.clone(), "managed-storage".clone()) { .Some(r) => r, .None => { assert false; return } }
+    assert l_storage.paths[0] == "~/.local/share/ai-switchboard"
+    assert l_storage.paths.len() == 4u64
+    let l_app = match wd_find_record_in(lin.clone(), "app-state".clone()) { .Some(r) => r, .None => { assert false; return } }
+    assert l_app.paths.len() == 5u64
+    assert wd_contains(l_app.paths[0].clone(), ".config/autostart/ai-switchboard.desktop".clone())
+    let l_login = match wd_find_record_in(lin.clone(), "login-item".clone()) { .Some(r) => r, .None => { assert false; return } }
+    assert l_login.paths.len() == 2u64
+    let l_plan = wd_build_rollback_plan(l_storage)
+    assert wd_contains(l_plan.target_summary.clone(), "~/.local/share/ai-switchboard".clone())
+    let same = wd_managed_change_records_platform("macos".clone())
+    let s_plan = wd_build_rollback_plan(match wd_find_record_in(same, "managed-storage".clone()) { .Some(r) => r, .None => { assert false; return } })
+    assert wd_contains(s_plan.target_summary.clone(), "~/Library/Application Support/Headroom".clone())
+}
+
+test "keychain_file_store_round_trips_0600_and_sanitizes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-keychain")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert wd_keychain_sanitize("svc/a b".clone()) == "svc_a_b"
+            assert wd_keychain_write("svc/a".clone(), "acct".clone(), "s3cret".clone())
+            let path = wd_keychain_secret_path("svc/a".clone(), "acct".clone())
+            assert wd_contains(path.clone(), "config/secrets-linux/svc_a/acct".clone())
+            assert wd_keychain_read("svc/a".clone(), "acct".clone()) is .Some("s3cret")
+            let stat = std.sys.Fs.stat(path.clone())?
+            assert (stat.mode & 0o777u16) == 0o600u16
+            assert wd_keychain_delete("svc/a".clone(), "acct".clone())
+            assert wd_keychain_read("svc/a".clone(), "acct".clone()) is .None
+            assert wd_keychain_delete("svc/a".clone(), "acct".clone())
+        }
+    }
+}
+
+test "app_state_cleanup_deletes_linux_keychain_file_store_entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-appstate-kc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let p = wd_joinp(wd_joinp(wd_config_home(), "autostart".clone()), "ai-switchboard.desktop".clone())
+            let _ = wd_make_dir_all(wd_path_parent(p.clone()) ?? root.clone())
+            let _ = wd_write_text(p.clone(), "[Desktop Entry]\nExec=/opt/ai-switchboard/ai-switchboard\n".clone())
+            assert wd_keychain_write("com.tarunagarwal.mac-ai-switchboard.account".clone(), "session-token".clone(), "tok".clone())
+            assert wd_keychain_write("com.tarunagarwal.mac-ai-switchboard.device".clone(), "machine-id-digest".clone(), "mid".clone())
+            match wd_dedicated_preview("app-state".clone()) { .Ok(preview) => {
+                assert preview.status == "ready"
+                let res = wd_execute_dedicated("app-state".clone(), "Delete com.tarunagarwal.mac-ai-switchboard app state".clone())
+                assert res is .Ok(_)
+            }, .Err(_) => assert false }
+            assert !wd_path_exists(wd_keychain_secret_path("com.tarunagarwal.mac-ai-switchboard.account".clone(), "session-token".clone()))
+            assert !wd_path_exists(wd_keychain_secret_path("com.tarunagarwal.mac-ai-switchboard.device".clone(), "machine-id-digest".clone()))
+        }
+    }
+}
+
+test "repair_runtime_writes_runtime_state_and_clears_overrides" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-runtime")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_make_dir_all(wd_app_data_dir())
+            let _ = wd_write_text(wd_doctor_state_path(), "{\"runtime\":{\"running\":false,\"proxyReachable\":false,\"autoPaused\":true,\"paused\":true}}\n".clone())
+            assert wd_rp_repair_runtime() is .None
+            let rt = wd_read_json(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "runtime-state.json".clone())) ?? WdJVal.Null
+            assert wd_jget_str(rt.clone(), "status".clone()) is .Some("running")
+            assert wd_jget_bool(rt, "restartRequested".clone()) is .Some(true)
+            let ds = wd_read_json(wd_doctor_state_path()) ?? WdJVal.Null
+            let rto = wd_jget(ds, "runtime".clone()) ?? WdJVal.Null
+            assert wd_jget_bool(rto.clone(), "autoPaused".clone()) is .Some(false)
+            assert wd_jget_bool(rto, "proxyReachable".clone()) is .Some(true)
+        }
+    }
+}
+
+test "repair_codex_setup_writes_shell_block_and_provider_config" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-codex")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wd_write_text(wd_codex_config_path(), "model = \"gpt-4o\"\n".clone())
+            assert wd_rp_apply_codex() is .None
+            let cfg = wd_read_text(wd_codex_config_path()) ?? "".clone()
+            assert wd_contains(cfg.clone(), "model_provider = \"headroom\"".clone())
+            assert wd_contains(cfg.clone(), "[model_providers.headroom]".clone())
+            assert wd_codex_matches(wd_codex_config_path())
+            assert wd_connector_matches("codex".clone())
+            let st = wd_read_json(wd_setup_state_path()) ?? WdJVal.Null
+            assert wd_setup_state_get_str(st, "configuredClients".clone(), "codex_cli".clone()) is .Some(_)
+            // mismatch baseline: unrelated config text not matching markers
+            let _ = wd_write_text(wd_codex_config_path(), "model = \"gpt-4o\"\n".clone())
+            assert !wd_codex_matches(wd_codex_config_path())
+        }
+    }
+}
+
+test "repair_client_setup_applies_opencode_gemini_grok_and_cursor_sidecar" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-clients")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert wd_rp_apply_client_setup("opencode".clone()) is .Ok(_)
+            assert wd_connector_matches("opencode".clone())
+            assert wd_sidecar_matches("opencode".clone())
+            assert wd_rp_apply_client_setup("gemini_cli".clone()) is .Ok(_)
+            assert wd_connector_matches("gemini_cli".clone())
+            assert wd_sidecar_matches("gemini_cli".clone())
+            assert wd_rp_apply_client_setup("grok_cli".clone()) is .Ok(_)
+            assert wd_connector_matches("grok_cli".clone())
+            assert wd_rp_apply_client_setup("cursor".clone()) is .Ok(_)
+            assert wd_sidecar_matches("cursor".clone())
+            assert wd_rp_apply_client_setup("windsurf".clone()) is .Ok(_)
+            assert wd_connector_matches("windsurf".clone())
+            assert wd_rp_apply_client_setup("zed_ai".clone()) is .Ok(_)
+            assert wd_connector_matches("zed_ai".clone())
+        }
+    }
+}
+
+test "repair_client_setup_validates_unknown_uninstalled_and_planned" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-validate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+        cs.push(t_connector("gemini_cli".clone(), "Gemini CLI".clone(), "managed".clone(), false, false, false))
+        cs.push(t_connector("cursor".clone(), "Cursor".clone(), "planned".clone(), true, false, false))
+        match wd_rp_repair_client_setup_in("nope".clone(), cs.clone()) { .Some(e) => assert e == "managed client not found: nope", .None => assert false }
+        match wd_rp_repair_client_setup_in("gemini_cli".clone(), cs.clone()) { .Some(e) => assert e == "Gemini CLI is not installed", .None => assert false }
+        match wd_rp_repair_client_setup_in("cursor".clone(), cs.clone()) { .Some(e) => assert e == "Cursor is not a managed connector", .None => assert false }
+    }
+}
+
+test "repair_client_setups_batch_reports_no_installed_and_summarizes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let cs: Vec<WdConnector> = Vec.new<WdConnector>()
+        cs.push(t_connector("cursor".clone(), "Cursor".clone(), "planned".clone(), true, false, false))
+        match wd_rp_repair_client_setups_in(cs) { .Some(e) => assert e == "no installed supported clients found to repair", .None => assert false }
+    }
+}
+
+test "repair_rtk_runtime_installs_binary_receipt_and_integrations" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-rtk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert wd_rp_repair_rtk_runtime() is .None
+            let bin = wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "bin/rtk".clone())
+            assert wd_path_exists(bin.clone())
+            let receipt = wd_joinp(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()), "rtk.json".clone())
+            assert wd_path_exists(receipt.clone())
+            let rt = wd_read_json(receipt.clone()) ?? WdJVal.Null
+            assert wd_jget_str(rt, "status".clone()) is .Some("healthy")
+            let settings = wd_read_text(wd_claude_settings_path()) ?? "".clone()
+            assert wd_contains(settings.clone(), "headroom-rtk-rewrite.sh".clone())
+            assert wd_path_exists(wd_headroom_rtk_hook_path())
+        }
+    }
+}
+
+test "repair_ponytail_plugin_installs_guidance_and_receipt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-pony")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_write_text(wd_setup_state_path(), "{\"configuredClients\":{\"claude_code\":\"t\",\"codex_cli\":\"t\"},\"rememberedClients\":{},\"managedShellFiles\":{},\"rememberedShellFiles\":{},\"rtkDisabled\":false,\"switchboardMode\":null,\"savingsMode\":null}\n".clone())
+            assert wd_repair_ponytail_plugin() is .None
+            let receipt = wd_ponytail_receipt_path()
+            assert wd_path_exists(receipt.clone())
+            let r = wd_read_json(receipt) ?? WdJVal.Null
+            assert wd_jget_str(r.clone(), "delivery".clone()) is .Some("bundled_guidance")
+            assert wd_jget_bool(r.clone(), "enabled".clone()) is .Some(true)
+            let owned = wd_ponytail_receipt_owned(r)
+            assert owned.len() == 2u64
+            let claude_md = wd_ponytail_client_path("claude-code".clone())
+            let content = wd_read_text(claude_md.clone()) ?? "".clone()
+            assert wd_contains(content.clone(), "# >>> ai-switchboard:ponytail >>>".clone())
+            assert wd_contains(content.clone(), "DietrichGebert/ponytail 4.9.0".clone())
+            let block = wd_ponytail_block_at(claude_md) ?? "".clone()
+            assert block == wd_ponytail_canonical_block()
+            let fp = wd_sha256_fingerprint(block)
+            match wd_ponytail_fp_get(owned, "claude-code".clone()) { .Some(actual) => assert actual == fp, .None => assert false }
+            // idempotent second repair succeeds
+            assert wd_repair_ponytail_plugin() is .None
+        }
+    }
+}
+
+test "repair_ponytail_plugin_preserves_changed_guidance_and_migrates_legacy_receipt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-pony2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_write_text(wd_setup_state_path(), "{\"configuredClients\":{\"claude_code\":\"t\"},\"rememberedClients\":{},\"managedShellFiles\":{},\"rememberedShellFiles\":{},\"rtkDisabled\":false,\"switchboardMode\":null,\"savingsMode\":null}\n".clone())
+            // legacy receipt + plugin entry
+            let _ = wd_make_dir_all(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()))
+            let _ = wd_write_text(wd_ponytail_receipt_path(), "{\"version\":\"latest\",\"enabled\":true,\"ownedHosts\":[\"Claude Code\"]}\n".clone())
+            let plugins = wd_joinp(wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "plugins".clone()), "installed_plugins.json".clone())
+            let _ = wd_make_dir_all(wd_path_parent(plugins.clone()) ?? root.clone())
+            let _ = wd_write_text(plugins.clone(), "{\"plugins\":{\"ponytail@ponytail\":[{\"version\":\"1\"}],\"other\":[{\"version\":\"2\"}]}}\n".clone())
+            assert wd_repair_ponytail_plugin() is .None
+            let r = wd_read_json(wd_ponytail_receipt_path()) ?? WdJVal.Null
+            assert wd_jget_str(r.clone(), "delivery".clone()) is .Some("bundled_guidance")
+            assert wd_jget_strs(r.clone(), "legacyCleanupPending".clone()).len() == 0u64
+            let pj = wd_read_text(plugins) ?? "".clone()
+            assert !wd_contains(pj.clone(), "ponytail@ponytail".clone())
+            assert wd_contains(pj, "\"other\"".clone())
+            // tamper block outside receipt -> preserved and reported
+            let md = wd_ponytail_client_path("claude-code".clone())
+            let content = wd_read_text(md.clone()) ?? "".clone()
+            let tampered = content.replace("The shortest path to done is the right path.", "User edited guidance.")
+            let _ = wd_write_text(md.clone(), tampered)
+            match wd_repair_ponytail_plugin() {
+                .Some(e) => assert wd_contains(e.clone(), "changed outside its ownership receipt for claude-code".clone()),
+                .None => assert false,
+            }
+            // restore original -> repair refreshes and succeeds
+            let _ = wd_write_text(md.clone(), content);
+            assert wd_repair_ponytail_plugin() is .None
+        }
+    }
+}
+
+test "repair_install_repo_memory_mcp_merges_claude_json_and_writes_receipt" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-mcp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let cj = wd_joinp(root.clone(), ".claude.json".clone())
+            let _ = wd_write_text(cj.clone(), "{\"theme\":\"dark\",\"mcpServers\":{\"headroom\":{\"command\":\"headroom\"}}}\n".clone())
+            assert wd_rp_install_repo_memory_mcp() is .None
+            let v = wd_read_json(cj.clone()) ?? WdJVal.Null
+            assert wd_jget_str(v.clone(), "theme".clone()) is .Some("dark")
+            let ms = wd_jget(v.clone(), "mcpServers".clone()) ?? WdJVal.Null
+            assert wd_jget(ms.clone(), "headroom".clone()) is .Some(_)
+            let rm = wd_jget(ms, "repo-memory".clone()) ?? WdJVal.Null
+            let env = wd_jget(rm.clone(), "env".clone()) ?? WdJVal.Null
+            assert wd_jget_str(env, "MAC_AI_SWITCHBOARD_REPO_MEMORY_READ_ONLY".clone()) is .Some("1")
+            let receipt = wd_joinp(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()), "repo-memory.json".clone())
+            let r = wd_read_json(receipt) ?? WdJVal.Null
+            let mcp = wd_jget(r, "mcp".clone()) ?? WdJVal.Null
+            assert wd_jget_bool(mcp.clone(), "configured".clone()) is .Some(true)
+            assert wd_jget_bool(mcp.clone(), "readOnly".clone()) is .Some(true)
+            assert wd_jget_str(mcp.clone(), "transport".clone()) is .Some("stdio")
+            assert wd_contains(wd_jget_str(mcp, "command".clone()) ?? "".clone(), "repo-intelligence.mjs".clone())
+        }
+    }
+}
+
+test "repair_set_caveman_level_writes_receipt_and_guidance_blocks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-cave")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_write_text(wd_setup_state_path(), "{\"configuredClients\":{\"claude_code\":\"t\",\"codex_cli\":\"t\"},\"rememberedClients\":{},\"managedShellFiles\":{},\"rememberedShellFiles\":{},\"rtkDisabled\":false,\"switchboardMode\":null,\"savingsMode\":null}\n".clone())
+            assert wd_rp_set_caveman_level() is .None
+            let receipt = wd_joinp(wd_joinp(wd_joinp(wd_app_data_dir(), "headroom".clone()), "tools".clone()), "caveman.json".clone())
+            let r = wd_read_json(receipt) ?? WdJVal.Null
+            assert wd_jget_str(r, "level".clone()) is .Some("scoped")
+            let claude_md = wd_joinp(wd_joinp(wd_home_dir(), ".claude".clone()), "CLAUDE.md".clone())
+            let codex_md = wd_joinp(wd_codex_home(), "AGENTS.md".clone())
+            assert wd_path_exists(claude_md.clone())
+            assert wd_path_exists(codex_md.clone())
+            assert wd_contains(wd_read_text(claude_md) ?? "".clone(), "ai-switchboard:caveman".clone())
+        }
+    }
+}
+
+test "gemini_native_execute_removes_shell_sidecar_and_state_entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-gemini-exec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let _ = wd_make_dir_all(wd_joinp(wd_app_data_dir(), "config".clone()))
+            let _ = wd_write_text(wd_setup_state_path(), "{\"configuredClients\":{\"gemini_cli\":\"t\"},\"rememberedClients\":{\"gemini_cli\":\"t\"},\"managedShellFiles\":{},\"rememberedShellFiles\":{},\"rtkDisabled\":false,\"switchboardMode\":null,\"savingsMode\":null}\n".clone())
+            let _ = wd_rp_apply_client_setup("gemini_cli".clone())
+            assert wd_gemini_marker_matches()
+            let p = match wd_preview_managed_rollback("gemini-routing".clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
+            assert p.status == "ready"
+            let res = match wd_execute_managed_rollback("gemini-routing".clone(), "".clone(), "Restore ai-switchboard:gemini_cli for Gemini CLI routing".clone()) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert res.restored_from == "Switchboard-owned Gemini shell and sidecar blocks removed."
+            assert !wd_gemini_marker_matches()
+            let st = wd_read_json(wd_setup_state_path()) ?? WdJVal.Null
+            assert wd_setup_state_get_str(st.clone(), "configuredClients".clone(), "gemini_cli".clone()) is .None
+            assert wd_setup_state_get_str(st, "rememberedClients".clone(), "gemini_cli".clone()) is .None
+        }
+    }
+}
+
+test "repair_executable_action_classification_covers_extended_actions" {
+    assert wd_repair_action_is_executable("repair_runtime".clone())
+    assert wd_repair_action_is_executable("repair_codex_setup".clone())
+    assert wd_repair_action_is_executable("repair_client_setups".clone())
+    assert wd_repair_action_is_executable("repair_client_setup:gemini_cli".clone())
+    assert wd_repair_action_is_executable("repair_rtk_runtime".clone())
+    assert wd_repair_action_is_executable("repair_ponytail_plugin".clone())
+    assert wd_repair_action_is_executable("install_repo_memory_mcp".clone())
+    assert wd_repair_action_is_executable("set_caveman_level".clone())
+    assert !wd_repair_action_is_executable("unknown_action".clone())
+}
+
+test "platform_argument_parses_linux_and_defaults_macos" {
+    let linux_args: Vec<str> = Vec.new<str>()
+    linux_args.push("rollback".clone()); linux_args.push("inventory".clone()); linux_args.push("--platform".clone()); linux_args.push("linux".clone())
+    assert wd_platform_arg(linux_args) == "linux"
+    let none_args: Vec<str> = Vec.new<str>()
+    none_args.push("rollback".clone())
+    assert wd_platform_arg(none_args) == "macos"
+}
+
+
+test "doctor_input_with_proc_root_detects_running_client_process" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-doc-proc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let home = wd_joinp(root.clone(), "home".clone())
+        let proc = wd_joinp(root.clone(), "proc".clone())
+        let _ = wd_make_dir_all(wd_joinp(proc.clone(), "net".clone()))
+        let _ = wd_write_text(wd_joinp(wd_joinp(proc.clone(), "net".clone()), "tcp".clone()), "  sl  local_address rem_address   st\n   0: 0100007F:1A6F 00000000:0000 0A 0\n")
+        let _ = wd_make_dir_all(wd_joinp(proc.clone(), "4242".clone()))
+        let b = std.bytes.Bytes.new()
+        b.push_str("/usr/bin/gemini"); b.push_byte(0u8)
+        let _ = wd_write_text(wd_joinp(wd_joinp(proc.clone(), "4242".clone()), "cmdline".clone()), wd_bt(b))
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(home.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            let input = wd_load_doctor_input_with_proc(.Some(proc.clone()))
+            assert input.runtime.proxy_reachable
+            assert input.runtime.running
+            assert input.runtime.proxy_bind_address == "127.0.0.1:6767"
+            let i: u64 = 0
+            let found = false
+            loop {
+                if i >= input.connectors.len() { break }
+                if input.connectors[i].client_id == "gemini_cli" {
+                    assert input.connectors[i].installed
+                    assert input.connectors[i].detection_sources.contains("running process".clone())
+                    assert wd_contains(wd_join(input.connectors[i].detection_evidence.clone(), "|".clone()), "Detected running process at pid 4242.".clone())
+                    found = true
+                }
+                i += 1u64
+            }
+            assert found
+        }
+    }
+}
+
+test "repair_client_setup_continue_goose_aider_and_claude_transforms" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("wd-rep-yamlish")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td).clone()
+        let patch = std.sys.EnvPatch.new()
+        let patch = t_overlay_home(root.clone(), "/nonexistent".clone(), patch)
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert wd_rp_apply_client_setup("aider".clone()) is .Ok(_)
+            assert wd_aider_matches(wd_aider_config_path())
+            let _ = wd_make_dir_all(wd_path_parent(wd_continue_config_path()) ?? "".clone())
+            let _ = wd_write_text(wd_continue_config_path(), "name: Test Continue\nversion: 0.0.1\nschema: v1\nmodels: []\n".clone())
+            assert wd_rp_apply_client_setup("continue".clone()) is .Ok(_)
+            assert wd_connector_matches("continue".clone())
+            let _ = wd_make_dir_all(wd_path_parent(wd_goose_config_path()) ?? "".clone())
+            let _ = wd_write_text(wd_goose_config_path(), "active_provider: openai\nproviders:\n  openai:\n    model: gpt-4o\n".clone())
+            assert wd_rp_apply_client_setup("goose".clone()) is .Ok(_)
+            assert wd_connector_matches("goose".clone())
+            assert wd_rp_apply_client_setup("claude_code".clone()) is .Ok(_)
+            assert wd_connector_matches("claude_code".clone())
+            let cs = wd_read_json(wd_claude_settings_path()) ?? WdJVal.Null
+            let env = wd_jget(cs, "env".clone()) ?? WdJVal.Null
+            assert wd_jget_str(env, "ANTHROPIC_BASE_URL".clone()) is .Some("http://127.0.0.1:6767")
+            // goose unknown provider error contract
+            let _ = wd_write_text(wd_goose_config_path(), "active_provider: openrouter\n".clone())
+            match wd_rp_apply_goose() {
+                .Some(e) => assert wd_contains(e, "provider 'openrouter' is not yet allowlisted".clone()),
+                .None => assert false,
+            }
+        }
     }
 }

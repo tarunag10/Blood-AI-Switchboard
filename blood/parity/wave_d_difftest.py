@@ -394,11 +394,199 @@ def run_rust_parity(tmp):
     check("rust:autostart_path", rb.stdout.rstrip("\n"), ro.stdout.rstrip("\n"))
 
 
+def run_extended_parity(tmp):
+    # ---- connector manifest metadata parity (13 Rust oracle cases) ----
+    manifest = json.loads((REPO / "connectors" / "manifest.json").read_text())
+    for m in manifest:
+        cid = m["id"]
+        ro = run([str(ORACLE_BIN), "connector-meta", cid])
+        rb = run([BLOOD, "doctor-pure", "connector-meta", cid])
+        if ro.returncode != 0 or rb.returncode != 0:
+            check(f"ext:connector_meta:{cid}:rc", (ro.returncode, rb.returncode), (0, 0))
+            continue
+        check(f"ext:connector_meta:{cid}", rb.stdout, ro.stdout, as_json=True)
+
+    # ---- proc probe fixtures (6 cases, deterministic fixture /proc trees) ----
+    fixtures = [
+        ("proxy_only", {
+            "net/tcp": "  sl  local_address rem_address   st\n   0: 0100007F:1A6F 00000000:0000 0A 0\n",
+            "101/cmdline": "python3\0-m\0headroom.proxy\0",
+        }, {
+            "listeningPorts": [6767], "proxyPids": [101], "headroomPid": 101,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": True,
+            "proxyReachable": True, "proxyBindAddress": "127.0.0.1:6767",
+        }),
+        ("fallback_6771", {
+            "net/tcp": "  sl  local_address rem_address   st\n   0: 0100007F:1A73 00000000:0000 0A 0\n",
+            "55/cmdline": "/opt/headroom/bin/headroom\0serve\0",
+        }, {
+            "listeningPorts": [6771], "proxyPids": [55], "headroomPid": 55,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": True,
+            "proxyReachable": True, "proxyBindAddress": "127.0.0.1:6771",
+        }),
+        ("tcp6_6772", {
+            "net/tcp": "  sl  local_address rem_address   st\n",
+            "net/tcp6": "  sl  local_address rem_address   st\n   0: 00000000000000000000000001000000:1A74 00000000000000000000000000000000:0000 0A 0\n",
+            "7/cmdline": "headroom-proxy\0--port\0",
+        }, {
+            "listeningPorts": [6772], "proxyPids": [7], "headroomPid": 7,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": True,
+            "proxyReachable": True, "proxyBindAddress": "127.0.0.1:6772",
+        }),
+        ("clients_only", {
+            "net/tcp": "  sl  local_address rem_address   st\n",
+            "202/cmdline": "/usr/bin/claude\0--chat\0",
+            "303/cmdline": "node\0/usr/lib/node_modules/codex/cli.js\0",
+            "404/cmdline": "gemini\0",
+        }, {
+            "listeningPorts": [], "proxyPids": [], "headroomPid": None,
+            "clientProcesses": [{"clientId": "claude_code", "pid": 202}, {"clientId": "codex", "pid": 303}, {"clientId": "gemini_cli", "pid": 404}],
+            "detectedClients": ["claude_code", "codex", "gemini_cli"], "proxyRunning": False,
+            "proxyReachable": False, "proxyBindAddress": "127.0.0.1:6767",
+        }),
+        ("bridge_app", {
+            "net/tcp": "  sl  local_address rem_address   st\n   0: 0100007F:1A6F 00000000:0000 0A 0\n",
+            "900/cmdline": "/usr/bin/mac-ai-switchboard\0--autostart\0",
+        }, {
+            "listeningPorts": [6767], "proxyPids": [900], "headroomPid": 900,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": True,
+            "proxyReachable": True, "proxyBindAddress": "127.0.0.1:6767",
+        }),
+        ("empty", {"net/tcp": "  sl  local_address rem_address   st\n"}, {
+            "listeningPorts": [], "proxyPids": [], "headroomPid": None,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": False,
+            "proxyReachable": False, "proxyBindAddress": "127.0.0.1:6767",
+        }),
+        ("all_ports", {"net/tcp": "  sl  local_address rem_address   st\n   0: 0100007F:1A73 00000000:0000 0A 0\n   1: 0100007F:1A6F 00000000:0000 0A 0\n   2: 0100007F:1A74 00000000:0000 0A 0\n"}, {
+            "listeningPorts": [6767, 6771, 6772], "proxyPids": [], "headroomPid": None,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": False,
+            "proxyReachable": True, "proxyBindAddress": "127.0.0.1:6767",
+        }),
+        ("non_headroom_port_ignored", {"net/tcp": "  sl  local_address rem_address   st\n   0: 0100007F:1F90 00000000:0000 0A 0\n"}, {
+            "listeningPorts": [], "proxyPids": [], "headroomPid": None,
+            "clientProcesses": [], "detectedClients": [], "proxyRunning": False,
+            "proxyReachable": False, "proxyBindAddress": "127.0.0.1:6767",
+        }),
+    ]
+    for name, files, expected in fixtures:
+        root = Path(tmp) / f"proc-{name}"
+        (root / "net").mkdir(parents=True, exist_ok=True)
+        for rel, content in files.items():
+            fp = root / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(content.encode().replace((chr(92) + "0").encode(), b"\x00"))
+        rb = run([BLOOD, "doctor-pure", "proc-probe", str(root)])
+        if rb.returncode != 0:
+            check(f"ext:proc_probe:{name}:rc", rb.returncode, 0)
+            continue
+        try:
+            got = json.loads(rb.stdout)
+        except Exception as ex:
+            check(f"ext:proc_probe:{name}:json", rb.stdout, str(ex))
+            continue
+        exp = {"procRoot": str(root), **expected}
+        check(f"ext:proc_probe:{name}", json.dumps(got), exp, as_json=True)
+
+    # ---- platform-aware inventory paths in Linux mode (12 cases) ----
+    ts_inv = run_ts_cases_json(tmp)
+    mac_inv = ts_inv.get("inventory_json")
+    if mac_inv is not None:
+        exp_lin = json.loads(json.dumps(mac_inv))
+        linux_paths = {
+            "cursor-routing": ["~/.config/Cursor/ai-switchboard-routing.md"],
+            "goose-provider-routing": ["~/.config/goose/config.yaml"],
+            "windsurf-routing": ["~/.config/Windsurf/User/settings.json"],
+            "managed-storage": ["~/.local/share/ai-switchboard", "~/.local/share/Mac AI Switchboard", "~/.local/share/Headroom", "~/.headroom"],
+            "repo-intelligence": ["~/.local/share/ai-switchboard/config/repo-intelligence-latest.json"],
+            "login-item": ["~/.config/autostart/ai-switchboard.desktop", "~/.config/autostart/AI Switchboard.desktop"],
+            "app-state": ["~/.config/autostart/ai-switchboard.desktop", "~/.config/autostart/AI Switchboard.desktop", "~/.local/share/com.tarunagarwal.mac-ai-switchboard", "~/.cache/com.tarunagarwal.mac-ai-switchboard", "~/.local/share/headroom"],
+        }
+        for rec in (exp_lin if isinstance(exp_lin, list) else exp_lin.get("records", [])):
+            rid = rec.get("recordId") or rec.get("id")
+            if rid in linux_paths:
+                rec["targetSummary"] = ", ".join(linux_paths[rid])
+        rb = run([BLOOD, "rollback", "inventory", "--json", "--platform", "linux"])
+        check("ext:platform_linux:inventory_json", rb.stdout, exp_lin, as_json=True)
+        for rid in ["cursor-routing", "goose-provider-routing", "windsurf-routing", "managed-storage", "repo-intelligence", "login-item", "app-state"]:
+            bp = run([BLOOD, "rollback", "plan", rid, "--json", "--platform", "linux"])
+            if bp.returncode != 0:
+                check(f"ext:platform_linux:plan:{rid}:rc", bp.returncode, 0)
+                continue
+            plan = json.loads(bp.stdout)
+            check(f"ext:platform_linux:plan_paths:{rid}", plan.get("targetSummary"), ", ".join(linux_paths[rid]))
+        bm = run([BLOOD, "rollback", "inventory", "--json"])
+        check("ext:platform_macos:inventory_json", bm.stdout, mac_inv, as_json=True)
+
+    # ---- repair CLI file execution end-to-end (5 cases) ----
+    home = Path(tmp) / "repair-home"
+    (home / ".local" / "share" / "ai-switchboard" / "config").mkdir(parents=True, exist_ok=True)
+    (home / ".local" / "share" / "ai-switchboard" / "config" / "client-setup.json").write_text(
+        json.dumps({"configuredClients": {}, "rememberedClients": {}, "managedShellFiles": {}, "rememberedShellFiles": {}, "rtkDisabled": False, "switchboardMode": "headroom"}))
+    (home / ".gemini").mkdir(parents=True, exist_ok=True)
+    proc = Path(tmp) / "repair-proc"
+    (proc / "net").mkdir(parents=True, exist_ok=True)
+    (proc / "net" / "tcp").write_text("  sl  local_address rem_address   st\n   0: 0100007F:1A6F 00000000:0000 0A 0\n")
+    (proc / "77").mkdir(parents=True, exist_ok=True)
+    (proc / "77" / "cmdline").write_bytes(b"python3\0-m\0headroom.proxy\0")
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+           "XDG_CACHE_HOME": str(home / ".cache"), "PATH": "/nonexistent", "SHELL": "/bin/bash"}
+    bp = run([BLOOD, "doctor", "--dry-run", "--proc-root", str(proc)], env=env)
+    try:
+        plan = json.loads(bp.stdout)
+    except Exception:
+        plan = {}
+    check("ext:repair:dry_run_json", plan.get("dryRun"), True)
+    check("ext:repair:dry_run_plan_has_executable", "repair_runtime" in plan.get("executableActions", []), True)
+    br = run([BLOOD, "doctor", "--repair", "--proc-root", str(proc)], env=env)
+    try:
+        rep = json.loads(br.stdout)
+    except Exception:
+        rep = {}
+    check("ext:repair:runtime_executed", "repair_runtime" in rep.get("executed", []), True)
+    check("ext:repair:gemini_client_setup_executed", "repair_client_setup:gemini_cli" in rep.get("executed", []), True)
+    check("ext:repair:gemini_sidecar_written", (home / ".gemini" / "ai-switchboard-routing.md").exists(), True)
+    check("ext:repair:gemini_shell_block_written", "GOOGLE_GEMINI_BASE_URL" in (home / ".bashrc").read_text() if (home / ".bashrc").exists() else False, True)
+    state_path = home / ".local" / "share" / "ai-switchboard" / "config" / "client-setup.json"
+    try:
+        st = json.loads(state_path.read_text())
+    except Exception:
+        st = {}
+    check("ext:repair:gemini_state_configured", "gemini_cli" in st.get("configuredClients", {}), True)
+    check("ext:repair:dry_run_no_deferred", plan.get("deferredActions"), [])
+    ts_cc = None
+    for item in (mac_inv if isinstance(mac_inv, list) else []):
+        if item.get("recordId") == "claude-code-routing":
+            ts_cc = item.get("targetSummary")
+            break
+    if ts_cc is not None:
+        bp_cc = run([BLOOD, "rollback", "plan", "claude-code-routing", "--json", "--platform", "linux"])
+        try:
+            pcc = json.loads(bp_cc.stdout)
+        except Exception:
+            pcc = {}
+        check("ext:platform_linux:unchanged_plan_paths", pcc.get("targetSummary"), ts_cc)
+    bp_cc_txt = run([BLOOD, "rollback", "plan", "cursor-routing", "--platform", "linux"])
+    check("ext:platform_linux:plan_text_mentions_linux_path", "~/.config/Cursor/ai-switchboard-routing.md" in bp_cc_txt.stdout, True)
+
+
+def run_ts_cases_json(tmp):
+    d = prepare_ts(tmp)
+    out = {}
+    cp = run(["node", str(d / "ts_oracle.ts")], input_text=json.dumps([{"op": "inventory_json"}]))
+    try:
+        parsed = json.loads(cp.stdout)
+        out["inventory_json"] = parsed[0]["ok"]
+    except Exception:
+        out["inventory_json"] = None
+    return out
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="wd-parity-")
     try:
         run_ts_parity(tmp)
         run_rust_parity(tmp)
+        run_extended_parity(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"parity cases={passed + failed} passed={passed} failed={failed}")

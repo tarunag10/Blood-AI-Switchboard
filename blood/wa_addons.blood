@@ -1,0 +1,222 @@
+namespace switchboard
+// Addon enabling flows (client_adapters set_rtk_enabled, client_integrations
+// enable_markitdown_integration / enable_caveman_integration).
+
+pub fn wa_caveman_nudge(level: str) -> str {
+    if level == "aggressive" {
+        return "## Terse output (Switchboard Caveman, aggressive)\nDefault to terse output everywhere. Lead with the answer or result; cut\npreamble, restated questions, and summaries of what you just did. Prefer\nfragments and short synonyms. Still include any legal, safety, or\ndebugging detail the task actually requires -- brevity never overrides\ncorrectness or required disclosure.".clone()
+    }
+    if level == "compact_chinese" {
+        return "## Terse output (Switchboard Caveman, compact Chinese experimental)\nUse compact Chinese only for private internal planning notes, scratch\nhandoffs, and hidden working prompts when that reduces tokens. Keep all\nuser-visible replies, commit messages, PR notes, legal, safety,\ndebugging, and release-readiness content in the user's requested\nlanguage with complete required detail. Never translate code, commands,\nfile paths, identifiers, error text, secrets, citations, or quoted\nsource material. If compact Chinese could make verification ambiguous,\nuse terse English instead.".clone()
+    }
+    "## Terse output (Switchboard Caveman, scoped)\nFor command summaries, PR notes, and handoffs, keep output terse: lead\nwith the result and drop preamble and self-summaries. Do NOT shorten\nlegal, safety, or debugging content -- keep those complete even when the\nsurrounding prose is terse.".clone()
+}
+
+pub fn wa_set_rtk_enabled(enabled: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let state = wa_load_setup_state()
+    state.rtk_disabled = !enabled
+    match wa_write_setup_state(wa_state_clone(state)) {
+        .Some(err) => { return .Some(err) }
+        .None => {}
+    }
+    if enabled {
+        let targets = wa_resolve_default_shell_targets()
+        let res: Result<WaChanges, WaErr> = try {
+            .Ok(wa_ensure_rtk_integrations_for_targets(wa_state_clone(state), wa_default_headroom_rtk_path(), wa_default_headroom_managed_python_path(), targets)?)
+        } catch { e => .Err(e) }
+        match res {
+            .Ok(_) => {}
+            .Err(e) => { return .Some(e.msg) }
+        }
+    } else {
+        let targets = wa_resolve_client_shell_targets_for_cleanup(wa_state_clone(state), "claude_code".clone())
+        let _ = wa_remove_shell_block(targets, "managed_rtk".clone())
+        let cands = wa_claude_settings_candidates()
+        loop (i: u64 = 0) {
+            if i >= cands.len() { break }
+            let _ = wa_strip_headroom_hook_from_settings(cands[i].clone())
+            continue(i + 1)
+        }
+        let hook_path = wa_headroom_rtk_hook_path()
+        if wa_path_exists(hook_path.clone()) {
+            let _ = wa_remove_file(hook_path)
+        }
+        let _ = wa_remove_managed_block(wa_rtk_codex_agents_path(), "rtk".clone())
+    }
+    .None
+}
+
+fn wa_set_markitdown_bash_permission_tracked(shim_path: str, present: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let settings_path = wa_claude_settings_path()
+    let entry = "Bash(${shim_path} *)".clone()
+    let content = if wa_path_exists(settings_path.clone()) {
+        let raw = match wa_read_text(settings_path.clone()) { .Some(r) => r, .None => return .Err("reading ${settings_path}".clone()) }
+        if raw.trim().len() == 0u64 {
+            WaJVal.Obj(Vec.new<WaJMember>())
+        } else {
+            let loaded: Result<WaJVal, WaErr> = try { .Ok(wa_json_obj_load(settings_path.clone(), true)?) } catch { e => .Err(e) }
+            match loaded {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e.msg),
+            }
+        }
+    } else if present {
+        WaJVal.Obj(Vec.new<WaJMember>())
+    } else {
+        return .Ok(false)
+    }
+    if !wa_jis_obj(content.clone()) { return .Err("unable to write Claude permissions settings".clone()) }
+    let root = wa_jobj_members(wa_jclone(content.clone()))
+    let perm_opt = wa_jm_get(root.clone(), "permissions".clone())
+    let perm = match perm_opt {
+        .Some(pv) => {
+            if !wa_jis_obj(pv.clone()) { return .Err("permissions is not an object".clone()) }
+            pv
+        }
+        .None => WaJVal.Obj(Vec.new<WaJMember>()),
+    }
+    let pms = wa_jobj_members(wa_jclone(perm.clone()))
+    let allow_opt = wa_jm_get(pms.clone(), "allow".clone())
+    let allow = match allow_opt {
+        .Some(av) => {
+            if !wa_jis_arr(av.clone()) { return .Err("permissions.allow is not an array".clone()) }
+            wa_jarr(av)
+        }
+        .None => Vec.new<WaJVal>(),
+    }
+    let already = loop (i: u64 = 0) {
+        if i >= allow.len() { break false }
+        match wa_jstr(allow[i].clone()) {
+            .Some(s) => { if s == entry { break true } }
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    if present == already { return .Ok(false) }
+    let next_allow: Vec<WaJVal> = Vec.new<WaJVal>()
+    if present {
+        loop (i: u64 = 0) {
+            if i >= allow.len() { break }
+            next_allow.push(move wa_jclone(allow[i]))
+            continue(i + 1)
+        }
+        next_allow.push(WaJVal.Str(entry.clone()))
+    } else {
+        loop (i: u64 = 0) {
+            if i >= allow.len() { break }
+            let drop = false
+            match wa_jstr(allow[i].clone()) {
+                .Some(s) => { if s == entry { drop = true } }
+                .None => {}
+            }
+            if !drop { next_allow.push(move wa_jclone(allow[i])) }
+            continue(i + 1)
+        }
+    }
+    let _ = wa_jm_set(mut pms, "allow".clone(), WaJVal.Arr(next_allow))
+    let _ = wa_jm_set(mut root, "permissions".clone(), WaJVal.Obj(pms))
+    match wa_path_parent(settings_path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let _ = wa_backup_if_exists(settings_path.clone())
+    if !wa_write_json_pretty(settings_path.clone(), WaJVal.Obj(root)) {
+        return .Err("writing ${settings_path}".clone())
+    }
+    .Ok(true)
+}
+
+pub fn wa_enable_markitdown_integration() -> Result<WaChanges, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let changed: Vec<str> = Vec.new<str>()
+    let backups: Vec<str> = Vec.new<str>()
+    let entry = wa_markitdown_entrypoint_path()
+    let shim = wa_markitdown_shim_path()
+    let python = wa_default_headroom_managed_python_path()
+    let state = wa_load_setup_state()
+    if wa_state_contains(state.configured.clone(), "claude_code".clone()) {
+        let hook_path = wa_headroom_markitdown_hook_path()
+        let hook_body = wa_build_headroom_markitdown_hook(entry.clone(), python.clone())
+        let hr = wa_write_file_if_changed(hook_path.clone(), hook_body)
+        if hr.changed { changed.push(hook_path.clone()) }
+        match hr.backup {
+            .Some(b) => { backups.push(b) }
+            .None => {}
+        }
+        let hook_path2 = wa_headroom_markitdown_hook_path()
+        let settings: Result<WaChanges, WaErr> = try {
+            .Ok(wa_ensure_claude_settings_hook(hook_path2, "Read".clone(), "headroom-markitdown-read.sh".clone())?)
+        } catch { e => .Err(e) }
+        match settings {
+            .Ok(sc) => {
+                wa_append_strs(mut changed, sc.changed)
+                wa_append_strs(mut backups, sc.backups)
+            }
+            .Err(e) => { return .Err(e.msg) }
+        }
+        let claude_md = wa_joinp(wa_joinp(wa_home_dir(), ".claude"), "CLAUDE.md")
+        let r = wa_upsert_managed_block(claude_md.clone(), "markitdown_office".clone(), wa_build_markitdown_office_nudge(shim.clone()))
+        if r.changed { changed.push(claude_md.clone()) }
+        match r.backup {
+            .Some(b) => { backups.push(b) }
+            .None => {}
+        }
+        match wa_set_markitdown_bash_permission_tracked(shim.clone(), true) {
+            .Ok(c) => { if c { changed.push(wa_claude_settings_path()) } }
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    if wa_state_contains(state.configured.clone(), "codex_cli".clone()) {
+        let agents = wa_joinp(wa_codex_home(), "AGENTS.md")
+        let r = wa_upsert_managed_block(agents.clone(), "markitdown".clone(), wa_build_markitdown_codex_nudge(shim.clone()))
+        if r.changed { changed.push(agents.clone()) }
+        match r.backup {
+            .Some(b) => { backups.push(b) }
+            .None => {}
+        }
+    }
+    .Ok(WaChanges { changed: changed, backups: backups })
+}
+
+pub fn wa_enable_caveman_integration(level: str) -> Result<WaChanges, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let changed: Vec<str> = Vec.new<str>()
+    let backups: Vec<str> = Vec.new<str>()
+    let body = wa_caveman_nudge(level)
+    let state = wa_load_setup_state()
+    if wa_state_contains(state.configured.clone(), "claude_code".clone()) {
+        let claude_md = wa_joinp(wa_joinp(wa_home_dir(), ".claude"), "CLAUDE.md")
+        let r = wa_upsert_managed_block(claude_md.clone(), "caveman".clone(), body.clone())
+        if r.changed { changed.push(claude_md.clone()) }
+        match r.backup {
+            .Some(b) => { backups.push(b) }
+            .None => {}
+        }
+    }
+    if wa_state_contains(state.configured.clone(), "codex_cli".clone()) {
+        let agents = wa_joinp(wa_codex_home(), "AGENTS.md")
+        let r = wa_upsert_managed_block(agents.clone(), "caveman".clone(), body.clone())
+        if r.changed { changed.push(agents.clone()) }
+        match r.backup {
+            .Some(b) => { backups.push(b) }
+            .None => {}
+        }
+    }
+    .Ok(WaChanges { changed: changed, backups: backups })
+}
+
+pub fn wa_set_codex_retag_mode(mode: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if mode != "ask" && mode != "enabled" && mode != "disabled" {
+        return .Some("unknown codex thread retagging mode: ${mode}".clone())
+    }
+    let path = wa_codex_retag_settings_path()
+    match wa_path_parent(path.clone()) {
+        .Some(par) => { let _ = wa_make_dir_all(par) }
+        .None => {}
+    }
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    ms.push(move WaJMember { key: "codexThreadRetagging".clone(), val: WaJVal.Str(mode.clone()) })
+    let body = wa_jpretty(WaJVal.Obj(ms))
+    if !wa_write_text(path.clone(), body) {
+        return .Some("writing ${path}".clone())
+    }
+    .None
+}

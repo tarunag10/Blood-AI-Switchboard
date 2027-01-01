@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Doctor CLI input assembly from a target HOME + deterministic repair
 // plan/execution (dry-run/plan first), over the pure checks in wd_doctor.blood.
 
@@ -61,7 +60,7 @@ pub fn wd_setup_state_root() -> WdJVal needs { std.sys.Fs, std.sys.Env } {
     WdJVal.Obj(wd_setup_state_default_members())
 }
 
-pub fn wd_default_runtime() -> WdRuntime needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+pub fn wd_default_runtime_with_proc(proc_root: Option<str>) -> WdRuntime needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let headroom_dir = wd_joinp(wd_app_data_dir(), "headroom".clone())
     let installed = wd_is_dir(headroom_dir.clone())
     let rtk_bin = wd_joinp(wd_joinp(headroom_dir, "bin".clone()), "rtk".clone())
@@ -86,13 +85,19 @@ pub fn wd_default_runtime() -> WdRuntime needs { std.sys.Fs, std.sys.Env, std.os
         let raw = wd_read_text(settings) ?? ""
         if wd_contains(raw, "headroom-rtk-rewrite.sh".clone()) { hook_configured = true }
     }
+    // Live Linux /proc probe: injectable proc root, defaults to /proc.
+    let pr_root = match proc_root { .Some(r) => r, .None => "/proc".clone() }
+    let probe = wd_proc_probe(pr_root)
+    let live_reachable = wd_proc_proxy_reachable(probe.clone())
+    let live_running = live_reachable || probe.headroom_pid is .Some(_)
+    let bind_addr = wd_proc_bind_address(probe)
     WdRuntime {
         installed: installed,
-        running: false,
+        running: live_running,
         paused: false,
         auto_paused: false,
-        proxy_reachable: false,
-        proxy_bind_address: "127.0.0.1:6767".clone(),
+        proxy_reachable: live_reachable,
+        proxy_bind_address: bind_addr,
         proxy_auth_status: "loopback_validated_unauthenticated".clone(),
         kompress_enabled: Option<bool>.None,
         startup_error: Option<str>.None,
@@ -107,21 +112,20 @@ pub fn wd_default_runtime() -> WdRuntime needs { std.sys.Fs, std.sys.Env, std.os
     }
 }
 
+pub fn wd_default_runtime() -> WdRuntime needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    wd_default_runtime_with_proc(Option<str>.None)
+}
+
 pub fn wd_connector_specs() -> Vec<(str, str, str)> {
     let v: Vec<(str, str, str)> = Vec.new<(str, str, str)>()
-    v.push(("claude_code".clone(), "Claude Code".clone(), "managed".clone()))
-    v.push(("codex".clone(), "Codex".clone(), "managed".clone()))
-    v.push(("gemini_cli".clone(), "Gemini CLI".clone(), "managed".clone()))
-    v.push(("opencode".clone(), "OpenCode".clone(), "managed".clone()))
-    v.push(("cursor".clone(), "Cursor".clone(), "planned".clone()))
-    v.push(("grok_cli".clone(), "Grok / xAI CLI".clone(), "managed".clone()))
-    v.push(("aider".clone(), "Aider".clone(), "managed".clone()))
-    v.push(("continue".clone(), "Continue".clone(), "managed".clone()))
-    v.push(("goose".clone(), "Goose".clone(), "managed".clone()))
-    v.push(("qwen_code".clone(), "Qwen Code".clone(), "managed".clone()))
-    v.push(("amazon_q".clone(), "Amazon Q Developer CLI".clone(), "managed".clone()))
-    v.push(("windsurf".clone(), "Windsurf".clone(), "managed".clone()))
-    v.push(("zed_ai".clone(), "Zed AI".clone(), "managed".clone()))
+    let ids = wd_manifest_ids()
+    let i: u64 = 0
+    loop {
+        if i >= ids.len() { break }
+        let id = ids[i].clone()
+        v.push((id.clone(), wd_manifest_name(id.clone()), wd_manifest_support_status(id)))
+        i += 1
+    }
     v
 }
 
@@ -157,20 +161,28 @@ pub fn wd_default_connectors() -> Vec<WdConnector> needs { std.sys.Fs, std.sys.E
             .Some(_) => true,
             .None => false,
         }
-        let installed = wd_client_config_exists(id.clone())
-        let enabled = configured
-        let verified = enabled && installed
-        let sources: Vec<str> = Vec.new<str>()
-        sources.push("detected".clone())
-        let ev: Vec<str> = Vec.new<str>()
-        let locs: Vec<str> = Vec.new<str>()
-        let gates: Vec<str> = Vec.new<str>()
-        let manual: Vec<str> = Vec.new<str>()
+        let remembered = match wd_setup_state_get_str(state.clone(), "rememberedClients".clone(), setup_id.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        let det = wd_connector_detect(id.clone())
+        let installed = det.installed
+        let enabled = configured || remembered
+        let verified = enabled && installed && wd_connector_matches(id.clone())
+        let sources = wd_manifest_detection_sources(id.clone())
+        let ev = det.evidence
+        let locs = wd_manifest_config_locations(id.clone())
+        let gates = wd_manifest_gates(id.clone())
+        let manual = wd_manifest_manual_workflow(id.clone())
         let steps: Vec<str> = Vec.new<str>()
         if support == "planned" && installed {
-            steps.push("Detect config surface".clone())
-            steps.push("Show dry-run diff".clone())
-            steps.push("Create backup".clone())
+            let labels = wd_manifest_creation_steps()
+            let k: u64 = 0
+            loop {
+                if k >= labels.len() { break }
+                steps.push(labels[k].clone())
+                k += 1
+            }
         }
         out.push(WdConnector {
             client_id: id, name: name, support_status: support, installed: installed, enabled: enabled, verified: verified,
@@ -276,9 +288,30 @@ pub fn wd_upstream_from_json(j: WdJVal) -> Option<WdUpstreamIssue> {
     Option<WdUpstreamIssue>.Some(WdUpstreamIssue { id: id, title: wd_jget_str(j, "title".clone()) ?? "Provider upstream override is misconfigured".clone(), body: body })
 }
 
-pub fn wd_load_doctor_input() -> WdDoctorInput needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
-    let rt = wd_default_runtime()
+pub fn wd_load_doctor_input_with_proc(proc_root: Option<str>) -> WdDoctorInput needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let rt = wd_default_runtime_with_proc(proc_root.clone())
     let connectors = wd_default_connectors()
+    // Live client process evidence from /proc (fixture injectable).
+    let pr_root = match proc_root { .Some(r) => r, .None => "/proc".clone() }
+    let probe = wd_proc_probe(pr_root)
+    let live_ids = wd_proc_detected_client_ids(probe.clone())
+    let ci: u64 = 0
+    loop {
+        if ci >= connectors.len() { break }
+        let c = connectors[ci].clone()
+        let pid_opt = wd_proc_pid_for_client(probe.clone(), c.client_id.clone())
+        match pid_opt {
+            .Some(pid) => {
+                if !c.installed { connectors[ci].installed = true }
+                connectors[ci].detection_evidence.push("Detected running process at pid ${pid}.".clone())
+                if !connectors[ci].detection_sources.contains("running process".clone()) {
+                    connectors[ci].detection_sources.push("running process".clone())
+                }
+            }
+            .None => {}
+        }
+        ci += 1
+    }
     let tools = wd_default_tools()
     let input = WdDoctorInput {
         runtime: rt.clone(),
@@ -372,6 +405,10 @@ pub fn wd_load_doctor_input() -> WdDoctorInput needs { std.sys.Fs, std.sys.Env, 
     input
 }
 
+pub fn wd_load_doctor_input() -> WdDoctorInput needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    wd_load_doctor_input_with_proc(Option<str>.None)
+}
+
 // ---- repair plan / execution ----
 
 pub fn wd_repair_plan(report: WdReport) -> Vec<str> {
@@ -394,6 +431,14 @@ pub fn wd_repair_action_is_executable(action: str) -> bool {
     if action == "enable_semantic_cache" { return true }
     if action == "repair_rtk_integrations" { return true }
     if action == "repair_caveman_guidance" { return true }
+    if action == "repair_runtime" { return true }
+    if action == "repair_codex_setup" { return true }
+    if action == "repair_client_setups" { return true }
+    if wd_starts_with(action.clone(), "repair_client_setup:".clone()) { return true }
+    if action == "repair_rtk_runtime" { return true }
+    if action == "repair_ponytail_plugin" { return true }
+    if action == "install_repo_memory_mcp" { return true }
+    if action == "set_caveman_level" { return true }
     false
 }
 
@@ -588,13 +633,17 @@ pub fn wd_repair_caveman_guidance() -> Option<str> needs { std.sys.Env, std.sys.
     Option<str>.None
 }
 
-pub fn wd_execute_repair_action(action: str, input: WdDoctorInput) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+pub fn wd_execute_repair_action_base(action: str, desired_mode: Option<WdMode>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if action == "clear_repo_intelligence_index" { return wd_repair_clear_repo_index() }
     if action == "reset_codex_bypass" { return wd_repair_reset_codex_bypass() }
-    if action == "enable_semantic_cache" { return wd_repair_enable_semantic_cache(input.desired_mode) }
+    if action == "enable_semantic_cache" { return wd_repair_enable_semantic_cache(desired_mode) }
     if action == "repair_rtk_integrations" { return wd_repair_rtk_integrations() }
     if action == "repair_caveman_guidance" { return wd_repair_caveman_guidance() }
     Option<str>.None
+}
+
+pub fn wd_execute_repair_action(action: str, input: WdDoctorInput) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wd_repair_action_execute_ext(action, input)
 }
 
 pub fn wd_repair_result_json(executed: Vec<str>, failures: Vec<str>, deferred: Vec<str>) -> str {

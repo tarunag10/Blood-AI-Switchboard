@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Rollback backend port: native preview/execute, sidecar rollbacks, dedicated
 // cleanup rollbacks, and native undo-all. Mirrors client_managed_config.rs,
 // client_sidecar_rollbacks.rs and dedicated_cleanup_rollback.rs.
@@ -290,43 +289,33 @@ pub fn wd_sidecar_matches(client_id: str) -> bool needs { std.sys.Fs, std.sys.En
     wd_contains(content.clone(), purpose) && wd_contains(content.clone(), "http://127.0.0.1:6767/v1") && wd_sidecar_marker_present(content, client_id)
 }
 
-pub fn wd_yaml_scalar(content: str, key: str) -> Option<str> {
-    let lines = content.lines()
-    let i: u64 = 0
-    loop {
-        if i >= lines.len() { break }
-        let line = lines[i].trim()
-        match wd_find_opt(line.clone(), ":") {
-            .Some(idx) => {
-                let k = line[0..idx].trim()
-                if k == key {
-                    let v = line[idx + 1u64..line.len()].trim()
-                    return .Some(wd_strip_quotes(v.clone()))
-                }
-            }
-            .None => {}
-        }
-        i += 1
+pub fn wd_yaml_load(path: str) -> Option<WdYVal> needs { std.sys.Fs } {
+    match wd_read_text(path) {
+        .Some(raw) => wd_y_yaml_parse(raw),
+        .None => .None,
     }
-    .None
 }
 
-pub fn wd_strip_quotes(s: str) -> str {
-    let n = s.len()
-    if n >= 2u64 {
-        let f = s.byte(0)
-        let l = s.byte(n - 1u64)
-        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
-            return s[1..n - 1u64].clone()
-        }
+pub fn wd_yaml_obj_get(root: WdYVal, key: str) -> Option<WdYVal> {
+    match root {
+        .Obj(ms) => wd_y_ym_get(ms, key),
+        _ => .None,
     }
-    s.clone()
+}
+
+pub fn wd_yaml_scalar_of(root: WdYVal, key: str) -> Option<str> {
+    match wd_yaml_obj_get(root, key) {
+        .Some(.Str(s)) => .Some(s),
+        .Some(.Num(n)) => .Some(n),
+        .Some(.Bool(b)) => { if b { .Some("true".clone()) } else { .Some("false".clone()) } }
+        _ => .None,
+    }
 }
 
 pub fn wd_aider_matches(path: str) -> bool needs { std.sys.Fs } {
     if !wd_path_exists(path.clone()) { return false }
-    let content = wd_read_text(path) ?? ""
-    match wd_yaml_scalar(content, "openai-api-base".clone()) {
+    let root = match wd_yaml_load(path) { .Some(v) => v, .None => return false }
+    match wd_yaml_scalar_of(root, "openai-api-base".clone()) {
         .Some(v) => v == "http://127.0.0.1:6767/v1",
         .None => false,
     }
@@ -334,22 +323,35 @@ pub fn wd_aider_matches(path: str) -> bool needs { std.sys.Fs } {
 
 pub fn wd_continue_matches(path: str) -> bool needs { std.sys.Fs } {
     if !wd_path_exists(path.clone()) { return false }
-    let content = wd_read_text(path) ?? ""
-    // Requires the managed model entry fields (approximate structural check).
-    wd_yaml_scalar(content.clone(), "name".clone()) == .Some("AI Switchboard".clone())
-        && wd_yaml_scalar(content.clone(), "model".clone()) == .Some("headroom".clone())
-        && wd_yaml_scalar(content.clone(), "apiBase".clone()) == .Some("http://127.0.0.1:6767/v1".clone())
+    let root = match wd_yaml_load(path) { .Some(v) => v, .None => return false }
+    let models = match wd_yaml_obj_get(root, "models".clone()) {
+        .Some(v) => wd_y_yarr_items(v),
+        .None => return false,
+    }
+    let i: u64 = 0
+    loop {
+        if i >= models.len() { break }
+        let entry = models[i].clone()
+        if wd_yaml_scalar_of(entry.clone(), "name".clone()) == .Some("AI Switchboard".clone())
+            && wd_yaml_scalar_of(entry.clone(), "provider".clone()) == .Some("openai".clone())
+            && wd_yaml_scalar_of(entry.clone(), "model".clone()) == .Some("headroom".clone())
+            && wd_yaml_scalar_of(entry, "apiBase".clone()) == .Some("http://127.0.0.1:6767/v1".clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 pub fn wd_goose_matches(path: str) -> bool needs { std.sys.Fs } {
     if !wd_path_exists(path.clone()) { return false }
-    let content = wd_read_text(path) ?? ""
-    let provider = match wd_yaml_scalar(content.clone(), "active_provider".clone()) { .Some(p) => p, .None => return false }
+    let root = match wd_yaml_load(path) { .Some(v) => v, .None => return false }
+    let provider = match wd_yaml_scalar_of(root.clone(), "active_provider".clone()) { .Some(p) => p, .None => return false }
     if provider == "openai" {
-        wd_yaml_scalar(content.clone(), "OPENAI_BASE_URL".clone()) == .Some("http://127.0.0.1:6767/v1".clone())
-            && wd_yaml_scalar(content.clone(), "OPENAI_BASE_PATH".clone()) == .Some("v1/chat/completions".clone())
+        wd_yaml_scalar_of(root.clone(), "OPENAI_BASE_URL".clone()) == .Some("http://127.0.0.1:6767/v1".clone())
+            && wd_yaml_scalar_of(root, "OPENAI_BASE_PATH".clone()) == .Some("v1/chat/completions".clone())
     } else if provider == "anthropic" {
-        wd_yaml_scalar(content, "ANTHROPIC_HOST".clone()) == .Some("http://127.0.0.1:6767".clone())
+        wd_yaml_scalar_of(root, "ANTHROPIC_HOST".clone()) == .Some("http://127.0.0.1:6767".clone())
     } else {
         false
     }
@@ -588,6 +590,7 @@ pub fn wd_execute_native(record_id: str, backup_path: str, confirmation: str) ->
     }
     // Gemini cleanup path
     let _ = wd_disable_gemini_setup()
+    if wd_gemini_marker_matches() { return .Err("Managed Gemini marker is still present after cleanup.".clone()) }
     if wd_path_exists(t.target_path.clone()) { let _ = wd_read_text(t.target_path.clone()) }
     let v2: Vec<str> = Vec.new<str>()
     v2.push("Exact confirmation phrase matched.".clone())
@@ -741,6 +744,30 @@ pub fn wd_state_set_rtk_disabled(disabled: bool) needs { std.sys.Fs, std.sys.Env
     let _ = wd_write_text(path, out)
 }
 
+pub fn wd_state_shell_paths(client_id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let state = wd_setup_state_root()
+    let sid = wd_normalized_setup_id(client_id)
+    match wd_jget(state, "managedShellFiles".clone()) {
+        .Some(m) => {
+            match wd_jget(m, sid) {
+                .Some(v) => {
+                    let arr = wd_jarr(v)
+                    let i: u64 = 0
+                    loop {
+                        if i >= arr.len() { break }
+                        match wd_jstr(arr[i].clone()) { .Some(s) => out.push(s), .None => {} }
+                        i += 1
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
 pub fn wd_disable_gemini_setup() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let shells = wd_all_shell_names()
     let home = wd_home_dir()
@@ -750,6 +777,13 @@ pub fn wd_disable_gemini_setup() -> bool needs { std.sys.Fs, std.sys.Env, std.sy
         let p = wd_joinp(home.clone(), shells[i].clone())
         let _ = wd_remove_managed_block(p, "gemini_cli".clone())
         i += 1
+    }
+    let recorded = wd_state_shell_paths("gemini_cli".clone())
+    let r: u64 = 0
+    loop {
+        if r >= recorded.len() { break }
+        let _ = wd_remove_managed_block(recorded[r].clone(), "gemini_cli".clone())
+        r += 1
     }
     match wd_planned_sidecar_routing_path("gemini_cli".clone()) {
         .Some(sp) => { let _ = wd_remove_managed_block(sp, "gemini_cli".clone()) }
@@ -1030,6 +1064,8 @@ pub fn wd_execute_dedicated(record_id: str, confirmation: str) -> Result<WdRollb
             i += 1
         }
         if wd_any_exists(paths.clone()) { return .Err("A managed app-state path is still present after cleanup.".clone()) }
+        let kc_removed = wd_keychain_delete_known()
+        let _ = kc_removed
         let rj = wd_join(removed, ", ")
         let restored = if rj.len() == 0u64 { "No managed app-state file was present.".clone() } else { "Removed managed app-state paths: ${rj}" }
         let v: Vec<str> = Vec.new<str>()

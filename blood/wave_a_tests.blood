@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Ported Rust unit-test cases for markers, hooks, settings, provider cleanup.
 
 fn t_write(path: str, data: str) -> bool needs { std.sys.Fs } {

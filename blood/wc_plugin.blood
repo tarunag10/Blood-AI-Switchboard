@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Port of src-tauri/src/plugin_promotion_gate.rs: fail-closed promotion gate
 // for six extension categories sharing evidence metadata but distinct contracts.
 

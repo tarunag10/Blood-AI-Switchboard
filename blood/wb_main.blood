@@ -1,5 +1,4 @@
 namespace switchboard
-
 // CLI entry for wave-b analytics/cache engines.
 // Commands:
 //   --print-token-xray [--input PATH]
@@ -188,6 +187,284 @@ fn wb_parse_cache_ev(v: WbJ) -> Result<WbCacheEvidence, str> {
     })
 }
 
+fn wb_parse_dashboard_state(root: WbJ, default_now: WbTs) -> Result<WbXrayInput, str> {
+    match wb_validate_dashboard_state(root.clone()) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    let fields: Vec<WbJField> = Vec.new<WbJField>()
+    fields.push(wb_fld("usage", wb_field_of(root.clone(), "recentUsage") ?? WbJ.Null))
+    fields.push(wb_fld("insights", wb_field_of(root.clone(), "insights") ?? WbJ.Null))
+    let ext_keys: Vec<str> = Vec.new<str>()
+    ext_keys.push("attribution".clone())
+    ext_keys.push("cacheMetrics".clone())
+    ext_keys.push("headroomProviderBilled".clone())
+    ext_keys.push("contentClass".clone())
+    ext_keys.push("now".clone())
+    loop (i: u64 = 0) {
+        if i >= ext_keys.len() { break }
+        match wb_field_of(root.clone(), ext_keys[i]) {
+            .Some(x) => fields.push(wb_fld(ext_keys[i], x))
+            .None => ()
+        }
+        continue(i + 1)
+    }
+    wb_parse_xray_input(wb_jobj(fields), default_now)
+}
+
+fn wb_ds_check_str(v: WbJ, key: str, label: str) -> Result<(), str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_str(x) {
+            .Some(_) => .Ok(())
+            .None => .Err("bad ${label}.${key}".clone())
+        }
+        .None => .Err("missing ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_bool(v: WbJ, key: str, label: str) -> Result<(), str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_bool(x) {
+            .Some(_) => .Ok(())
+            .None => .Err("bad ${label}.${key}".clone())
+        }
+        .None => .Err("missing ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_u64(v: WbJ, key: str, label: str) -> Result<(), str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_u64(x) {
+            .Some(_) => .Ok(())
+            .None => .Err("bad ${label}.${key}".clone())
+        }
+        .None => .Err("missing ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_num(v: WbJ, key: str, label: str) -> Result<(), str> {
+    match wb_field_of(v, key) {
+        .Some(.Num(_)) => .Ok(())
+        .Some(_) => .Err("bad ${label}.${key}".clone())
+        .None => .Err("missing ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_ts(v: WbJ, key: str, label: str) -> Result<(), str> {
+    let txt = match wb_field_of(v, key) {
+        .Some(x) => match wb_as_str(x) {
+            .Some(s) => "${s}"
+            .None => return .Err("bad ${label}.${key}".clone())
+        }
+        .None => return .Err("missing ${label}.${key}".clone())
+    }
+    match wb_parse_ts(txt) {
+        .Some(_) => .Ok(())
+        .None => .Err("bad ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_enum(v: WbJ, key: str, label: str, allowed: Vec<str>) -> Result<(), str> {
+    let s = match wb_field_of(v, key) {
+        .Some(x) => match wb_as_str(x) {
+            .Some(t) => "${t}"
+            .None => return .Err("bad ${label}.${key}".clone())
+        }
+        .None => return .Err("missing ${label}.${key}".clone())
+    }
+    loop (i: u64 = 0) {
+        if i >= allowed.len() { return .Err("bad ${label}.${key}".clone()) }
+        if s == allowed[i] { return .Ok(()) }
+        continue(i + 1)
+    }
+}
+
+fn wb_ds_check_array(v: WbJ, key: str, label: str) -> Result<Vec<WbJ>, str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_items(x) {
+            .Some(items) => .Ok(items)
+            .None => .Err("bad ${label}.${key}".clone())
+        }
+        .None => .Err("missing ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_nullable_str(v: WbJ, key: str, label: str) -> Result<(), str> {
+    match wb_field_of(v, key) {
+        .Some(x) => {
+            if x is .Null { .Ok(()) } else {
+                match wb_as_str(x) {
+                    .Some(_) => .Ok(())
+                    .None => .Err("bad ${label}.${key}".clone())
+                }
+            }
+        }
+        .None => .Err("missing ${label}.${key}".clone())
+    }
+}
+
+fn wb_ds_check_stage(v: WbJ, label: str) -> Result<(), str> {
+    match wb_ds_check_str(v.clone(), "stageId", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "stageName", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(v.clone(), "applied", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v.clone(), "estimatedTokensSaved", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v.clone(), "addedLatencyMs", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_array(v, "notes", label) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_ds_validate_usage(v: WbJ, idx: u64) -> Result<(), str> {
+    let label = "recentUsage[${idx}]"
+    match wb_ds_check_str(v.clone(), "id", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_ts(v.clone(), "timestamp", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "client", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "workspace", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "upstreamTarget", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let stages = match wb_ds_check_array(v.clone(), "stages", label) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= stages.len() { break }
+        match wb_ds_check_stage(stages[i], "recentUsage[${idx}].stages[${i}]") { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    match wb_ds_check_u64(v.clone(), "estimatedInputTokens", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v.clone(), "estimatedOutputTokens", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(v.clone(), "estimatedCostSavingsUsd", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v.clone(), "latencyMs", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let outcomes: Vec<str> = Vec.new<str>()
+    outcomes.push("success".clone()); outcomes.push("bypassed".clone()); outcomes.push("error".clone())
+    match wb_ds_check_enum(v, "outcome", label, outcomes) { .Ok(()) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_ds_validate_insight(v: WbJ, idx: u64) -> Result<(), str> {
+    let label = "insights[${idx}]"
+    match wb_ds_check_str(v.clone(), "id", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let cats: Vec<str> = Vec.new<str>()
+    cats.push("savings".clone()); cats.push("workflow".clone()); cats.push("health".clone())
+    match wb_ds_check_enum(v.clone(), "category", label, cats) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let sevs: Vec<str> = Vec.new<str>()
+    sevs.push("info".clone()); sevs.push("warning".clone()); sevs.push("critical".clone())
+    match wb_ds_check_enum(v.clone(), "severity", label, sevs) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "title", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "recommendation", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "evidence", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_nullable_str(v, "relatedWorkspace", label) { .Ok(()) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_ds_validate_tool(v: WbJ, idx: u64) -> Result<(), str> {
+    let label = "tools[${idx}]"
+    match wb_ds_check_str(v.clone(), "id", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "name", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "description", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "runtime", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(v.clone(), "required", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(v.clone(), "enabled", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let statuses: Vec<str> = Vec.new<str>()
+    statuses.push("not_installed".clone()); statuses.push("installing".clone())
+    statuses.push("healthy".clone()); statuses.push("degraded".clone())
+    match wb_ds_check_enum(v.clone(), "status", label, statuses) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "sourceUrl", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "version", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_nullable_str(v, "checksum", label) { .Ok(()) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_ds_validate_client(v: WbJ, idx: u64) -> Result<(), str> {
+    let label = "clients[${idx}]"
+    match wb_ds_check_str(v.clone(), "id", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(v.clone(), "name", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(v.clone(), "installed", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(v.clone(), "configured", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let healths: Vec<str> = Vec.new<str>()
+    healths.push("healthy".clone()); healths.push("attention".clone()); healths.push("not_detected".clone())
+    match wb_ds_check_enum(v.clone(), "health", label, healths) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_array(v, "notes", label) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_ds_validate_daily_point(v: WbJ, idx: u64) -> Result<(), str> {
+    let label = "dailySavings[${idx}]"
+    match wb_ds_check_str(v.clone(), "date", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(v.clone(), "estimatedSavingsUsd", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v.clone(), "estimatedTokensSaved", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(v.clone(), "actualCostUsd", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v, "totalTokensSent", label) { .Ok(()) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_ds_validate_hourly_point(v: WbJ, idx: u64) -> Result<(), str> {
+    let label = "hourlySavings[${idx}]"
+    match wb_ds_check_str(v.clone(), "hour", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(v.clone(), "estimatedSavingsUsd", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v.clone(), "estimatedTokensSaved", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(v.clone(), "actualCostUsd", label) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(v, "totalTokensSent", label) { .Ok(()) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+fn wb_validate_dashboard_state(root: WbJ) -> Result<(), str> {
+    match wb_ds_check_str(root.clone(), "appVersion", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let launches: Vec<str> = Vec.new<str>()
+    launches.push("first_run".clone()); launches.push("resume".clone())
+    launches.push("resumed".clone()); launches.push("dashboard".clone())
+    match wb_ds_check_enum(root.clone(), "launchExperience", "dashboardState", launches) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(root.clone(), "bootstrapComplete", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_bool(root.clone(), "pythonRuntimeInstalled", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(root.clone(), "lifetimeRequests", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(root.clone(), "lifetimeEstimatedSavingsUsd", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(root.clone(), "lifetimeEstimatedTokensSaved", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(root.clone(), "sessionRequests", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(root.clone(), "sessionEstimatedSavingsUsd", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(root.clone(), "sessionEstimatedTokensSaved", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_num(root.clone(), "sessionSavingsPct", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_field_of(root.clone(), "outputReduction") {
+        .Some(x) => {
+            if x is .Null { () } else {
+                match wb_ds_check_str(x.clone(), "method", "outputReduction") { .Ok(()) => (), .Err(e) => return .Err(e) }
+                match wb_ds_check_num(x.clone(), "reductionPercent", "outputReduction") { .Ok(()) => (), .Err(e) => return .Err(e) }
+                match wb_ds_check_num(x.clone(), "ciLowPercent", "outputReduction") { .Ok(()) => (), .Err(e) => return .Err(e) }
+                match wb_ds_check_num(x.clone(), "ciHighPercent", "outputReduction") { .Ok(()) => (), .Err(e) => return .Err(e) }
+                match wb_ds_check_u64(x, "requests", "outputReduction") { .Ok(()) => (), .Err(e) => return .Err(e) }
+            }
+        }
+        .None => return .Err("missing dashboardState.outputReduction".clone())
+    }
+    let daily = match wb_ds_check_array(root.clone(), "dailySavings", "dashboardState") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= daily.len() { break }
+        match wb_ds_validate_daily_point(daily[i], i) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    let hourly = match wb_ds_check_array(root.clone(), "hourlySavings", "dashboardState") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= hourly.len() { break }
+        match wb_ds_validate_hourly_point(hourly[i], i) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    match wb_ds_check_bool(root.clone(), "savingsHistoryLoaded", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let tools = match wb_ds_check_array(root.clone(), "tools", "dashboardState") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= tools.len() { break }
+        match wb_ds_validate_tool(tools[i], i) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    let clients = match wb_ds_check_array(root.clone(), "clients", "dashboardState") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= clients.len() { break }
+        match wb_ds_validate_client(clients[i], i) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    let usage = match wb_ds_check_array(root.clone(), "recentUsage", "dashboardState") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= usage.len() { break }
+        match wb_ds_validate_usage(usage[i], i) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    let insights = match wb_ds_check_array(root.clone(), "insights", "dashboardState") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    loop (i: u64 = 0) {
+        if i >= insights.len() { break }
+        match wb_ds_validate_insight(insights[i], i) { .Ok(()) => (), .Err(e) => return .Err(e) }
+        continue(i + 1)
+    }
+    match wb_ds_check_u64(root.clone(), "requiredTermsVersion", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_u64(root.clone(), "acceptedTermsVersion", "dashboardState") { .Ok(()) => (), .Err(e) => return .Err(e) }
+    match wb_ds_check_str(root, "termsUrl", "dashboardState") { .Ok(()) => .Ok(()), .Err(e) => .Err(e) }
+}
+
 fn wb_parse_xray_input(root: WbJ, default_now: WbTs) -> Result<WbXrayInput, str> {
     let now = match wb_jstr_opt(root.clone(), "now") {
         .Some(t) => match wb_parse_ts(t) {
@@ -268,27 +545,68 @@ fn wb_empty_xray_input(now: WbTs) -> WbXrayInput {
     }
 }
 
+fn read_fixture(path: str) -> Result<WbJ, u8> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = match wb_read_text_opt(path.clone()) {
+        .Some(t) => t
+        .None => {
+            wb_eprintln_err("failed to read ${path}: io error")
+            return .Err(1u8)
+        }
+    }
+    match wb_parse(raw) {
+        .Ok(v) => .Ok(v)
+        .Err(at) => {
+            wb_eprintln_err("failed to parse ${path} at ${at}")
+            .Err(1u8)
+        }
+    }
+}
+
+fn arg_value(a: Vec<str>, flag: str) -> Option<str> {
+    let idx = wb_arg_index(a.clone(), flag)
+    if idx == std.u64.MAX || idx + 1u64 >= a.len() { return .None }
+    .Some("${a[idx + 1u64]}")
+}
+
+fn emit_json_line(s: str) -> u8 needs { std.sys.Stdio } {
+    if wb_emit_line(s) { 0u8 } else { 1u8 }
+}
+
 fn handle_token_xray(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let now_ns = std.sys.Clock.wall().ns
     let now_ts = WbTs { secs: now_ns / 1_000_000_000i64, nanos: (now_ns % 1_000_000_000i64).to_u32() }
-    let path = "${wb_app_data_dir()}/analytics/token-xray-input.json"
-    if wb_has_arg(a.clone(), "--input") {
-        let idx = wb_arg_index(a, "--input")
-        if idx + 1u64 >= a.len() {
-            wb_eprintln_err("missing path for --input")
-            return 2u8
+    let ds_mode = wb_has_arg(a.clone(), "--dashboard-state")
+    let path = if ds_mode {
+        match arg_value(a.clone(), "--dashboard-state") {
+            .Some(p) => p
+            .None => {
+                wb_eprintln_err("missing path for --dashboard-state")
+                return 2u8
+            }
         }
-        path = "${a[idx + 1u64]}"
+    } else {
+        let p0 = "${wb_app_data_dir()}/analytics/token-xray-input.json"
+        match arg_value(a.clone(), "--input") {
+            .Some(p) => p
+            .None => p0
+        }
     }
     let input: WbXrayInput = if wb_path_exists(path.clone()) {
         match wb_read_text_opt(path.clone()) {
             .Some(raw) => {
                 match wb_parse(raw) {
-                    .Ok(root) => match wb_parse_xray_input(root, now_ts) {
-                        .Ok(i) => i
-                        .Err(e) => {
-                            wb_eprintln_err("failed to build token xray snapshot: ${e}")
-                            return 1u8
+                    .Ok(root) => {
+                        let parsed = if ds_mode {
+                            wb_parse_dashboard_state(root, now_ts)
+                        } else {
+                            wb_parse_xray_input(root, now_ts)
+                        }
+                        match parsed {
+                            .Ok(i) => i
+                            .Err(e) => {
+                                wb_eprintln_err("failed to build token xray snapshot: ${e}")
+                                return 1u8
+                            }
                         }
                     }
                     .Err(at) => {
@@ -302,12 +620,134 @@ fn handle_token_xray(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
                 return 1u8
             }
         }
+    } else if ds_mode {
+        wb_eprintln_err("failed to build token xray snapshot: dashboard state not found: ${path}")
+        return 1u8
     } else {
         wb_empty_xray_input(now_ts)
+    };
+    let snap = wb_xray_build(input)
+    emit_json_line(wb_xray_snapshot_json(snap))
+}
+
+// Parses an unsigned decimal CLI argument; empty/bad values default to 0.
+fn wb_ju64_text(t: str) -> Option<u64> {
+    let n = t.len()
+    if n == 0u64 { return .None }
+    let out: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        out = out * 10u64 + (b - 48u8).to_u64()
+        continue(i + 1)
+    }
+    .Some(out)
+}
+
+fn handle_xray_live(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let is_ds = wb_has_arg(a.clone(), "--dashboard-state")
+    let input_path = if is_ds {
+        match arg_value(a.clone(), "--dashboard-state") {
+            .Some(p) => p
+            .None => {
+                wb_eprintln_err("missing path for --dashboard-state")
+                return 2u8
+            }
+        }
+    } else {
+        match arg_value(a.clone(), "--input") {
+            .Some(p) => p
+            .None => {
+                wb_eprintln_err("missing path for --input")
+                return 2u8
+            }
+        }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ts = WbTs { secs: now_ns / 1_000_000_000i64, nanos: (now_ns % 1_000_000_000i64).to_u32() }
+    let root = match read_fixture(input_path.clone()) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    let parsed = if is_ds {
+        wb_parse_dashboard_state(root, now_ts)
+    } else {
+        wb_parse_xray_input(root, now_ts)
+    }
+    let input = match parsed {
+        .Ok(i) => i
+        .Err(e) => {
+            wb_eprintln_err("failed to build token xray live update: ${e}")
+            return 1u8
+        }
     }
     let snap = wb_xray_build(input)
-    if wb_emit_line(wb_xray_snapshot_json(snap)) { return 0u8 }
-    1u8
+    let rev: u64 = match arg_value(a.clone(), "--revision") {
+        .Some(t) => wb_ju64_text(t) ?? 0u64
+        .None => 0u64
+    }
+    let state_path = match arg_value(a.clone(), "--state") {
+        .Some(p) => p
+        .None => "".clone()
+    }
+    let prior: Option<str> = if state_path.len() > 0u64 {
+        wb_read_text_opt(state_path.clone())
+    } else {
+        .None
+    }
+    let c = match prior {
+        .Some(raw) => wb_coalescer_from_state_json(raw)
+        .None => wb_coalescer_new()
+    }
+    let c2 = wb_coalescer_new()
+    c2.last_fingerprint = c.last_fingerprint
+    let projected = wb_coalescer_project(mut c2, snap, rev)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"emitted\":")
+    match projected {
+        .Some(u) => {
+            out.push_str("true,\"update\":")
+            out.push_str(wb_xray_live_update_json(u))
+        }
+        .None => out.push_str("false,\"update\":null")
+    }
+    out.push_str(",\"coalescer\":")
+    out.push_str(wb_coalescer_state_json(c2))
+    out.push_str("}")
+    if state_path.len() > 0u64 {
+        let parent = try { std.path.parent(state_path.clone())? } catch { e => "".clone() }
+        if parent.len() > 0u64 {
+            try { std.sys.Fs.make_dir_all(parent)? } catch { e => () }
+        }
+        let st_text = wb_coalescer_state_json(c2)
+        let ok = try { std.sys.Fs.write_atomic(state_path.clone(), std.bytes.of_str(st_text.clone()).view_of())?; true } catch { e => false }
+        if !ok {
+            let _ = try { std.sys.write_text(state_path, st_text)?; true } catch { e => false }
+        }
+    }
+    emit_json_line(wb_bt(out))
+}
+
+fn handle_semantic_quality(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = match arg_value(a, "--semantic-quality-gate") {
+        .Some(p) => p
+        .None => {
+            wb_eprintln_err("missing fixture path for --semantic-quality-gate")
+            return 2u8
+        }
+    }
+    let root = match read_fixture(path) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    match wb_sem_quality_verdict_from_j(root) {
+        .Ok(v) => emit_json_line(wb_sem_quality_verdict_json(v))
+        .Err(e) => {
+            wb_eprintln_err("failed to evaluate semantic quality gate: ${e}")
+            1u8
+        }
+    }
 }
 
 fn handle_semantic_experiment(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -431,6 +871,243 @@ fn handle_exact_inspect(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     1u8
 }
 
+fn wb_jint_field(v: WbJ, key: str, default: i64) -> i64 {
+    match wb_field_of(v, key) {
+        .Some(.Num(t)) => wb_parse_i64_slice(t, 0u64, t.len())
+        _ => default
+    }
+}
+
+fn handle_local_day_key(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let ts_txt = match arg_value(a.clone(), "--local-day-key") {
+        .Some(t) => t
+        .None => {
+            wb_eprintln_err("missing timestamp for --local-day-key")
+            return 2u8
+        }
+    }
+    let ts = match wb_parse_ts(ts_txt) {
+        .Some(t) => t
+        .None => {
+            wb_eprintln_err("failed to compute local day key: bad timestamp")
+            return 1u8
+        }
+    }
+    let key = wb_local_day_key(ts)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"dayKey\":")
+    out.push_str(wb_encode_string(key))
+    match arg_value(a, "--day-key") {
+        .Some(k) => {
+            out.push_str(",\"isToday\":${wb_is_today(ts, k)}")
+        }
+        .None => ()
+    }
+    out.push_str("}")
+    emit_json_line(wb_bt(out))
+}
+
+fn wb_svc_response_from_j(v: WbJ) -> WbCacheResponse {
+    let meta = match wb_field_of(v.clone(), "metadata") {
+        .Some(x) => wb_compact(x)
+        .None => "null".clone()
+    }
+    WbCacheResponse {
+        body: wb_jstr_opt(v.clone(), "body") ?? "",
+        metadata_json: meta,
+        ttl_seconds: wb_ju64_opt(v.clone(), "ttlSeconds") ?? 0u64,
+        no_cache: wb_jbool_field(v.clone(), "noCache"),
+        status_code: (wb_ju64_opt(v, "statusCode") ?? 200u64).to_u16(),
+    }
+}
+
+fn wb_svc_error_json(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"error\":")
+    out.push_str(wb_encode_string(msg))
+    out.push_str("}")
+    wb_bt(out)
+}
+
+fn wb_svc_step(mut svc: WbExactService, step: WbJ, now_secs: i64) -> str needs { std.sys.Fs } {
+    let op = wb_jstr_opt(step.clone(), "op") ?? ""
+    if op == "status" {
+        return wb_service_status_json(wb_service_status(mut svc, now_secs))
+    }
+    if op == "stats" {
+        return wb_service_stats_json(wb_service_stats(mut svc, now_secs))
+    }
+    if op == "diagnostics" {
+        return wb_service_diagnostics_json(wb_service_diagnostics(mut svc, now_secs))
+    }
+    if op == "setEnabled" {
+        let enabled = wb_jbool_field(step, "enabled")
+        match wb_service_set_enabled(mut svc, enabled) {
+            .Ok(()) => return "{\"ok\":true}".clone()
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "setSemanticV2Enabled" {
+        let enabled = wb_jbool_field(step, "enabled")
+        match wb_service_set_semantic_v2_enabled(mut svc, enabled) {
+            .Ok(()) => return "{\"ok\":true}".clone()
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "put" {
+        let rv = match wb_field_of(step.clone(), "request") { .Some(x) => x, .None => return wb_svc_error_json("missing request".clone()) }
+        let req = match wb_sc_request_from_j(rv) { .Ok(r) => r, .Err(e) => return wb_svc_error_json(e) }
+        let respv = match wb_field_of(step, "response") { .Some(x) => x, .None => return wb_svc_error_json("missing response".clone()) }
+        let resp = wb_svc_response_from_j(respv)
+        let ok = wb_service_put(mut svc, req, resp, now_secs)
+        if ok { return "{\"ok\":true}".clone() }
+        return "{\"ok\":false}".clone()
+    }
+    if op == "get" {
+        let rv = match wb_field_of(step, "request") { .Some(x) => x, .None => return wb_svc_error_json("missing request".clone()) }
+        let req = match wb_sc_request_from_j(rv) { .Ok(r) => r, .Err(e) => return wb_svc_error_json(e) }
+        match wb_service_get(mut svc, req, now_secs) {
+            .None => return "{\"hit\":false}".clone()
+            .Some(hit) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"hit\":true,\"body\":")
+                out.push_str(wb_encode_string(hit.body))
+                out.push_str(",\"metadataJson\":")
+                out.push_str(wb_encode_string(hit.metadata_json))
+                out.push_str(",\"keyHash\":")
+                out.push_str(wb_encode_string(hit.key_hash))
+                out.push_str(",\"statusCode\":${hit.status_code}}")
+                return wb_bt(out)
+            }
+        }
+    }
+    if op == "clear" {
+        match wb_service_clear(svc) {
+            .Ok(n) => return "{\"entriesCleared\":${n}}".clone()
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "clearWithReceipt" {
+        match wb_service_clear_with_receipt(svc) {
+            .Ok(r) => return wb_exact_receipt_json(r)
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "clearConfirmed" {
+        let phrase = wb_jstr_opt(step, "confirmationPhrase") ?? ""
+        match wb_service_clear_confirmed(mut svc, phrase, now_secs) {
+            .Ok(r) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"ok\":true,\"result\":")
+                out.push_str(wb_service_clear_result_json(r))
+                out.push_str("}")
+                return wb_bt(out)
+            }
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "clearNamespace" {
+        let nv = match wb_field_of(step, "namespace") { .Some(x) => x, .None => return wb_svc_error_json("missing namespace".clone()) }
+        let ns = wb_sc_ns_from_j(nv)
+        match wb_service_clear_namespace(svc, ns) {
+            .Ok(n) => return "{\"cleared\":${n}}".clone()
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "clearNamespaceConfirmed" {
+        let rv = match wb_field_of(step, "request") { .Some(x) => x, .None => return wb_svc_error_json("missing request".clone()) }
+        let req = WbServiceNamespaceClearRequest {
+            provider: wb_jstr_opt(rv.clone(), "provider") ?? "",
+            model: wb_jstr_opt(rv.clone(), "model") ?? "",
+            account: wb_jstr_opt(rv.clone(), "account") ?? "",
+            workspace: wb_jstr_opt(rv.clone(), "workspace") ?? "",
+            policy: wb_jstr_opt(rv.clone(), "policy") ?? "",
+            confirmation_phrase: wb_jstr_opt(rv, "confirmationPhrase") ?? "",
+        }
+        match wb_service_clear_namespace_confirmed(mut svc, req, now_secs) {
+            .Ok(stats) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"ok\":true,\"stats\":")
+                out.push_str(wb_service_stats_json(stats))
+                out.push_str("}")
+                return wb_bt(out)
+            }
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "reopen" {
+        match wb_service_open(svc.db_path, svc.state_path, now_secs) {
+            .Ok(ns) => {
+                svc = ns
+                return "{\"ok\":true}".clone()
+            }
+            .Err(e) => return wb_svc_error_json(e)
+        }
+    }
+    if op == "stateSummary" {
+        let path = match wb_field_of(step, "statePath") {
+            .Some(x) => wb_as_str(x) ?? svc.state_path
+            .None => svc.state_path
+        }
+        let st = wb_service_state_read(path)
+        return "{\"enabled\":${st.enabled},\"semanticV2Enabled\":${st.semantic_v2_enabled}}"
+    }
+    if op == "stateRead" {
+        let path = match wb_field_of(step, "statePath") {
+            .Some(x) => wb_as_str(x) ?? svc.state_path
+            .None => svc.state_path
+        }
+        let raw = wb_read_text_opt(path) ?? "".clone()
+        return wb_encode_string(raw)
+    }
+    wb_svc_error_json("unknown op: ${op}")
+}
+
+fn handle_exact_service(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let path = match arg_value(a, "--exact-cache-service") {
+        .Some(p) => p
+        .None => {
+            wb_eprintln_err("missing scenario path for --exact-cache-service")
+            return 2u8
+        }
+    }
+    let root = match read_fixture(path) {
+        .Ok(v) => v
+        .Err(rc) => return rc
+    }
+    let db_path = wb_jstr_opt(root.clone(), "databasePath") ?? ""
+    let state_path = wb_jstr_opt(root.clone(), "statePath") ?? ""
+    if db_path.len() == 0u64 || state_path.len() == 0u64 {
+        wb_eprintln_err("failed to run exact cache service: missing databasePath or statePath")
+        return 1u8
+    }
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let now = wb_jint_field(root.clone(), "now", wall)
+    let svc0 = match wb_service_open(db_path, state_path, now) {
+        .Ok(s) => s
+        .Err(e) => {
+            wb_eprintln_err("failed to open exact cache service: ${e}")
+            return 1u8
+        }
+    }
+    let svc = svc0
+    let steps = wb_jarr_or_empty(root, "steps")
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"results\":[")
+    loop (i: u64 = 0) {
+        if i >= steps.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let step = steps[i].clone()
+        let step_now = wb_jint_field(step.clone(), "now", now)
+        now = step_now
+        let res = wb_svc_step(mut svc, step, step_now)
+        out.push_str(res)
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    emit_json_line(wb_bt(out))
+}
+
 fn handle_key_hash(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let idx = wb_arg_index(a.clone(), "--key-hash")
     if idx + 1u64 >= a.len() {
@@ -478,18 +1155,31 @@ fn handle_key_hash(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 pub fn wb_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
-    if wb_has_arg(args.clone(), "--print-token-xray") {
-        return handle_token_xray(args.clone())
-}
-    if wb_has_arg(args.clone(), "--semantic-cache-experiment") {
-        return handle_semantic_experiment(args.clone())
-}
-    if wb_has_arg(args.clone(), "--exact-cache-inspect") {
-        return handle_exact_inspect(args.clone())
-}
-    if wb_has_arg(args.clone(), "--key-hash") {
-        return handle_key_hash(args.clone())
-}
-    wb_eprintln_err("usage: wave_b --print-token-xray [--input PATH] | --semantic-cache-experiment FILE | --exact-cache-inspect DB [--now SECS] | --key-hash FILE")
-    2u8
+    let a = args
+        if wb_has_arg(a.clone(), "--print-token-xray") {
+            return handle_token_xray(a)
+        }
+        if wb_has_arg(a.clone(), "--xray-live") {
+            return handle_xray_live(a)
+        }
+        if wb_has_arg(a.clone(), "--semantic-quality-gate") {
+            return handle_semantic_quality(a)
+        }
+        if wb_has_arg(a.clone(), "--local-day-key") {
+            return handle_local_day_key(a)
+        }
+        if wb_has_arg(a.clone(), "--exact-cache-service") {
+            return handle_exact_service(a)
+        }
+        if wb_has_arg(a.clone(), "--semantic-cache-experiment") {
+            return handle_semantic_experiment(a)
+        }
+        if wb_has_arg(a.clone(), "--exact-cache-inspect") {
+            return handle_exact_inspect(a)
+        }
+        if wb_has_arg(a.clone(), "--key-hash") {
+            return handle_key_hash(a)
+        }
+        wb_eprintln_err("usage: wave_b --print-token-xray [--input PATH | --dashboard-state FILE] | --xray-live (--input PATH | --dashboard-state FILE) [--revision N] [--state FILE] | --semantic-quality-gate FILE | --local-day-key TIMESTAMP [--day-key KEY] | --exact-cache-service FILE | --semantic-cache-experiment FILE | --exact-cache-inspect DB [--now SECS] | --key-hash FILE")
+        2u8
 }

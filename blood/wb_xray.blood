@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Full Token X-Ray snapshot builder ported from src-tauri/src/token_xray.rs
 // and analytics_normalization.rs (content-free read model). Helpers are
 // prefixed wb_ for later merge into the repo package.
@@ -135,6 +134,44 @@ pub fn wb_ts_cmp(a: WbTs, b: WbTs) -> i64 {
         return 1i64
     }
     0i64
+}
+
+// ---------------- analytics local day keys ----------------
+// Ports analytics_normalization.rs local_day_key / is_today: format the
+// timestamp in the machine's local zone as YYYY-MM-DD, matching chrono Local.
+
+pub fn wb_ts_to_ns(ts: WbTs) -> i64 {
+    ts.secs * 1_000_000_000i64 + ts.nanos.to_i64()
+}
+
+pub fn wb_utc_day_key(ts: WbTs) -> str {
+    let days = ts.secs / 86400i64 - if ts.secs < 0i64 && ts.secs % 86400i64 != 0i64 { 1i64 } else { 0i64 }
+    let (y, mo, d) = wb_civil_from_days(days)
+    "${y}-${wb_pad2(mo)}-${wb_pad2(d)}"
+}
+
+pub fn wb_local_day_key(ts: WbTs) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: wb_ts_to_ns(ts) }
+    let dt_opt: Option<std.time.DateTime> = try { .Some(std.time.local(stamp)?) } catch { e => .None }
+    match dt_opt {
+        .Some(dt) => std.time.format_date(dt.date),
+        // chrono Local falls back to UTC when the zone cannot answer.
+        .None => wb_utc_day_key(ts),
+    }
+}
+
+pub fn wb_local_day_key_at_offset(ts: WbTs, offset_seconds: i64) -> str {
+    let stamp = std.time.Timestamp { ns: wb_ts_to_ns(ts) }
+    let dt = std.time.at_offset(stamp, offset_seconds)
+    std.time.format_date(dt.date)
+}
+
+pub fn wb_is_today(ts: WbTs, day_key: str) -> bool needs { std.sys.Clock } {
+    wb_local_day_key(ts) == day_key
+}
+
+pub fn wb_is_today_at_offset(ts: WbTs, day_key: str, offset_seconds: i64) -> bool {
+    wb_local_day_key_at_offset(ts, offset_seconds) == day_key
 }
 
 // ---------------- token x-ray pure helpers ----------------
@@ -906,6 +943,8 @@ pub struct WbLiveUpdate {
     pub freshness: str,
     pub metrics: WbJ,
     pub context_pressure: WbJ,
+    pub metrics_json: str,
+    pub pressure_json: str,
     pub timeline: Vec<WbXrayEvent>,
 }
 
@@ -1001,6 +1040,8 @@ pub fn wb_xray_pressure_json(s: WbSnapshot) -> str {
 }
 
 pub fn wb_xray_live_projection(snap: WbSnapshot, revision: u64) -> WbLiveUpdate {
+    let metrics_json = wb_xray_metrics_json(snap)
+    let pressure_json = wb_xray_pressure_json(snap)
     let tl: Vec<WbXrayEvent> = Vec.new<WbXrayEvent>()
     loop (i: u64 = 0) {
         if i >= snap.timeline.len() || i >= WB_LIVE_UPDATE_TIMELINE_LIMIT { break }
@@ -1017,6 +1058,8 @@ pub fn wb_xray_live_projection(snap: WbSnapshot, revision: u64) -> WbLiveUpdate 
         freshness: "${snap.freshness}",
         metrics: WbJ.Null,
         context_pressure: WbJ.Null,
+        metrics_json: metrics_json,
+        pressure_json: pressure_json,
         timeline: tl,
     }
 }
@@ -1069,9 +1112,11 @@ pub fn wb_coalescer_project(mut c: WbCoalescer, snap: WbSnapshot, revision: u64)
         freshness: "${snap.freshness}",
         metrics: WbJ.Null,
         context_pressure: WbJ.Null,
+        metrics_json: metrics_json,
+        pressure_json: pressure_json,
         timeline: tl,
     }
-    let fp = wb_live_fingerprint(update, metrics_json, pressure_json)
+    let fp = wb_live_fingerprint(update, update.metrics_json, update.pressure_json)
     match c.last_fingerprint {
         .Some(last) => {
             if last == fp { return .None }
@@ -1083,6 +1128,58 @@ pub fn wb_coalescer_project(mut c: WbCoalescer, snap: WbSnapshot, revision: u64)
             .Some(update)
         }
     }
+}
+
+pub fn wb_coalescer_state_json(c: WbCoalescer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"lastFingerprint\":")
+    match c.last_fingerprint {
+        .Some(fp) => out.push_str(wb_encode_string(fp))
+        .None => out.push_str("null")
+    }
+    out.push_byte(125u8)
+    wb_bt(out)
+}
+
+pub fn wb_coalescer_from_state_json(raw: str) -> WbCoalescer {
+    match wb_parse(raw) {
+        .Ok(root) => match wb_field_of(root, "lastFingerprint") {
+            .Some(x) => match wb_as_str(x) {
+                .Some(s) => WbCoalescer { last_fingerprint: .Some("${s}") }
+                .None => wb_coalescer_new()
+            }
+            .None => wb_coalescer_new()
+        }
+        .Err(at) => wb_coalescer_new()
+    }
+}
+
+// Serializes TokenXrayLiveUpdateV1 in Rust serde field order.
+pub fn wb_xray_live_update_json(u: WbLiveUpdate) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemaVersion\":${u.schema_version},\"revision\":${u.revision},\"generatedAt\":")
+    out.push_str(wb_encode_string(wb_format_ts(u.generated_at)))
+    out.push_str(",\"agent\":")
+    if u.has_agent { out.push_str(wb_encode_string(u.agent)) } else { out.push_str("null") }
+    out.push_str(",\"provider\":")
+    if u.has_provider { out.push_str(wb_encode_string(u.provider)) } else { out.push_str("null") }
+    out.push_str(",\"model\":")
+    if u.has_model { out.push_str(wb_encode_string(u.model)) } else { out.push_str("null") }
+    out.push_str(",\"freshness\":")
+    out.push_str(wb_encode_string(u.freshness))
+    out.push_str(",\"metrics\":")
+    out.push_str(u.metrics_json)
+    out.push_str(",\"contextPressure\":")
+    out.push_str(u.pressure_json)
+    out.push_str(",\"timeline\":[")
+    loop (i: u64 = 0) {
+        if i >= u.timeline.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        wb_push_event(mut out, u.timeline[i])
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wb_bt(out)
 }
 
 // ---------------- snapshot JSON ----------------

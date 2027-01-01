@@ -1,0 +1,1023 @@
+namespace switchboard
+// Connector manifest metadata (from connectors/manifest.json) and client
+// detection/verification helpers. Pure metadata mirrors Rust client_connectors.rs
+// helpers (manifest_support_status / manifest_detection_sources /
+// manifest_config_locations / manifest_forbidden_reads).
+
+pub fn wd_cm_v() -> Vec<str> { Vec.new<str>() }
+
+pub fn wd_manifest_ids() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("claude_code".clone())
+    v.push("codex".clone())
+    v.push("gemini_cli".clone())
+    v.push("opencode".clone())
+    v.push("cursor".clone())
+    v.push("grok_cli".clone())
+    v.push("aider".clone())
+    v.push("continue".clone())
+    v.push("goose".clone())
+    v.push("qwen_code".clone())
+    v.push("amazon_q".clone())
+    v.push("windsurf".clone())
+    v.push("zed_ai".clone())
+    v
+}
+
+fn wd_cm_name(id: str) -> Option<str> {
+    if id == "claude_code" { return .Some("Claude Code".clone()) }
+    if id == "codex" { return .Some("Codex".clone()) }
+    if id == "gemini_cli" { return .Some("Gemini CLI".clone()) }
+    if id == "opencode" { return .Some("OpenCode".clone()) }
+    if id == "cursor" { return .Some("Cursor".clone()) }
+    if id == "grok_cli" { return .Some("Grok / xAI CLI".clone()) }
+    if id == "aider" { return .Some("Aider".clone()) }
+    if id == "continue" { return .Some("Continue".clone()) }
+    if id == "goose" { return .Some("Goose".clone()) }
+    if id == "qwen_code" { return .Some("Qwen Code".clone()) }
+    if id == "amazon_q" { return .Some("Amazon Q Developer CLI".clone()) }
+    if id == "windsurf" { return .Some("Windsurf".clone()) }
+    if id == "zed_ai" { return .Some("Zed AI".clone()) }
+    .None
+}
+
+pub fn wd_manifest_name(id: str) -> str {
+    match wd_cm_name(id.clone()) { .Some(n) => n, .None => id.clone() }
+}
+
+pub fn wd_manifest_category(id: str) -> str {
+    if id == "claude_code" { return "cli".clone() }
+    if id == "codex" { return "cli".clone() }
+    if id == "gemini_cli" { return "cli".clone() }
+    if id == "opencode" { return "cli".clone() }
+    if id == "cursor" { return "editor".clone() }
+    if id == "grok_cli" { return "cli".clone() }
+    if id == "aider" { return "agent".clone() }
+    if id == "continue" { return "editor".clone() }
+    if id == "goose" { return "agent".clone() }
+    if id == "qwen_code" { return "cli".clone() }
+    if id == "amazon_q" { return "cli".clone() }
+    if id == "windsurf" { return "editor".clone() }
+    if id == "zed_ai" { return "editor".clone() }
+    "managed".clone()
+}
+
+pub fn wd_manifest_support_status(id: str) -> str {
+    if id == "claude_code" { return "managed".clone() }
+    if id == "codex" { return "managed".clone() }
+    if id == "gemini_cli" { return "managed".clone() }
+    if id == "opencode" { return "managed".clone() }
+    if id == "grok_cli" { return "managed".clone() }
+    if id == "aider" { return "managed".clone() }
+    if id == "continue" { return "managed".clone() }
+    if id == "goose" { return "managed".clone() }
+    if id == "qwen_code" { return "managed".clone() }
+    if id == "amazon_q" { return "managed".clone() }
+    if id == "windsurf" { return "managed".clone() }
+    if id == "zed_ai" { return "managed".clone() }
+    "planned".clone()
+}
+
+pub fn wd_manifest_binaries(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("claude".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("codex".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("gemini".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("opencode".clone())
+        v.push("open-code".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("cursor".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("grok".clone())
+        v.push("xai".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("aider".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("goose".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("qwen-code".clone())
+        v.push("qwen".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("q".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("zed".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_paths(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("~/.claude".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("~/.codex".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("~/.gemini".clone())
+        v.push("~/.config/gemini".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("~/.opencode".clone())
+        v.push("~/.config/opencode".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("/Applications/Cursor.app".clone())
+        v.push("~/Library/Application Support/Cursor".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("~/.config/xai".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("~/.aider.conf.yml".clone())
+        v.push("~/.config/aider".clone())
+        return v
+    }
+    if id == "continue" {
+        v.push("~/.continue".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("~/.config/goose".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("~/.qwen".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("~/.aws/amazonq".clone())
+        return v
+    }
+    if id == "windsurf" {
+        v.push("/Applications/Windsurf.app".clone())
+        v.push("~/Library/Application Support/Windsurf".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("~/.config/zed".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_detection_sources(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("PATH: claude".clone())
+        v.push("~/.claude".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("PATH: codex".clone())
+        v.push("~/.codex".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("PATH: gemini".clone())
+        v.push("~/.gemini".clone())
+        v.push("~/.config/gemini".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("PATH: opencode".clone())
+        v.push("PATH: open-code".clone())
+        v.push("~/.opencode".clone())
+        v.push("~/.config/opencode".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("PATH: cursor".clone())
+        v.push("/Applications/Cursor.app".clone())
+        v.push("~/Library/Application Support/Cursor".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("PATH: grok".clone())
+        v.push("PATH: xai".clone())
+        v.push("~/.config/xai".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("PATH: aider".clone())
+        v.push("~/.aider.conf.yml".clone())
+        v.push("~/.config/aider".clone())
+        return v
+    }
+    if id == "continue" {
+        v.push("~/.continue".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("PATH: goose".clone())
+        v.push("~/.config/goose".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("PATH: qwen-code".clone())
+        v.push("PATH: qwen".clone())
+        v.push("~/.qwen".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("PATH: q".clone())
+        v.push("~/.aws/amazonq".clone())
+        return v
+    }
+    if id == "windsurf" {
+        v.push("/Applications/Windsurf.app".clone())
+        v.push("~/Library/Application Support/Windsurf".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("PATH: zed".clone())
+        v.push("~/.config/zed".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_config_locations(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("~/.claude/settings.json".clone())
+        v.push("~/.claude/settings.local.json".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("~/.codex/config.toml".clone())
+        v.push("~/.codex/AGENTS.md".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("shell profile managed blocks".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("~/.config/opencode/opencode.json".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("~/Library/Application Support/Cursor/User/settings.json".clone())
+        v.push("~/Library/Application Support/Cursor/User/profiles/*/settings.json".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("~/.grok/config.toml".clone())
+        v.push("~/.config/xai".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("~/.aider.conf.yml".clone())
+        v.push("~/.config/aider".clone())
+        return v
+    }
+    if id == "continue" {
+        v.push("~/.continue".clone())
+        v.push("~/.continue/config.yaml".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("~/Library/Application Support/Block/goose/config.yaml".clone())
+        v.push("~/.config/goose/config.yaml".clone())
+        v.push("OpenAI/Anthropic endpoint fields".clone())
+        v.push("~/Library/Application Support/Headroom/config/repo-memory-mcp.json".clone())
+        v.push("~/.config/goose".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("~/.qwen".clone())
+        v.push("~/.config/qwen".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("~/.aws/amazonq".clone())
+        return v
+    }
+    if id == "windsurf" {
+        v.push("~/Library/Application Support/Windsurf/User/settings.json".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("~/.config/zed".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_forbidden_reads(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("auth.json".clone())
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        v.push("state.vscdb".clone())
+        v.push("globalStorage".clone())
+        v.push("storage.json".clone())
+        v.push("account".clone())
+        v.push("credentials".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        v.push("*credential*".clone())
+        v.push("*account*".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        v.push("openai-api-key".clone())
+        v.push("anthropic-api-key".clone())
+        v.push("api-key".clone())
+        return v
+    }
+    if id == "continue" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        v.push("apiKey".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("credentials".clone())
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("sso".clone())
+        return v
+    }
+    if id == "windsurf" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("*token*".clone())
+        v.push("*secret*".clone())
+        v.push("auth.json".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_gates(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("Back up managed settings before edits.".clone())
+        v.push("Verify managed shell and hook config.".clone())
+        v.push("Rollback restores the previous settings backup without touching unrelated config.".clone())
+        v.push("Off mode removes only Switchboard-owned blocks.".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("Back up provider config before edits.".clone())
+        v.push("Verify Codex provider block and proxy URL in Doctor.".clone())
+        v.push("Rollback restores the previous provider config backup.".clone())
+        v.push("Codex SQLite retagging requires explicit opt-in.".clone())
+        v.push("Off mode removes only managed provider blocks.".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("Back up shell/profile targets before managed edits.".clone())
+        v.push("Write only Switchboard-owned shell blocks.".clone())
+        v.push("Verify Gemini base-url exports.".clone())
+        v.push("Rollback removes managed blocks or restores backup evidence.".clone())
+        v.push("Off mode removes local proxy routing without account changes.".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("Back up provider settings before edits.".clone())
+        v.push("Verify managed provider baseURL.".clone())
+        v.push("Rollback restores provider settings from backup.".clone())
+        v.push("Off mode removes only Switchboard-owned provider entries.".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("Detect the active Cursor user profile and settings surface before proposing provider changes.".clone())
+        v.push("Show a dry-run diff and keep account-specific model choices visible before routing.".clone())
+        v.push("Back up Cursor settings without reading extension-managed secrets or global state databases.".clone())
+        v.push("Require exact user consent before any native/provider write is enabled.".clone())
+        v.push("Verify Cursor routing through Doctor evidence after a managed write.".clone())
+        v.push("Rollback restores the exact profile backup without touching unrelated editor or extension config.".clone())
+        v.push("Off mode removes only Switchboard-owned Cursor routing markers.".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("Detect the documented Grok Build config.toml surface before applying routing.".clone())
+        v.push("Write only [endpoints].models_base_url to the Switchboard loopback proxy; preserve all provider, model, and account fields.".clone())
+        v.push("Create a sibling backup and verify the managed endpoint marker before advertising native routing.".clone())
+        v.push("Rollback restores the exact config backup and Off mode removes only the Switchboard-owned endpoint block.".clone())
+        v.push("Keep XAI_API_KEY, auth.json, account state, and model selection outside managed app storage.".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("Detect provider configuration without exposing secrets.".clone())
+        v.push("Back up ~/.aider.conf.yml before managed endpoint edits.".clone())
+        v.push("Write only the allowlisted openai-api-base field and Switchboard-owned sidecar.".clone())
+        v.push("Verify Aider endpoint routing and sidecar routing in Doctor without reading provider secrets.".clone())
+        v.push("Rollback restores .aider.conf.yml from backup or removes only the managed openai-api-base field.".clone())
+        v.push("Off mode removes managed routing without touching API keys.".clone())
+        return v
+    }
+    if id == "continue" {
+        v.push("Detect active Continue config without reading secrets.".clone())
+        v.push("Back up ~/.continue/config.yaml before managed model edits.".clone())
+        v.push("Write only the allowlisted Headroom model entry and Switchboard-owned sidecar.".clone())
+        v.push("Verify Continue model routing and sidecar routing in Doctor without reading provider secrets.".clone())
+        v.push("Rollback restores config.yaml from backup or removes only the managed model entry.".clone())
+        v.push("Off mode removes managed routing without touching provider credentials.".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("Detect the documented Goose config.yaml provider surface without reading secrets.".clone())
+        v.push("Write only allowlisted OpenAI/Anthropic endpoint fields and create a sibling backup before apply.".clone())
+        v.push("Verify native endpoint fields and the managed Repo Memory MCP bridge descriptor before Goose handoff.".clone())
+        v.push("Rollback and Off mode clean up only Switchboard-owned endpoint and MCP bridge metadata, never Goose credentials, account state, or model selection.".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("Detect provider/model settings read-only.".clone())
+        v.push("Back up the Switchboard-owned sidecar before edits.".clone())
+        v.push("Verify Qwen sidecar routing in Doctor without reading account secrets.".clone())
+        v.push("Rollback removes only the Switchboard-owned Qwen sidecar marker.".clone())
+        v.push("Off mode removes managed routing without touching account state.".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("Do not read AWS credentials, profiles, or SSO cache.".clone())
+        v.push("Back up the Switchboard-owned sidecar before managed edits.".clone())
+        v.push("Write only the Switchboard-owned sidecar marker inside Amazon Q config storage.".clone())
+        v.push("Verify Amazon Q sidecar routing in Doctor without reading account secrets.".clone())
+        v.push("Rollback removes only the Switchboard-owned Amazon Q sidecar marker.".clone())
+        v.push("Off mode removes managed routing without touching AWS account state.".clone())
+        return v
+    }
+    if id == "windsurf" {
+        v.push("Back up Windsurf settings.json before edits.".clone())
+        v.push("Verify managed anthropic.baseUrl routing.".clone())
+        v.push("Rollback restores settings.json from backup.".clone())
+        v.push("Off mode removes only Switchboard-owned managed markers.".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("Detect Zed settings.json before injecting routing block.".clone())
+        v.push("Preserve unknown settings losslessly.".clone())
+        v.push("Restore settings from backup.".clone())
+        v.push("Verify managed provider routing after apply.".clone())
+        v.push("Off mode removes the managed routing block on disconnect.".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_manual_workflow(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    if id == "claude_code" {
+        v.push("Install Claude Code.".clone())
+        v.push("Enable Claude Code routing from Switchboard.".clone())
+        v.push("Use Doctor repair if managed config drifts.".clone())
+        return v
+    }
+    if id == "codex" {
+        v.push("Install Codex.".clone())
+        v.push("Enable Codex routing from Switchboard.".clone())
+        v.push("Review retagging backup/restore notes before opting in.".clone())
+        return v
+    }
+    if id == "gemini_cli" {
+        v.push("Confirm Gemini CLI is installed.".clone())
+        v.push("Toggle the connector on from Settings.".clone())
+        v.push("Use Doctor repair if managed routing drifts.".clone())
+        return v
+    }
+    if id == "opencode" {
+        v.push("Confirm OpenCode is installed.".clone())
+        v.push("Toggle the connector on from Settings.".clone())
+        v.push("Use Doctor repair if provider config drifts.".clone())
+        return v
+    }
+    if id == "cursor" {
+        v.push("Open Cursor settings.".clone())
+        v.push("Review provider and model settings manually.".clone())
+        v.push("Use Repo Intelligence packs as copyable context.".clone())
+        return v
+    }
+    if id == "grok_cli" {
+        v.push("Confirm the installed grok binary and review the native config preview.".clone())
+        v.push("Keep XAI_API_KEY or Grok login authentication configured manually.".clone())
+        v.push("Run a Grok prompt and verify activity appears in Headroom.".clone())
+        return v
+    }
+    if id == "aider" {
+        v.push("Confirm Aider is installed.".clone())
+        v.push("Toggle the connector on from Settings to apply managed endpoint routing and the sidecar.".clone())
+        v.push("Keep API keys in your existing config or .env file.".clone())
+        return v
+    }
+    if id == "continue" {
+        v.push("Confirm Continue config storage is available.".clone())
+        v.push("Toggle the connector on from Settings to apply managed model routing and the sidecar.".clone())
+        v.push("Select the AI Switchboard model inside Continue and keep provider credentials manual.".clone())
+        return v
+    }
+    if id == "goose" {
+        v.push("Review the native config preview and prepare Repo Memory MCP from Mode Inspector for Goose context handoff.".clone())
+        v.push("Keep Goose credentials, account state, and model selection configured manually.".clone())
+        v.push("Use Doctor to verify, repair, rollback, or clean up only Switchboard-managed endpoint and MCP fields.".clone())
+        return v
+    }
+    if id == "qwen_code" {
+        v.push("Confirm local CLI availability.".clone())
+        v.push("Use copied packs/session handoffs.".clone())
+        v.push("Keep account and model setup manual.".clone())
+        return v
+    }
+    if id == "amazon_q" {
+        v.push("Confirm Amazon Q Developer CLI is installed.".clone())
+        v.push("Toggle the connector on from Settings to create the managed sidecar.".clone())
+        v.push("Keep AWS auth, provider, and workspace selection manual.".clone())
+        return v
+    }
+    if id == "windsurf" {
+        v.push("Confirm Windsurf is installed.".clone())
+        v.push("Toggle the connector on from Settings.".clone())
+        v.push("Use Doctor repair if provider config drifts.".clone())
+        return v
+    }
+    if id == "zed_ai" {
+        v.push("Restart Zed to pick up the injected routing block.".clone())
+        v.push("Verify a prompt routes through Headroom.".clone())
+        return v
+    }
+    v
+}
+
+pub fn wd_manifest_creation_steps() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("Detect config surface".clone())
+    v.push("Show dry-run diff".clone())
+    v.push("Create backup".clone())
+    v.push("Apply with consent".clone())
+    v.push("Verify in Doctor".clone())
+    v.push("Rollback safely".clone())
+    v.push("Clean up in Off mode".clone())
+    v
+}
+
+pub fn wd_manifest_meta_json(id: str) -> str {
+    let ms: Vec<WdJMember> = Vec.new<WdJMember>()
+    wd_jm_push(mut ms, "id", WdJVal.Str(id.clone()))
+    wd_jm_push(mut ms, "name", WdJVal.Str(wd_manifest_name(id.clone())))
+    wd_jm_push(mut ms, "category", WdJVal.Str(wd_manifest_category(id.clone())))
+    wd_jm_push(mut ms, "supportStatus", WdJVal.Str(wd_manifest_support_status(id.clone())))
+    wd_jm_push(mut ms, "detectionSources", wd_jstrs(wd_manifest_detection_sources(id.clone())))
+    wd_jm_push(mut ms, "configLocations", wd_jstrs(wd_manifest_config_locations(id.clone())))
+    wd_jm_push(mut ms, "forbiddenReads", wd_jstrs(wd_manifest_forbidden_reads(id.clone())))
+    wd_jm_push(mut ms, "automationGates", wd_jstrs(wd_manifest_gates(id.clone())))
+    wd_jm_push(mut ms, "manualWorkflow", wd_jstrs(wd_manifest_manual_workflow(id.clone())))
+    wd_jm_push(mut ms, "configCreationSteps", wd_jstrs(wd_manifest_creation_steps()))
+    wd_jpretty(WdJVal.Obj(ms))
+}
+
+
+
+pub struct WdDetect {
+    pub installed: bool,
+    pub evidence: Vec<str>,
+    pub config_surfaces: Vec<str>,
+}
+
+fn wd_cm_dir_exists(p: str) -> bool needs { std.sys.Fs } {
+    if !wd_path_exists(p.clone()) { return false }
+    wd_is_dir(p)
+}
+
+fn wd_cm_file_exists(p: str) -> bool needs { std.sys.Fs } {
+    wd_path_exists(p)
+}
+
+pub fn wd_common_binary_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = Vec.new<str>()
+    match wd_env_opt("PATH".clone()) {
+        .Some(pathv) => {
+            let parts = pathv.split(":")
+            let i: u64 = 0
+            loop {
+                if i >= parts.len() { break }
+                if parts[i].len() > 0u64 && !dirs.contains(parts[i].clone()) { dirs.push(parts[i].clone()) }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let home = wd_home_dir()
+    dirs.push("/usr/local/bin".clone())
+    dirs.push("/opt/homebrew/bin".clone())
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".local"), "bin"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".cargo"), "bin"))
+    dirs.push(wd_joinp(home.clone(), "bin"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".npm-global"), "bin"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".yarn"), "bin"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".volta"), "bin"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".bun"), "bin"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".asdf"), "shims"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".mise"), "shims"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".nodenv"), "shims"))
+    dirs.push(wd_joinp(wd_joinp(home.clone(), ".nvm"), "current/bin"))
+    dirs
+}
+
+pub fn wd_find_binary(names: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let dirs = wd_common_binary_dirs()
+    let i: u64 = 0
+    loop {
+        if i >= dirs.len() { break }
+        let d = dirs[i].clone()
+        let j: u64 = 0
+        loop {
+            if j >= names.len() { break }
+            let cand = wd_joinp(d.clone(), names[j].clone())
+            if wd_is_exec_file(cand.clone()) { return .Some(cand) }
+            j += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+fn wd_cm_surfaces(candidates: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= candidates.len() { break }
+        if wd_path_exists(candidates[i].clone()) { out.push(candidates[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn wd_cm_editor_settings_files(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let rels: Vec<str> = Vec.new<str>()
+    rels.push("User/settings.json".clone())
+    rels.push("User/settings.jsonc".clone())
+    rels.push("settings.json".clone())
+    rels.push("settings.jsonc".clone())
+    rels.push("profiles/User/settings.json".clone())
+    rels.push("profiles/User/settings.jsonc".clone())
+    let i: u64 = 0
+    loop {
+        if i >= roots.len() { break }
+        let r = roots[i].clone()
+        let j: u64 = 0
+        loop {
+            if j >= rels.len() { break }
+            let p = wd_joinp(r.clone(), rels[j].clone())
+            if wd_path_exists(p.clone()) && !wd_is_dir(p.clone()) && !out.contains(p.clone()) { out.push(p) }
+            j += 1
+        }
+        // Cursor profile folders under User/profiles/<id>/settings.json(c)
+        let profiles_dir = wd_joinp(r.clone(), "User/profiles".clone())
+        let names = wd_list_names(profiles_dir.clone())
+        let k: u64 = 0
+        loop {
+            if k >= names.len() { break }
+            let cand_dir = wd_joinp(profiles_dir.clone(), names[k].clone())
+            if wd_is_dir(cand_dir.clone()) {
+                let p1 = wd_joinp(cand_dir.clone(), "settings.json".clone())
+                if wd_path_exists(p1.clone()) && !out.contains(p1.clone()) { out.push(p1) }
+                let p2 = wd_joinp(cand_dir, "settings.jsonc".clone())
+                if wd_path_exists(p2.clone()) && !out.contains(p2.clone()) { out.push(p2) }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn wd_cm_join_surfaces(xs: Vec<str>) -> str {
+    wd_join(xs, ", ")
+}
+
+fn wd_cm_planned_evidence(label: str, bin: Option<str>, surfaces: Vec<str>, blocker: str, installed: bool, detected_note: str) -> Vec<str> {
+    let ev: Vec<str> = Vec.new<str>()
+    if !installed {
+        ev.push("Not detected on machine yet.".clone())
+        return ev
+    }
+    match bin {
+        .Some(p) => ev.push("${label} binary: ${p}".clone()),
+        .None => {}
+    }
+    ev.push("${label} version: unavailable from --version.".clone())
+    if surfaces.len() == 0u64 {
+        ev.push("${label} config surface: none detected yet.".clone())
+    } else {
+        ev.push("${label} config surface: ${wd_cm_join_surfaces(surfaces.clone())}".clone())
+    }
+    ev.push(blocker.clone())
+    ev.push(detected_note.clone())
+    ev
+}
+
+pub fn wd_connector_detect(id: str) -> WdDetect needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let home = wd_home_dir()
+    if id == "claude_code" {
+        let bin = wd_find_binary(wd_cm_p2("claude".clone(), "claude-code".clone()))
+        let state_ok = wd_cm_file_exists(wd_joinp(wd_joinp(home.clone(), ".claude".clone()), "settings.json".clone()))
+            || wd_cm_dir_exists(wd_joinp(wd_joinp(home.clone(), ".claude".clone()), "projects".clone()))
+            || wd_cm_dir_exists(wd_joinp(wd_joinp(home.clone(), ".claude".clone()), "sessions".clone()))
+            || wd_cm_dir_exists(wd_joinp(wd_joinp(home.clone(), ".claude".clone()), "statsig".clone()))
+        let ev: Vec<str> = Vec.new<str>()
+        let installed = bin is .Some(_) || state_ok
+        if bin is .Some(p) { ev.push("Detected at ${p}".clone()) }
+        else if state_ok { ev.push("Detected Claude Code data in ~/.claude.".clone()) }
+        else { ev.push("Not detected on this machine yet.".clone()) }
+        if installed && !(bin is .Some(_)) { ev.push("Claude Code appears to be installed, but Headroom could not resolve the CLI from its current launch PATH. This is common when Headroom starts outside your shell and Claude was installed via nvm or another user-local toolchain.".clone()) }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: wd_cm_surfaces(wd_cm_p2(wd_joinp(home.clone(), ".claude".clone()), "~/.claude".clone())) }
+    }
+    if id == "codex" {
+        let bin = wd_find_binary(wd_cm_p1("codex".clone()))
+        let croot = wd_codex_home()
+        let state_ok = wd_cm_file_exists(wd_joinp(croot.clone(), "config.toml".clone()))
+            || wd_cm_file_exists(wd_joinp(croot.clone(), "auth.json".clone()))
+            || wd_cm_dir_exists(wd_joinp(croot.clone(), "sessions".clone()))
+        let ev: Vec<str> = Vec.new<str>()
+        let installed = bin is .Some(_) || state_ok
+        if bin is .Some(p) { ev.push("Detected at ${p}".clone()) }
+        else if state_ok { ev.push("Detected Codex data in ${croot}.".clone()) }
+        else { ev.push("Not detected on this machine yet.".clone()) }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: wd_cm_surfaces(wd_cm_p2(wd_joinp(croot.clone(), "config.toml".clone()), croot)) }
+    }
+    if id == "gemini_cli" {
+        let bin = wd_find_binary(wd_cm_p1("gemini".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(home.clone(), ".gemini".clone()), wd_joinp(wd_joinp(home.clone(), ".config".clone()), "gemini".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("Gemini".clone(), bin.clone(), surfaces.clone(), "Managed shell/base-url routing uses Switchboard-owned shell blocks, sibling rollback backups, Doctor verification, rollback, and Off mode cleanup.".clone(), installed, "Detected. Switchboard can manage Gemini CLI shell/base-url routing while keeping account and model choices user-owned.".clone())
+        if installed { ev.push("Gemini routing is managed through reversible shell/base-url exports with backup, Doctor verification, rollback evidence, and Off mode cleanup.".clone()) }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "opencode" {
+        let bin = wd_find_binary(wd_cm_p2("opencode".clone(), "open-code".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(home.clone(), ".opencode".clone()), wd_joinp(wd_joinp(home.clone(), ".config".clone()), "opencode".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("OpenCode".clone(), bin.clone(), surfaces.clone(), "Managed provider routing uses the active OpenCode config path with backup, Doctor verification, rollback, and Off mode cleanup.".clone(), installed, "Detected. Switchboard can manage OpenCode provider routing with backup, verification, rollback, and Off mode cleanup.".clone())
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "cursor" {
+        let app = "/Applications/Cursor.app".clone()
+        let app_ok = wd_path_exists(app.clone())
+        let cmd = wd_find_binary(wd_cm_p1("cursor".clone()))
+        let root = wd_joinp(wd_joinp(home.clone(), ".config".clone()), "Cursor".clone())
+        let surfaces = wd_cm_surfaces(wd_cm_p1(root.clone()))
+        let settings_files = wd_cm_editor_settings_files(surfaces.clone())
+        let installed = app_ok || cmd is .Some(_) || surfaces.len() > 0u64
+        let ev: Vec<str> = Vec.new<str>()
+        if !installed {
+            ev.push("Not detected on machine yet.".clone())
+        } else {
+            if app_ok { ev.push("Cursor app: ${app}".clone()) }
+            else if cmd is .Some(p) { ev.push("Cursor app: command ${p}".clone()) }
+            if surfaces.len() == 0u64 { ev.push("Cursor profile settings: none detected yet.".clone()) }
+            else { ev.push("Cursor profile settings: ${wd_cm_join_surfaces(surfaces.clone())}".clone()) }
+            if settings_files.len() == 0u64 { ev.push("Cursor settings files: none detected yet.".clone()) }
+            else { ev.push("Cursor settings files: ${wd_cm_join_surfaces(settings_files.clone())}".clone()) }
+            ev.push("Cursor settings routing remains blocked because its provider schema is not allowlisted; only the isolated Switchboard sidecar can be applied with preview, exact consent, backup, verification, rollback, and Off cleanup.".clone())
+            ev.push("Detected. Cursor provider/account/model settings remain manual; Switchboard can safely manage only its isolated routing-intent sidecar.".clone())
+        }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "grok_cli" {
+        let bin = wd_find_binary(wd_cm_p2("grok".clone(), "xai".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p1(wd_joinp(wd_joinp(home.clone(), ".config".clone()), "xai".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("Grok / xAI".clone(), bin.clone(), surfaces.clone(), "Provider routing blocked until model/account guardrails, backup, verify, rollback, and Off mode cleanup exist.".clone(), installed, "Detected. Switchboard can safely manage only its isolated routing-intent sidecar; xAI provider, model, credentials, and account settings remain manual.".clone())
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "aider" {
+        let bin = wd_find_binary(wd_cm_p1("aider".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(home.clone(), ".aider.conf.yml".clone()), wd_joinp(wd_joinp(home.clone(), ".config".clone()), "aider".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("Aider".clone(), bin.clone(), surfaces.clone(), "Managed sidecar routing-intent setup uses a Switchboard-owned config marker with Doctor verification, rollback, and Off mode cleanup while provider config remains manual.".clone(), installed, "Detected. Switchboard can manage the Aider routing-intent sidecar while keeping provider config manual.".clone())
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "continue" {
+        let cmd = wd_find_binary(wd_cm_p1("continue".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(home.clone(), ".continue".clone()), wd_joinp(wd_joinp(home.clone(), ".config".clone()), "continue".clone())))
+        let installed = cmd is .Some(_) || surfaces.len() > 0u64
+        let ev: Vec<str> = Vec.new<str>()
+        if !installed {
+            ev.push("Not detected on machine yet.".clone())
+        } else {
+            match cmd { .Some(p) => ev.push("Continue command: ${p}".clone()), .None => {} }
+            if surfaces.len() == 0u64 { ev.push("Continue config folder: none detected yet.".clone()) }
+            else { ev.push("Continue config folder: ${wd_cm_join_surfaces(surfaces.clone())}".clone()) }
+            ev.push("Settings routing blocked until multi-provider parse, dry-run diff, backup, verify, rollback, and Off mode cleanup exist.".clone())
+            ev.push("Managed sidecar routing-intent setup uses a Switchboard-owned config marker with Doctor verification, rollback, and Off mode cleanup while provider choices remain manual.".clone())
+        }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "goose" {
+        let bin = wd_find_binary(wd_cm_p1("goose".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p1(wd_joinp(wd_joinp(home.clone(), ".config".clone()), "goose".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("Goose".clone(), bin.clone(), surfaces.clone(), "Managed Switchboard-owned routing-intent sidecar and read-only Repo Memory MCP bridge use exact confirmation, Doctor verification, rollback, and Off mode cleanup while provider routing remains manual.".clone(), installed, "Detected. Switchboard can manage its isolated Goose routing-intent sidecar and read-only Repo Memory MCP bridge; provider, model, credentials, and account settings remain manual.".clone())
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "qwen_code" {
+        let bin = wd_find_binary(wd_cm_p2("qwen".clone(), "qwen-code".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(home.clone(), ".qwen".clone()), wd_joinp(wd_joinp(home.clone(), ".config".clone()), "qwen".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("Qwen Code".clone(), bin.clone(), surfaces.clone(), "Managed sidecar routing-intent setup uses a Switchboard-owned config marker with Doctor verification, rollback, and Off mode cleanup while model/account choices remain manual.".clone(), installed, "Detected. Switchboard can manage the Qwen Code routing-intent sidecar while keeping model and account setup manual.".clone())
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "amazon_q" {
+        let bin = wd_find_binary(wd_cm_p1("q".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(wd_joinp(home.clone(), ".aws".clone()), "amazonq".clone()), wd_joinp(wd_joinp(home.clone(), ".config".clone()), "amazon-q".clone())))
+        let installed = bin is .Some(_) || surfaces.len() > 0u64
+        let ev = wd_cm_planned_evidence("Amazon Q".clone(), bin.clone(), surfaces.clone(), "Managed sidecar routing-intent setup uses a Switchboard-owned config marker with Doctor verification, rollback, and Off mode cleanup while AWS auth, provider, and workspace choices remain manual.".clone(), installed, "Detected. Switchboard can manage the Amazon Q routing-intent sidecar while keeping AWS and Amazon Q account state manual.".clone())
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "windsurf" {
+        let app = "/Applications/Windsurf.app".clone()
+        let app_ok = wd_path_exists(app.clone())
+        let cmd = wd_find_binary(wd_cm_p1("windsurf".clone()))
+        let root = wd_joinp(wd_joinp(home.clone(), ".config".clone()), "Windsurf".clone())
+        let surfaces = wd_cm_surfaces(wd_cm_p1(root))
+        let settings_files = wd_cm_editor_settings_files(surfaces.clone())
+        let installed = app_ok || cmd is .Some(_) || surfaces.len() > 0u64
+        let ev: Vec<str> = Vec.new<str>()
+        if !installed {
+            ev.push("Not detected on machine yet.".clone())
+        } else {
+            if app_ok { ev.push("Windsurf app: ${app}".clone()) }
+            else if cmd is .Some(p) { ev.push("Windsurf app: command ${p}".clone()) }
+            if surfaces.len() == 0u64 { ev.push("Windsurf settings: none detected yet.".clone()) }
+            else { ev.push("Windsurf settings: ${wd_cm_join_surfaces(surfaces.clone())}".clone()) }
+            if settings_files.len() == 0u64 { ev.push("Windsurf settings files: none detected yet.".clone()) }
+            else { ev.push("Windsurf settings files: ${wd_cm_join_surfaces(settings_files.clone())}".clone()) }
+            ev.push("Managed Windsurf settings routing uses settings parse, dry-run diff, backup, Doctor verification, rollback, and Off mode cleanup.".clone())
+            ev.push("Detected. Switchboard can manage Windsurf editor settings routing with backup, verification, rollback, and Off mode cleanup.".clone())
+        }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    if id == "zed_ai" {
+        let app = "/Applications/Zed.app".clone()
+        let app_ok = wd_path_exists(app.clone())
+        let cmd = wd_find_binary(wd_cm_p1("zed".clone()))
+        let surfaces = wd_cm_surfaces(wd_cm_p2(wd_joinp(wd_joinp(home.clone(), ".config".clone()), "zed".clone()), wd_joinp(wd_joinp(wd_joinp(home.clone(), "Library".clone()), "Application Support".clone()), "Zed".clone())))
+        let installed = app_ok || cmd is .Some(_) || surfaces.len() > 0u64
+        let ev: Vec<str> = Vec.new<str>()
+        if !installed {
+            ev.push("Not detected on machine yet.".clone())
+        } else {
+            if app_ok { ev.push("Zed app: ${app}".clone()) }
+            else if cmd is .Some(p) { ev.push("Zed app: command ${p}".clone()) }
+            if surfaces.len() == 0u64 { ev.push("Zed assistant settings: none detected yet.".clone()) }
+            else { ev.push("Zed assistant settings: ${wd_cm_join_surfaces(surfaces.clone())}".clone()) }
+            ev.push("Managed Zed settings routing uses lossless settings parse, dry-run diff, backup, Doctor verification, rollback, and Off mode cleanup.".clone())
+            ev.push("Detected. Switchboard can manage Zed assistant settings routing with backup, verification, rollback, and Off mode cleanup.".clone())
+        }
+        return WdDetect { installed: installed, evidence: ev, config_surfaces: surfaces }
+    }
+    WdDetect { installed: false, evidence: wd_cm_p1("Not detected on machine yet.".clone()), config_surfaces: Vec.new<str>() }
+}
+
+fn wd_p1s(a: str) -> Vec<str> { wd_cm_p1(a) }
+
+fn wd_p2s(a: str, b: str) -> Vec<str> { wd_cm_p2(a, b) }
+
+fn wd_cm_p1(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v
+}
+
+fn wd_cm_p2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+pub fn wd_claude_settings_env_matches(key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let sc = wd_claude_settings_path()
+    let raw = wd_read_text(sc) ?? "".clone()
+    let root = match wd_json_parse(raw) { .Some(v) => v, .None => return false }
+    match wd_jget(root, "env".clone()) {
+        .Some(envv) => match wd_jget_str(envv, key) {
+            .Some(v) => v == value,
+            .None => false,
+        }
+        .None => false,
+    }
+}
+
+pub fn wd_connector_matches(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let home = wd_home_dir()
+    if id == "claude_code" {
+        let shells = wd_all_shell_names()
+        let i: u64 = 0
+        loop {
+            if i >= shells.len() { break }
+            let p = wd_joinp(home.clone(), shells[i].clone())
+            if wd_marker_block_contains_text(p, "claude_code".clone(), "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767".clone()) { return true }
+            i += 1
+        }
+        return wd_claude_settings_env_matches("ANTHROPIC_BASE_URL".clone(), "http://127.0.0.1:6767".clone())
+    }
+    if id == "codex" { return wd_codex_matches(wd_codex_config_path()) }
+    if id == "gemini_cli" {
+        let shells = wd_all_shell_names()
+        let i: u64 = 0
+        loop {
+            if i >= shells.len() { break }
+            let p = wd_joinp(home.clone(), shells[i].clone())
+            if wd_marker_block_contains_text(p, "gemini_cli".clone(), "GOOGLE_GEMINI_BASE_URL".clone()) { return true }
+            i += 1
+        }
+        return wd_sidecar_matches("gemini_cli".clone())
+    }
+    if id == "opencode" { return wd_opencode_matches(wd_opencode_config_path()) }
+    if id == "cursor" { return wd_sidecar_matches("cursor".clone()) }
+    if id == "grok_cli" { return wd_grok_matches(wd_grok_config_path()) || wd_sidecar_matches("grok_cli".clone()) }
+    if id == "aider" { return wd_aider_matches(wd_aider_config_path()) || wd_sidecar_matches("aider".clone()) }
+    if id == "continue" { return wd_continue_matches(wd_continue_config_path()) || wd_sidecar_matches("continue".clone()) }
+    if id == "goose" { return wd_goose_matches(wd_goose_config_path()) || wd_sidecar_matches("goose".clone()) }
+    if id == "qwen_code" { return wd_sidecar_matches("qwen_code".clone()) }
+    if id == "amazon_q" { return wd_sidecar_matches("amazon_q".clone()) }
+    if id == "windsurf" { return wd_json_marker_and_base_url(wd_windsurf_config_path(), "windsurf".clone()) }
+    if id == "zed_ai" { return wd_json_marker_and_base_url(wd_zed_config_path(), "zed".clone()) }
+    false
+}

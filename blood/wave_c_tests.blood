@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Tests for wave_c: LMcache/plugin/gateway/semantic gates + Repo Memory MCP.
 
 fn t_arm() -> WcCacheArm {
@@ -606,14 +605,16 @@ test "gateway local probe statuses not-eligible unreachable reachable" {
 }
 
 test "gateway JSON eval handles env map and errors" {
-    let raw = "{\"profileId\":\"cloudflare-ai-gateway\",\"env\":{\"CLOUDFLARE_AI_GATEWAY_BASE_URL\":\"https://x\"}}"
-    let out = t_res(wc_gateway_eval_json_text(raw))
-    assert out.contains("\"present\":true")
-    assert out.contains("\"present\":false")
-    let bad = "{\"profileId\":\"nope\"}"
-    match wc_gateway_eval_json_text(bad) {
-        .Ok(s) => assert false
-        .Err(e) => assert e == "Unknown gateway profile."
+    provide { std.sys.Host } {
+        let raw = "{\"profileId\":\"cloudflare-ai-gateway\",\"env\":{\"CLOUDFLARE_AI_GATEWAY_BASE_URL\":\"https://x\"}}"
+        let out = t_res(wc_gateway_eval_json_text(raw))
+        assert out.contains("\"present\":true")
+        assert out.contains("\"present\":false")
+        let bad = "{\"profileId\":\"nope\"}"
+        match wc_gateway_eval_json_text(bad) {
+            .Ok(s) => assert false
+            .Err(e) => assert e == "Unknown gateway profile."
+        }
     }
 }
 
@@ -901,4 +902,447 @@ test "mcp receipt json is sorted pretty and read-only descriptor" {
     assert receipt.contains("\"version\": \"1\"")
     assert receipt.contains("\"command\": \"/usr/bin/node /app/repo-intelligence.mjs --mcp-serve\"")
     assert receipt.contains("\"descriptorPath\": \"/data/headroom/tools/repo-memory.json\"")
+}
+
+// ---------------- real gateway TCP probe ----------------
+
+test "gateway real tcp probe reaches local listener and closed port is unreachable" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { backlog: 8 })?
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+        assert wc_gateway_probe_loopback_tcp("127.0.0.1".clone(), port.to_u64())
+        std.sys.Net.close_quiet(move listener)
+        assert !wc_gateway_probe_loopback_tcp("127.0.0.1".clone(), port.to_u64())
+        assert !wc_gateway_probe_loopback_tcp("127.0.0.1".clone(), 99_999u64)
+        assert !wc_gateway_probe_loopback_tcp("not-an-ip".clone(), 4_000u64)
+    }
+}
+
+test "gateway live probe honors pure override and performs live connect when absent" {
+    provide { std.sys.Host } {
+        let env = t_env({
+            let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+            v.push(t_pair("LITELLM_BASE_URL".clone(), "http://127.0.0.1:1/v1".clone()))
+            v
+        })
+        match wc_gateway_readiness_probe("litellm-local-cache".clone(), true, .Some(true), env.clone()) {
+            .Ok(r) => assert r.connectivity.status == "reachable"
+            .Err(e) => assert false
+        }
+        match wc_gateway_readiness_probe("litellm-local-cache".clone(), true, .Some(false), env.clone()) {
+            .Ok(r) => assert r.connectivity.status == "unreachable"
+            .Err(e) => assert false
+        }
+        match wc_gateway_readiness_probe("litellm-local-cache".clone(), true, .None, env) {
+            .Ok(r) => assert r.connectivity.status == "unreachable"
+            .Err(e) => assert false
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { backlog: 8 })?
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+        let live_env = t_env({
+            let v: Vec<WcEnvPair> = Vec.new<WcEnvPair>()
+            v.push(t_pair("LITELLM_BASE_URL".clone(), "http://127.0.0.1:${port}/v1".clone()))
+            v
+        })
+        match wc_gateway_readiness_probe("litellm-local-cache".clone(), true, .None, live_env) {
+            .Ok(r) => assert r.connectivity.status == "reachable"
+            .Err(e) => assert false
+        }
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "gateway JSON eval live probe checks real loopback listener" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { backlog: 8 })?
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+        let raw = "{\"profileId\":\"litellm-local-cache\",\"runLocalConnectivity\":true,\"env\":{\"LITELLM_BASE_URL\":\"http://127.0.0.1:${port}/v1\"}}"
+        let out = t_res(wc_gateway_eval_json_text(raw))
+        assert out.contains("\"status\":\"reachable\"")
+        std.sys.Net.close_quiet(move listener)
+        let closed = "{\"profileId\":\"litellm-local-cache\",\"runLocalConnectivity\":true,\"env\":{\"LITELLM_BASE_URL\":\"http://127.0.0.1:${port}/v1\"}}"
+        let out2 = t_res(wc_gateway_eval_json_text(closed))
+        assert out2.contains("\"status\":\"unreachable\"")
+    }
+}
+
+// ---------------- scannedAt ----------------
+
+test "scannedAt iso8601 formatting and explicit override preservation" {
+    provide { std.sys.Host } {
+        assert std.time.format_rfc3339(std.time.Timestamp { ns: 0i64 }) == "1970-01-01T00:00:00Z"
+        let now = wc_now_iso()
+        assert now.len() >= 20u64
+        assert now.contains("T")
+        assert now.ends_with("Z")
+        let snap = WcMcpSnapshot { clients_scanned: Vec.new<str>(), servers: Vec.new<WcMcpServerEntry>(), notes: Vec.new<str>() }
+        assert wc_registry_json(snap.clone(), now.clone()).contains("\"scannedAt\":\"${now}\"")
+        assert wc_registry_json(snap, "T".clone()).contains("\"scannedAt\":\"T\"")
+    }
+}
+
+// ---------------- serde parse-note detail ----------------
+
+test "serde detail expected value key colon and trailing characters" {
+    assert wc_serde_json_error("{ broken".clone()) == "key must be a string at line 1 column 3"
+    assert wc_serde_json_error("{\"a\": }".clone()) == "expected value at line 1 column 7"
+    assert wc_serde_json_error("{\"a\" 1}".clone()) == "expected `:` at line 1 column 6"
+    assert wc_serde_json_error("[]x".clone()) == "trailing characters at line 1 column 3"
+    assert wc_serde_json_error("[1,2]".clone()) == ""
+}
+
+test "serde detail eof object list string value and trailing commas" {
+    assert wc_serde_json_error("".clone()) == "EOF while parsing a value at line 1 column 0"
+    assert wc_serde_json_error("{".clone()) == "EOF while parsing an object at line 1 column 1"
+    assert wc_serde_json_error("{\"a\": [1,2".clone()) == "EOF while parsing a list at line 1 column 10"
+    assert wc_serde_json_error("\"unterminated".clone()) == "EOF while parsing a string at line 1 column 13"
+    assert wc_serde_json_error("{\"a\":1,}".clone()) == "trailing comma at line 1 column 8"
+    assert wc_serde_json_error("[1,]".clone()) == "trailing comma at line 1 column 4"
+}
+
+test "serde detail number ident escape surrogate and string control" {
+    assert wc_serde_json_error("{\"a\": 01}".clone()) == "invalid number at line 1 column 8"
+    assert wc_serde_json_error("{\"a\": 1e999}".clone()) == "number out of range at line 1 column 11"
+    assert wc_serde_json_error("{\"a\": tru}".clone()) == "expected ident at line 1 column 10"
+    assert wc_serde_json_error("{\"a\": truex}".clone()) == "expected `,` or `}` at line 1 column 11"
+    assert wc_serde_json_error("{\"a\":\"\\q\"}".clone()) == "invalid escape at line 1 column 8"
+    assert wc_serde_json_error("{\"a\": \"\\uD800X\"}".clone()) == "unexpected end of hex escape at line 1 column 14"
+}
+
+test "serde detail multiline line column positions" {
+    assert wc_serde_json_error("\n\n {\"a\": }".clone()) == "expected value at line 3 column 8"
+    assert wc_serde_json_error("{\n \"a\": 1,\n}".clone()) == "trailing comma at line 3 column 1"
+    assert wc_serde_json_error("{\"a\": 1}\n x".clone()) == "trailing characters at line 2 column 2"
+    assert wc_serde_json_error("{\"a\":\"x\ny\"}".clone()) == "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"
+}
+
+test "registry parse notes contain serde detail after path for claude and opencode" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-notes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td).clone()
+        let _ = wc_write_text(wc_claude_json_path(home.clone()), "{ broken".clone())
+        let _ = wc_write_text(wc_opencode_config_path(home.clone()), "{\"mcp\": }".clone())
+        let snap = wc_build_registry(home.clone())
+        let claude_note = "could not parse ${wc_claude_json_path(home.clone())}: key must be a string at line 1 column 3"
+        let opencode_note = "could not parse ${wc_opencode_config_path(home.clone())}: expected value at line 1 column 9"
+        assert t_has_reason(snap.notes.clone(), claude_note)
+        assert t_has_reason(snap.notes, opencode_note)
+    }
+}
+
+// ---------------- codex/opencode markers + backup/restore ----------------
+
+test "codex marker install is idempotent and uninstall preserves surrounding config" {
+    let base = "model = \"gpt-5-codex\"\n# keep me\n".clone()
+    let once = wc_codex_install_text(.Some(base.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone())
+    let twice = wc_codex_install_text(.Some(once.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone())
+    assert once == twice
+    assert once.contains(WC_CODEX_MARKER_START)
+    assert once.contains(WC_CODEX_MARKER_END)
+    let removed = t_opt(wc_codex_uninstall_text(.Some(once)))
+    assert !removed.contains(WC_CODEX_MARKER_START)
+    assert removed.contains("model = \"gpt-5-codex\"")
+    assert removed.contains("# keep me")
+}
+
+test "codex backup and restore round trip preserves pre-install config" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-codex-restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td).clone()
+        let path = wc_codex_config_path(home.clone())
+        let original = "model = \"orig\"\n".clone()
+        let _ = wc_write_text(path.clone(), original.clone())
+        let agents: Vec<str> = Vec.new<str>()
+        agents.push("codex".clone())
+        match wc_install_agents(home.clone(), wc_app_data_dir(home.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone(), "200".clone(), agents.clone()) {
+            .Ok(r) => {
+                assert r.agents[0u64].changed
+                assert r.agents[0u64].backup == .Some(wc_backup_path(path.clone(), "200".clone()))
+            }
+            .Err(e) => assert false
+        }
+        let installed = wc_read_text(path.clone()) ?? ""
+        assert installed.contains(WC_CODEX_MARKER_START)
+        match wc_uninstall_agents(home.clone(), wc_app_data_dir(home.clone()), "201".clone(), agents) {
+            .Ok(u) => assert u.agents[0u64].changed
+            .Err(e) => assert false
+        }
+        assert wc_restore_agent(home.clone(), "codex".clone(), wc_backup_path(path.clone(), "200".clone()))
+        assert (wc_read_text(path.clone()) ?? "") == original
+    }
+}
+
+test "opencode backup and restore round trip preserves unrelated keys" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-opencode-restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td).clone()
+        let path = wc_opencode_config_path(home.clone())
+        let original = "{\"theme\":\"x\",\"mcp\":{\"other\":{\"type\":\"remote\",\"url\":\"https://mcp.example.net/api\"}}}".clone()
+        let _ = wc_write_text(path.clone(), original.clone())
+        let agents: Vec<str> = Vec.new<str>()
+        agents.push("opencode".clone())
+        match wc_install_agents(home.clone(), wc_app_data_dir(home.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone(), "210".clone(), agents.clone()) {
+            .Ok(r) => assert r.agents[0u64].changed
+            .Err(e) => assert false
+        }
+        let installed = wc_read_text(path.clone()) ?? ""
+        assert installed.contains("\"repo-memory\"")
+        assert installed.contains("\"other\"")
+        match wc_uninstall_agents(home.clone(), wc_app_data_dir(home.clone()), "211".clone(), agents) {
+            .Ok(u) => assert u.agents[0u64].changed
+            .Err(e) => assert false
+        }
+        assert wc_restore_agent(home.clone(), "opencode".clone(), wc_backup_path(path.clone(), "210".clone()))
+        assert (wc_read_text(path) ?? "") == original
+    }
+}
+
+test "install all agents backs up existing configs descriptor and reports paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-all-backup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td).clone()
+        let _ = wc_write_text(wc_claude_json_path(home.clone()), "{\"theme\":\"dark\"}".clone())
+        let _ = wc_write_text(wc_codex_config_path(home.clone()), "model = \"x\"\n".clone())
+        let _ = wc_write_text(wc_opencode_config_path(home.clone()), "{\"theme\":\"y\"}".clone())
+        let descriptor = wc_descriptor_path(wc_app_data_dir(home.clone()))
+        let _ = wc_write_text(descriptor.clone(), "{\"old\":true}".clone())
+        let agents: Vec<str> = Vec.new<str>()
+        agents.push("claude".clone())
+        agents.push("codex".clone())
+        agents.push("opencode".clone())
+        match wc_install_agents(home.clone(), wc_app_data_dir(home.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone(), "300".clone(), agents) {
+            .Ok(r) => {
+                assert r.descriptor_changed
+                assert r.descriptor_backup == .Some(wc_backup_path(descriptor, "300".clone()))
+                assert r.agents.len() == 3u64
+                loop (i: u64 = 0) {
+                    if i >= r.agents.len() { break }
+                    assert r.agents[i].changed
+                    assert r.agents[i].backup is .Some
+                    continue(i + 1)
+                }
+            }
+            .Err(e) => assert false
+        }
+    }
+}
+
+test "descriptor backup and removal on uninstall and second install" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-desc-backup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.r#test.TempDir.path(td).clone()
+        let agents: Vec<str> = Vec.new<str>()
+        agents.push("claude".clone())
+        match wc_install_agents(home.clone(), wc_app_data_dir(home.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone(), "1".clone(), agents.clone()) {
+            .Ok(r) => assert r.descriptor_backup is .None
+            .Err(e) => assert false
+        }
+        match wc_install_agents(home.clone(), wc_app_data_dir(home.clone()), "/usr/bin/node".clone(), "/app/r.mjs".clone(), "2".clone(), agents.clone()) {
+            .Ok(r) => assert r.descriptor_backup == .Some(wc_backup_path(wc_descriptor_path(wc_app_data_dir(home.clone())), "2".clone()))
+            .Err(e) => assert false
+        }
+        match wc_uninstall_agents(home.clone(), wc_app_data_dir(home.clone()), "3".clone(), agents) {
+            .Ok(u) => {
+                assert u.descriptor_removed
+                assert u.descriptor_backup is .Some
+                assert wc_path_exists(u.descriptor_backup ?? "".clone())
+            }
+            .Err(e) => assert false
+        }
+        assert !wc_path_exists(wc_descriptor_path(wc_app_data_dir(home.clone())))
+        assert !wc_restore_agent(home.clone(), "claude".clone(), "/no/such/backup".clone())
+    }
+}
+
+// ---------------- HTTP MCP transport ----------------
+
+fn t_http_req(method: str, path: str, body: str, extra: str) -> str {
+    let host = "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: ${body.len()}\r\n${extra}\r\n${body}"
+    host
+}
+
+fn t_http_body(resp: str) -> str {
+    match wc_http_find_sub(resp.clone(), "\r\n\r\n".clone(), 0u64) {
+        .Some(i) => resp[i + 4u64..resp.len()].clone()
+        .None => "".clone()
+    }
+}
+
+test "http expected total parses content length and incomplete headers" {
+    let h = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello".clone()
+    assert wc_http_expected_total(h.clone()) == .Some(h.len())
+    let inc = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n".clone()
+    assert wc_http_expected_total(inc) is .None
+    let l = "POST /mcp HTTP/1.1\r\ncontent-length: 0\r\n\r\n".clone()
+    assert wc_http_expected_total(l.clone()) == .Some(l.len())
+}
+
+test "http parse request extracts method path headers and body" {
+    let raw = t_http_req("POST".clone(), "/mcp?x=1".clone(), "{\"a\":1}".clone(), "Content-Type: application/json\r\n".clone())
+    match wc_http_parse_request(raw) {
+        .Ok(r) => {
+            assert r.method == "post"
+            assert r.path == "/mcp"
+            assert r.target == "/mcp?x=1"
+            assert r.body == "{\"a\":1}"
+            assert wc_http_header(r.clone(), "host".clone()) == .Some("127.0.0.1:8787".clone())
+            assert wc_http_header(r, "content-type".clone()) == .Some("application/json".clone())
+        }
+        .Err(e) => assert false
+    }
+    assert wc_http_parse_request("".clone()) is .Err
+}
+
+test "http host validation allows loopback and rejects external host" {
+    assert wc_http_host_allowed("127.0.0.1".clone())
+    assert wc_http_host_allowed("127.0.0.1:8787".clone())
+    assert wc_http_host_allowed("localhost:8787".clone())
+    assert wc_http_host_allowed("[::1]:8787".clone())
+    assert wc_http_host_allowed("127.10.20.30".clone())
+    assert wc_http_host_allowed("".clone())
+    assert !wc_http_host_allowed("example.com".clone())
+    assert !wc_http_host_allowed("10.0.0.1:8787".clone())
+    assert !wc_http_host_allowed("127.0.0.999".clone())
+}
+
+test "http precheck rejects browser origin and non-loopback host" {
+    let raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\nContent-Length: 2\r\n\r\n{}".clone()
+    match wc_http_parse_request(raw) {
+        .Ok(req) => {
+            assert wc_http_reject_origin(req.clone())
+            match wc_http_route_precheck(req) {
+                .Some(r) => {
+                    assert r.starts_with("HTTP/1.1 403")
+                    assert t_http_body(r).contains("browser Origin rejected")
+                }
+                .None => assert false
+            }
+        }
+        .Err(e) => assert false
+    }
+    let raw2 = "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 2\r\n\r\n{}".clone()
+    match wc_http_parse_request(raw2) {
+        .Ok(req) => match wc_http_route_precheck(req) {
+            .Some(r) => assert r.starts_with("HTTP/1.1 403")
+            .None => assert false
+        }
+        .Err(e) => assert false
+    }
+}
+
+test "http response builder sets status content length and connection close" {
+    let r = wc_http_response(201u16, "Created".clone(), "text/plain".clone(), "hello".clone())
+    assert r.starts_with("HTTP/1.1 201 Created\r\n")
+    assert r.contains("Content-Type: text/plain\r\n")
+    assert r.contains("Content-Length: 5\r\n")
+    assert r.contains("Connection: close\r\n")
+    assert t_http_body(r) == "hello"
+}
+
+test "http dispatch initialize and tools list match stdio bytes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-http-dispatch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo = std.r#test.TempDir.path(td).clone()
+        let _ = wc_write_text("${repo}/src/app.js".clone(), "export function add(a,b) { return a + b; }\n".clone())
+        let _ = wc_write_text("${repo}/README.md".clone(), "# Demo\n".clone())
+        let summary = build_summary(repo.clone())?
+        let bodies: Vec<str> = Vec.new<str>()
+        bodies.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}".clone())
+        bodies.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}".clone())
+        loop (i: u64 = 0) {
+            if i >= bodies.len() { break }
+            let raw = t_http_req("POST".clone(), "/mcp".clone(), bodies[i].clone(), "Content-Type: application/json\r\n".clone())
+            let resp = wc_mcp_http_handle(summary.clone(), raw)
+            assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+            let got = t_http_body(resp)
+            let expected = t_opt(mcp_handle_line(summary.clone(), bodies[i].clone()))
+            assert got == expected
+            continue(i + 1)
+        }
+    }
+}
+
+test "http dispatch tools call all six tools match stdio bytes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-http-tools")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo = std.r#test.TempDir.path(td).clone()
+        let _ = wc_write_text("${repo}/src/app.js".clone(), "export function add(a,b) { return a + b; }\n".clone())
+        let _ = wc_write_text("${repo}/tests/app.test.js".clone(), "import { add } from \"../src/app.js\";\n".clone())
+        let _ = wc_write_text("${repo}/package.json".clone(), "{\"name\":\"demo\"}\n".clone())
+        let summary = build_summary(repo.clone())?
+        let reqs: Vec<str> = Vec.new<str>()
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.list_context_packs\"}}".clone())
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.build_context_pack\",\"arguments\":{\"packId\":\"implementation\",\"task\":\"app\",\"budget_tokens\":100}}}".clone())
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"switchboard.get_repo_graph_summary\"}}".clone())
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_context_pack\",\"arguments\":{\"packId\":\"implementation\"}}}".clone())
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_symbol_lookup\",\"arguments\":{\"query\":\"add\"}}}".clone())
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_dependents_of\",\"arguments\":{\"target\":\"app\"}}}".clone())
+        loop (i: u64 = 0) {
+            if i >= reqs.len() { break }
+            let raw = t_http_req("POST".clone(), "/mcp".clone(), reqs[i].clone(), "".clone())
+            let resp = wc_mcp_http_handle(summary.clone(), raw)
+            assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+            assert t_http_body(resp) == t_opt(mcp_handle_line(summary.clone(), reqs[i].clone()))
+            continue(i + 1)
+        }
+    }
+}
+
+test "http notifications return 202 and JSON-RPC errors match stdio" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-http-notify")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo = std.r#test.TempDir.path(td).clone()
+        let _ = wc_write_text("${repo}/a.md".clone(), "# A\n".clone())
+        let summary = build_summary(repo.clone())?
+        let notify = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}".clone()
+        let resp = wc_mcp_http_handle(summary.clone(), t_http_req("POST".clone(), "/mcp".clone(), notify.clone(), "".clone()))
+        assert resp.starts_with("HTTP/1.1 202 Accepted\r\n")
+        assert t_http_body(resp).len() == 0u64
+        let bogus = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"bogus/method\"}".clone()
+        let resp2 = wc_mcp_http_handle(summary.clone(), t_http_req("POST".clone(), "/mcp".clone(), bogus.clone(), "".clone()))
+        assert resp2.starts_with("HTTP/1.1 200 OK\r\n")
+        assert t_http_body(resp2) == t_opt(mcp_handle_line(summary.clone(), bogus))
+        let bad = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_symbol_lookup\",\"arguments\":{\"depth\":4}}}".clone()
+        let resp3 = wc_mcp_http_handle(summary.clone(), t_http_req("POST".clone(), "/mcp".clone(), bad.clone(), "".clone()))
+        assert t_http_body(resp3) == t_opt(mcp_handle_line(summary, bad))
+    }
+}
+
+test "http health sse get route and unsupported method responses" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("wc-http-routes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo = std.r#test.TempDir.path(td).clone()
+        let _ = wc_write_text("${repo}/a.md".clone(), "# A\n".clone())
+        let summary = build_summary(repo.clone())?
+        let health = wc_mcp_http_handle(summary.clone(), "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".clone())
+        assert health.starts_with("HTTP/1.1 200 OK\r\n")
+        assert t_http_body(health).contains("\"readOnly\":true")
+        let sse = wc_mcp_http_handle(summary.clone(), "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n".clone())
+        assert sse.contains("Content-Type: text/event-stream\r\n")
+        assert t_http_body(sse).contains("repo-memory mcp ready")
+        let plain = wc_mcp_http_handle(summary.clone(), "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".clone())
+        assert plain.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+        let notfound = wc_mcp_http_handle(summary.clone(), t_http_req("POST".clone(), "/nope".clone(), "{}".clone(), "".clone()))
+        assert notfound.starts_with("HTTP/1.1 404 Not Found\r\n")
+        let badreq = wc_mcp_http_handle(summary, "not a request".clone())
+        assert badreq.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}
+
+test "http parse request handles lower-case content length and only body bytes" {
+    let raw = "POST /mcp HTTP/1.1\r\nhost: localhost\r\ncontent-length: 2\r\n\r\n{}EXTRA".clone()
+    assert wc_http_expected_total(raw.clone()) == .Some(raw.len() - 5u64)
+    match wc_http_parse_request(raw) {
+        .Ok(req) => assert req.body == "{}EXTRA"
+        .Err(e) => assert false
+    }
 }

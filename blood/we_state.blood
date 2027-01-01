@@ -1,0 +1,650 @@
+namespace switchboard
+
+// Port of the DashboardState shaping in state/app_state_pricing.rs
+// (build_dashboard) plus the pure state/savings.rs helpers it depends on:
+// savings snapshot baseline, stats session overrides, output reduction,
+// history daily/hourly point conversion and merge_daily_savings /
+// merge_hourly_savings, launch profile and terms constants, weekly totals and
+// lifetime milestones. SavingsTracker::observe (the internal counter state
+// machine) is supplied through the fixture `tracker` object.
+
+pub const WE_REQUIRED_TERMS_VERSION: u64 = 2u64
+
+pub fn we_stat_u64(v: WeJVal, key: str) -> WeJVal {
+    WeJVal.Num("${we_u64(v, key)}")
+}
+
+pub fn we_i_stat(v: WeJVal, key: str) -> WeJVal {
+    WeJVal.Num("${we_i64(v, key)}")
+}
+
+pub fn we_f_stat(v: WeJVal, key: str) -> WeJVal {
+    WeJVal.Num(we_format_f64(we_f(v, key)))
+}
+
+pub fn we_j_has(v: WeJVal, key: str) -> bool {
+    we_jfield(v.clone(), key).is_some()
+}
+
+// ---------- canonical model shaping ----------
+
+pub fn we_canon_stage(v: WeJVal) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "stageId".clone(), val: WeJVal.Str(we_s_or(v.clone(), "stageId".clone(), "".clone())) })
+    f.push(WeJMember { key: "stageName".clone(), val: WeJVal.Str(we_s_or(v.clone(), "stageName".clone(), "".clone())) })
+    f.push(WeJMember { key: "applied".clone(), val: WeJVal.Bool(we_b(v.clone(), "applied".clone(), false)) })
+    f.push(WeJMember { key: "estimatedTokensSaved".clone(), val: WeJVal.Num("${we_u64(v.clone(), "estimatedTokensSaved".clone())}") })
+    f.push(WeJMember { key: "addedLatencyMs".clone(), val: WeJVal.Num("${we_u64(v.clone(), "addedLatencyMs".clone())}") })
+    f.push(WeJMember { key: "notes".clone(), val: we_str_vec_json(we_s_arr(v, "notes".clone())) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_usage(v: WeJVal) -> WeJVal {
+    let stages_in = we_arr(v.clone(), "stages".clone())
+    let stages: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= stages_in.len() { break }
+        stages.push(we_canon_stage(stages_in[i].clone()))
+        continue(i + 1)
+    }
+    let outcome_raw = we_s_or(v.clone(), "outcome".clone(), "success".clone())
+    let outcome = if outcome_raw == "bypassed" || outcome_raw == "error" { outcome_raw } else { "success".clone() }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_s_or(v.clone(), "id".clone(), "".clone())) })
+    f.push(WeJMember { key: "timestamp".clone(), val: WeJVal.Str(we_s_or(v.clone(), "timestamp".clone(), "".clone())) })
+    f.push(WeJMember { key: "client".clone(), val: WeJVal.Str(we_s_or(v.clone(), "client".clone(), "".clone())) })
+    f.push(WeJMember { key: "workspace".clone(), val: WeJVal.Str(we_s_or(v.clone(), "workspace".clone(), "".clone())) })
+    f.push(WeJMember { key: "upstreamTarget".clone(), val: WeJVal.Str(we_s_or(v.clone(), "upstreamTarget".clone(), "".clone())) })
+    f.push(WeJMember { key: "stages".clone(), val: WeJVal.Arr(stages) })
+    f.push(WeJMember { key: "estimatedInputTokens".clone(), val: WeJVal.Num("${we_u64(v.clone(), "estimatedInputTokens".clone())}") })
+    f.push(WeJMember { key: "estimatedOutputTokens".clone(), val: WeJVal.Num("${we_u64(v.clone(), "estimatedOutputTokens".clone())}") })
+    f.push(WeJMember { key: "estimatedCostSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(we_f(v.clone(), "estimatedCostSavingsUsd".clone()))) })
+    f.push(WeJMember { key: "latencyMs".clone(), val: WeJVal.Num("${we_u64(v.clone(), "latencyMs".clone())}") })
+    f.push(WeJMember { key: "outcome".clone(), val: WeJVal.Str(outcome) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_tool(v: WeJVal) -> WeJVal {
+    let status_raw = we_s_or(v.clone(), "status".clone(), "not_installed".clone())
+    let status = if status_raw == "installing" || status_raw == "healthy" || status_raw == "degraded" { status_raw } else { "not_installed".clone() }
+    let checksum = match we_jfield(v.clone(), "checksum".clone()) {
+        .Some(WeJVal.Str(s)) => WeJVal.Str(s),
+        _ => WeJVal.Null,
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_s_or(v.clone(), "id".clone(), "".clone())) })
+    f.push(WeJMember { key: "name".clone(), val: WeJVal.Str(we_s_or(v.clone(), "name".clone(), "".clone())) })
+    f.push(WeJMember { key: "description".clone(), val: WeJVal.Str(we_s_or(v.clone(), "description".clone(), "".clone())) })
+    f.push(WeJMember { key: "runtime".clone(), val: WeJVal.Str(we_s_or(v.clone(), "runtime".clone(), "".clone())) })
+    f.push(WeJMember { key: "required".clone(), val: WeJVal.Bool(we_b(v.clone(), "required".clone(), false)) })
+    f.push(WeJMember { key: "enabled".clone(), val: WeJVal.Bool(we_b(v.clone(), "enabled".clone(), false)) })
+    f.push(WeJMember { key: "status".clone(), val: WeJVal.Str(status) })
+    f.push(WeJMember { key: "sourceUrl".clone(), val: WeJVal.Str(we_s_or(v.clone(), "sourceUrl".clone(), "".clone())) })
+    f.push(WeJMember { key: "version".clone(), val: WeJVal.Str(we_s_or(v.clone(), "version".clone(), "".clone())) })
+    f.push(WeJMember { key: "checksum".clone(), val: checksum })
+    match we_jfield(v.clone(), "metadata".clone()) {
+        .Some(m) => { if !we_jis_null(m.clone()) { f.push(WeJMember { key: "metadata".clone(), val: m }) } }
+        .None => {}
+    }
+    WeJVal.Obj(f)
+}
+
+pub fn we_jis_null(v: WeJVal) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+pub fn we_canon_client(v: WeJVal) -> WeJVal {
+    let health_raw = we_s_or(v.clone(), "health".clone(), "not_detected".clone())
+    let health = if health_raw == "healthy" || health_raw == "attention" { health_raw } else { "not_detected".clone() }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_s_or(v.clone(), "id".clone(), "".clone())) })
+    f.push(WeJMember { key: "name".clone(), val: WeJVal.Str(we_s_or(v.clone(), "name".clone(), "".clone())) })
+    f.push(WeJMember { key: "installed".clone(), val: WeJVal.Bool(we_b(v.clone(), "installed".clone(), false)) })
+    f.push(WeJMember { key: "configured".clone(), val: WeJVal.Bool(we_b(v.clone(), "configured".clone(), false)) })
+    f.push(WeJMember { key: "health".clone(), val: WeJVal.Str(health) })
+    f.push(WeJMember { key: "notes".clone(), val: we_str_vec_json(we_s_arr(v, "notes".clone())) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_canon_insight(v: WeJVal) -> WeJVal {
+    let cat_raw = we_s_or(v.clone(), "category".clone(), "savings".clone())
+    let cat = if cat_raw == "workflow" || cat_raw == "health" { cat_raw } else { "savings".clone() }
+    let sev_raw = we_s_or(v.clone(), "severity".clone(), "info".clone())
+    let sev = if sev_raw == "warning" || sev_raw == "critical" { sev_raw } else { "info".clone() }
+    let ws = match we_jfield(v.clone(), "relatedWorkspace".clone()) {
+        .Some(WeJVal.Str(s)) => WeJVal.Str(s),
+        _ => WeJVal.Null,
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "id".clone(), val: WeJVal.Str(we_s_or(v.clone(), "id".clone(), "".clone())) })
+    f.push(WeJMember { key: "category".clone(), val: WeJVal.Str(cat) })
+    f.push(WeJMember { key: "severity".clone(), val: WeJVal.Str(sev) })
+    f.push(WeJMember { key: "title".clone(), val: WeJVal.Str(we_s_or(v.clone(), "title".clone(), "".clone())) })
+    f.push(WeJMember { key: "recommendation".clone(), val: WeJVal.Str(we_s_or(v.clone(), "recommendation".clone(), "".clone())) })
+    f.push(WeJMember { key: "evidence".clone(), val: WeJVal.Str(we_s_or(v.clone(), "evidence".clone(), "".clone())) })
+    f.push(WeJMember { key: "relatedWorkspace".clone(), val: ws })
+    WeJVal.Obj(f)
+}
+
+// ---------- daily / hourly savings points ----------
+
+pub fn we_daily_point_json(date: str, savings_usd: f64, tokens_saved: u64, actual_cost: f64, tokens_sent: u64) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "date".clone(), val: WeJVal.Str(date.clone()) })
+    f.push(WeJMember { key: "estimatedSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(savings_usd)) })
+    f.push(WeJMember { key: "estimatedTokensSaved".clone(), val: WeJVal.Num("${tokens_saved}") })
+    f.push(WeJMember { key: "actualCostUsd".clone(), val: WeJVal.Num(we_format_f64(actual_cost)) })
+    f.push(WeJMember { key: "totalTokensSent".clone(), val: WeJVal.Num("${tokens_sent}") })
+    WeJVal.Obj(f)
+}
+
+pub fn we_provider_point_json(provider: str, savings_usd: f64, tokens_saved: u64, actual_cost: f64, tokens_sent: u64) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "provider".clone(), val: WeJVal.Str(provider.clone()) })
+    f.push(WeJMember { key: "estimatedSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(savings_usd)) })
+    f.push(WeJMember { key: "estimatedTokensSaved".clone(), val: WeJVal.Num("${tokens_saved}") })
+    f.push(WeJMember { key: "actualCostUsd".clone(), val: WeJVal.Num(we_format_f64(actual_cost)) })
+    f.push(WeJMember { key: "totalTokensSent".clone(), val: WeJVal.Num("${tokens_sent}") })
+    WeJVal.Obj(f)
+}
+
+pub fn we_hourly_point_json(hour: str, savings_usd: f64, tokens_saved: u64, actual_cost: f64, tokens_sent: u64, by_provider: Vec<WeJVal>) -> WeJVal {
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "hour".clone(), val: WeJVal.Str(hour.clone()) })
+    f.push(WeJMember { key: "estimatedSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(savings_usd)) })
+    f.push(WeJMember { key: "estimatedTokensSaved".clone(), val: WeJVal.Num("${tokens_saved}") })
+    f.push(WeJMember { key: "actualCostUsd".clone(), val: WeJVal.Num(we_format_f64(actual_cost)) })
+    f.push(WeJMember { key: "totalTokensSent".clone(), val: WeJVal.Num("${tokens_sent}") })
+    f.push(WeJMember { key: "byProvider".clone(), val: WeJVal.Arr(by_provider.clone()) })
+    WeJVal.Obj(f)
+}
+
+pub fn we_daily_point_from_fixture(v: WeJVal) -> WeJVal {
+    we_daily_point_json(
+        we_s_or(v.clone(), "date".clone(), "".clone()),
+        we_f(v.clone(), "estimatedSavingsUsd".clone()),
+        we_u64(v.clone(), "estimatedTokensSaved".clone()),
+        we_f(v.clone(), "actualCostUsd".clone()),
+        we_u64(v.clone(), "totalTokensSent".clone()),
+    )
+}
+
+pub fn we_hourly_point_from_fixture(v: WeJVal) -> WeJVal {
+    let bp_in = we_arr(v.clone(), "byProvider".clone())
+    let bp: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= bp_in.len() { break }
+        let p = bp_in[i].clone()
+        bp.push(we_provider_point_json(
+            we_s_or(p.clone(), "provider".clone(), "".clone()),
+            we_f(p.clone(), "estimatedSavingsUsd".clone()),
+            we_u64(p.clone(), "estimatedTokensSaved".clone()),
+            we_f(p.clone(), "actualCostUsd".clone()),
+            we_u64(p.clone(), "totalTokensSent".clone()),
+        ))
+        continue(i + 1)
+    }
+    we_hourly_point_json(
+        we_s_or(v.clone(), "hour".clone(), "".clone()),
+        we_f(v.clone(), "estimatedSavingsUsd".clone()),
+        we_u64(v.clone(), "estimatedTokensSaved".clone()),
+        we_f(v.clone(), "actualCostUsd".clone()),
+        we_u64(v.clone(), "totalTokensSent".clone()),
+        bp,
+    )
+}
+
+// history rollup points -> DailySavingsPoint / HourlySavingsPoint (chrono Local keys)
+pub fn we_history_daily_points(history: WeJVal) -> Vec<WeJVal> needs { std.sys.Clock } {
+    let pts = we_arr(history, "daily".clone())
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= pts.len() { break }
+        let p = pts[i].clone()
+        let ts = we_s_or(p.clone(), "timestamp".clone(), "".clone())
+        out.push(we_daily_point_json(
+            we_ts_local_day_key(ts),
+            we_f(p.clone(), "compressionSavingsUsdDelta".clone()),
+            we_u64(p.clone(), "tokensSaved".clone()),
+            we_f(p.clone(), "totalInputCostUsdDelta".clone()),
+            we_u64(p.clone(), "totalInputTokensDelta".clone()),
+        ))
+        continue(i + 1)
+    }
+    out
+}
+
+pub fn we_history_hourly_points(history: WeJVal) -> Vec<WeJVal> needs { std.sys.Clock } {
+    let pts = we_arr(history, "hourly".clone())
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= pts.len() { break }
+        let p = pts[i].clone()
+        let ts = we_s_or(p.clone(), "timestamp".clone(), "".clone())
+        let bp_in = we_arr(p.clone(), "byProvider".clone())
+        let bp: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (j: u64 = 0) {
+            if j >= bp_in.len() { break }
+            let q = bp_in[j].clone()
+            bp.push(we_provider_point_json(
+                we_s_or(q.clone(), "provider".clone(), "".clone()),
+                we_f(q.clone(), "compressionSavingsUsdDelta".clone()),
+                we_u64(q.clone(), "tokensSaved".clone()),
+                we_f(q.clone(), "totalInputCostUsdDelta".clone()),
+                we_u64(q.clone(), "totalInputTokensDelta".clone()),
+            ))
+            continue(j + 1)
+        }
+        out.push(we_hourly_point_json(
+            we_ts_local_hour_key(ts),
+            we_f(p.clone(), "compressionSavingsUsdDelta".clone()),
+            we_u64(p.clone(), "tokensSaved".clone()),
+            we_f(p.clone(), "totalInputCostUsdDelta".clone()),
+            we_u64(p.clone(), "totalInputTokensDelta".clone()),
+            bp,
+        ))
+        continue(i + 1)
+    }
+    out
+}
+
+// merge_daily_savings(tracker, history, cutoff_date) -> Vec<DailySavingsPoint>
+pub fn we_merge_daily_savings(tracker: Vec<WeJVal>, history: Vec<WeJVal>, cutoff_date: str) -> Vec<WeJVal> {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= history.len() { break }
+        let p = history[i].clone()
+        let k = we_s_or(p.clone(), "date".clone(), "".clone())
+        if k >= cutoff_date { we_kv_put(mut keys, mut vals, k, p) }
+        continue(i + 1)
+    }
+    loop (j: u64 = 0) {
+        if j >= tracker.len() { break }
+        let p = tracker[j].clone()
+        let k = we_s_or(p.clone(), "date".clone(), "".clone())
+        if k < cutoff_date {
+            we_kv_put(mut keys, mut vals, k, p)
+        } else if !keys.contains(k.clone()) {
+            keys.push(k.clone())
+            vals.push(p.clone())
+        }
+        continue(j + 1)
+    }
+    we_kv_sorted(keys, vals)
+}
+
+pub fn we_merge_hourly_savings(tracker: Vec<WeJVal>, history: Vec<WeJVal>, cutoff_hour: str) -> Vec<WeJVal> {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= history.len() { break }
+        let p = history[i].clone()
+        let k = we_s_or(p.clone(), "hour".clone(), "".clone())
+        if k >= cutoff_hour { we_kv_put(mut keys, mut vals, k, p) }
+        continue(i + 1)
+    }
+    loop (j: u64 = 0) {
+        if j >= tracker.len() { break }
+        let p = tracker[j].clone()
+        let k = we_s_or(p.clone(), "hour".clone(), "".clone())
+        if k < cutoff_hour {
+            we_kv_put(mut keys, mut vals, k, p)
+        } else if !keys.contains(k.clone()) {
+            keys.push(k.clone())
+            vals.push(p.clone())
+        }
+        continue(j + 1)
+    }
+    we_kv_sorted(keys, vals)
+}
+
+pub fn we_kv_put(mut keys: Vec<str>, mut vals: Vec<WeJVal>, k: str, v: WeJVal) {
+    let idx: u64 = loop (i: u64 = 0) {
+        if i >= keys.len() { break std.u64.MAX }
+        if keys[i] == k { break i }
+        continue(i + 1)
+    }
+    if idx == std.u64.MAX {
+        keys.push(k.clone())
+        vals.push(v.clone())
+    } else {
+        vals[idx] = v.clone()
+    }
+}
+
+pub fn we_kv_sorted(keys: Vec<str>, vals: Vec<WeJVal>) -> Vec<WeJVal> {
+    let n = keys.len()
+    let order: Vec<u64> = Vec.new<u64>()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        order.push(i)
+        continue(i + 1)
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        if keys[a] < keys[b] { Ordering.Less }
+        else if keys[a] > keys[b] { Ordering.Greater }
+        else if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let out: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (j: u64 = 0) {
+        if j >= n { break }
+        out.push(vals[order[j]].clone())
+        continue(j + 1)
+    }
+    out
+}
+
+// ---------- tracker snapshot (SavingsTracker::snapshot) ----------
+
+pub fn we_tracker_snapshot_json(tracker: WeJVal) -> WeJVal {
+    let raw_req = we_u64(tracker.clone(), "sessionRequests".clone())
+    let raw_usd = we_f(tracker.clone(), "sessionEstimatedSavingsUsd".clone())
+    let raw_tok = we_u64(tracker.clone(), "sessionEstimatedTokensSaved".clone())
+    let raw_pct = we_f(tracker.clone(), "sessionSavingsPct".clone())
+    let baseline = match we_jfield(tracker.clone(), "baseline".clone()) { .Some(x) => x, .None => WeJVal.Null }
+    let has_baseline = we_jis_obj(baseline.clone())
+    let mut_req = raw_req
+    let mut_usd = raw_usd
+    let mut_tok = raw_tok
+    let mut_pct = raw_pct
+    if has_baseline {
+        let b_req = we_u64(baseline.clone(), "sessionRequests".clone())
+        let b_usd = we_f(baseline.clone(), "sessionEstimatedSavingsUsd".clone())
+        let b_tok = we_u64(baseline.clone(), "sessionEstimatedTokensSaved".clone())
+        let b_sent = we_u64(baseline.clone(), "sessionTotalTokensSent".clone())
+        mut_req = if raw_req > b_req { raw_req - b_req } else { 0u64 }
+        mut_usd = if raw_usd - b_usd > 0.0 { raw_usd - b_usd } else { 0.0 }
+        mut_tok = if raw_tok > b_tok { raw_tok - b_tok } else { 0u64 }
+        let last_sent = we_u64(tracker.clone(), "lastObservationTotalTokensSent".clone())
+        let total_sent = if last_sent > b_sent { last_sent - b_sent } else { 0u64 }
+        let total_before = mut_tok.saturating_add(total_sent)
+        mut_pct = if total_before > 0u64 { mut_tok.to_f64() / total_before.to_f64() * 100.0 } else { 0.0 }
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "sessionRequests".clone(), val: WeJVal.Num("${mut_req}") })
+    f.push(WeJMember { key: "sessionEstimatedSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(mut_usd)) })
+    f.push(WeJMember { key: "sessionEstimatedTokensSaved".clone(), val: WeJVal.Num("${mut_tok}") })
+    f.push(WeJMember { key: "sessionSavingsPct".clone(), val: WeJVal.Num(we_format_f64(mut_pct)) })
+    f.push(WeJMember { key: "lifetimeRequests".clone(), val: WeJVal.Num("${we_u64(tracker.clone(), "lifetimeRequests".clone())}") })
+    f.push(WeJMember { key: "lifetimeEstimatedSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(we_f(tracker.clone(), "lifetimeEstimatedSavingsUsd".clone()))) })
+    f.push(WeJMember { key: "lifetimeEstimatedTokensSaved".clone(), val: WeJVal.Num("${we_u64(tracker.clone(), "lifetimeEstimatedTokensSaved".clone())}") })
+    WeJVal.Obj(f)
+}
+
+pub fn we_snapshot_field(snapshot: WeJVal, key: str) -> WeJVal {
+    match we_jfield(snapshot.clone(), key.clone()) {
+        .Some(v) => v,
+        .None => WeJVal.Null,
+    }
+}
+
+// ---------- output reduction ----------
+
+pub fn we_output_reduction_json(stats: WeJVal) -> WeJVal {
+    match we_jfield(stats, "outputReduction".clone()) {
+        .Some(o) => {
+            if !we_jis_obj(o.clone()) { return WeJVal.Null }
+            let f: Vec<WeJMember> = Vec.new<WeJMember>()
+            f.push(WeJMember { key: "method".clone(), val: WeJVal.Str(we_s_or(o.clone(), "method".clone(), "".clone())) })
+            f.push(WeJMember { key: "reductionPercent".clone(), val: WeJVal.Num(we_format_f64(we_f(o.clone(), "reductionPercent".clone()))) })
+            f.push(WeJMember { key: "ciLowPercent".clone(), val: WeJVal.Num(we_format_f64(we_f(o.clone(), "ciLowPercent".clone()))) })
+            f.push(WeJMember { key: "ciHighPercent".clone(), val: WeJVal.Num(we_format_f64(we_f(o.clone(), "ciHighPercent".clone()))) })
+            f.push(WeJMember { key: "requests".clone(), val: WeJVal.Num("${we_u64(o, "requests".clone())}") })
+            WeJVal.Obj(f)
+        }
+        .None => WeJVal.Null,
+    }
+}
+
+// ---------- DashboardState builder ----------
+
+pub fn we_dashboard_fixture_json(doc: WeJVal) -> WeJVal needs { std.sys.Clock } {
+    let now = we_s_or(doc.clone(), "now".clone(), "1970-01-01T00:00:00Z".clone())
+    let now_secs = we_now_secs(doc.clone())
+    let python_installed = we_b(doc.clone(), "pythonRuntimeInstalled".clone(), false)
+
+    let tools_in = we_arr(doc.clone(), "tools".clone())
+    let tools: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= tools_in.len() { break }
+        tools.push(we_canon_tool(tools_in[i].clone()))
+        continue(i + 1)
+    }
+    let clients_in = we_arr(doc.clone(), "clients".clone())
+    let clients: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= clients_in.len() { break }
+        clients.push(we_canon_client(clients_in[i].clone()))
+        continue(i + 1)
+    }
+    let usage_in = we_arr(doc.clone(), "recentUsage".clone())
+    let usage: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= usage_in.len() { break }
+        usage.push(we_canon_usage(usage_in[i].clone()))
+        continue(i + 1)
+    }
+    // build_insights(recent_usage, clients, python_runtime_installed)
+    let insight_items = we_build_insights(usage.clone(), clients.clone(), python_installed, now_secs)
+    let insights: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= insight_items.len() { break }
+        insights.push(we_canon_insight(insight_items[i].clone()))
+        continue(i + 1)
+    }
+
+    let tracker = match we_jfield(doc.clone(), "tracker".clone()) { .Some(t) => t, .None => WeJVal.Null }
+    let snapshot = we_tracker_snapshot_json(tracker.clone())
+    let mut_session_requests: WeJVal = we_snapshot_field(snapshot.clone(), "sessionRequests".clone())
+    let mut_session_usd: WeJVal = we_snapshot_field(snapshot.clone(), "sessionEstimatedSavingsUsd".clone())
+    let mut_session_tokens: WeJVal = we_snapshot_field(snapshot.clone(), "sessionEstimatedTokensSaved".clone())
+    let mut_session_pct: WeJVal = we_snapshot_field(snapshot.clone(), "sessionSavingsPct".clone())
+    let mut_lifetime_requests: WeJVal = we_snapshot_field(snapshot.clone(), "lifetimeRequests".clone())
+    let mut_lifetime_usd: WeJVal = we_snapshot_field(snapshot.clone(), "lifetimeEstimatedSavingsUsd".clone())
+    let mut_lifetime_tokens: WeJVal = we_snapshot_field(snapshot.clone(), "lifetimeEstimatedTokensSaved".clone())
+
+    let daily_in = we_arr(tracker.clone(), "dailySavings".clone())
+    let mut_daily: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= daily_in.len() { break }
+        mut_daily.push(we_daily_point_from_fixture(daily_in[i].clone()))
+        continue(i + 1)
+    }
+    let hourly_in = we_arr(tracker.clone(), "hourlySavings".clone())
+    let mut_hourly: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= hourly_in.len() { break }
+        mut_hourly.push(we_hourly_point_from_fixture(hourly_in[i].clone()))
+        continue(i + 1)
+    }
+
+    let stats_opt = we_jfield(doc.clone(), "stats".clone())
+    let output_reduction: WeJVal = match stats_opt.clone() {
+        .Some(s) => {
+            if we_j_has(s.clone(), "sessionRequests".clone()) { mut_session_requests = WeJVal.Num("${we_u64(s.clone(), "sessionRequests".clone())}") }
+            if we_j_has(s.clone(), "sessionEstimatedSavingsUsd".clone()) { mut_session_usd = WeJVal.Num(we_format_f64(we_f(s.clone(), "sessionEstimatedSavingsUsd".clone()))) }
+            if we_j_has(s.clone(), "sessionEstimatedTokensSaved".clone()) { mut_session_tokens = WeJVal.Num("${we_u64(s.clone(), "sessionEstimatedTokensSaved".clone())}") }
+            if we_j_has(s.clone(), "sessionSavingsPct".clone()) { mut_session_pct = WeJVal.Num(we_format_f64(we_f(s.clone(), "sessionSavingsPct".clone()))) }
+            we_output_reduction_json(s)
+        }
+        .None => WeJVal.Null,
+    }
+
+    let history_opt = we_jfield(doc.clone(), "history".clone())
+    let has_history = match history_opt.clone() { .Some(h) => we_jis_obj(h), .None => false }
+    if has_history {
+        let h = match history_opt.clone() { .Some(x) => x, .None => WeJVal.Null }
+        if we_j_has(h.clone(), "lifetimeEstimatedSavingsUsd".clone()) {
+            if !we_jis_null(match we_jfield(h.clone(), "lifetimeEstimatedSavingsUsd".clone()) { .Some(x) => x, .None => WeJVal.Null }) {
+                mut_lifetime_usd = WeJVal.Num(we_format_f64(we_f(h.clone(), "lifetimeEstimatedSavingsUsd".clone())))
+            }
+        }
+        if we_j_has(h.clone(), "lifetimeEstimatedTokensSaved".clone()) {
+            if !we_jis_null(match we_jfield(h.clone(), "lifetimeEstimatedTokensSaved".clone()) { .Some(x) => x, .None => WeJVal.Null }) {
+                mut_lifetime_tokens = WeJVal.Num("${we_u64(h.clone(), "lifetimeEstimatedTokensSaved".clone())}")
+            }
+        }
+        let cutoff_date = match we_s(doc.clone(), "cutoffDate".clone()) {
+            .Some(c) => c,
+            .None => we_local_day_key_now(now_secs),
+        }
+        let cutoff_hour = "${cutoff_date}T00:00"
+        let native_daily = we_history_daily_points(h.clone())
+        let native_hourly = we_history_hourly_points(h.clone())
+        mut_daily = we_merge_daily_savings(mut_daily, native_daily, cutoff_date.clone())
+        mut_hourly = we_merge_hourly_savings(mut_hourly, native_hourly, cutoff_hour)
+    // daily_savings already Vec; assignment above works via mut binding
+    }
+
+    let launch_profile = match we_jfield(doc.clone(), "launchProfile".clone()) { .Some(l) => l, .None => WeJVal.Null }
+    let launch_raw = we_s_or(launch_profile.clone(), "launchExperience".clone(), we_s_or(doc.clone(), "launchExperience".clone(), "dashboard".clone()))
+    let launch_experience = if launch_raw == "first_run" { "first_run".clone() }
+        else if launch_raw == "resume" || launch_raw == "resumed" { "resume".clone() }
+        else { "dashboard".clone() }
+    let accepted_terms = we_u64(launch_profile.clone(), "acceptedTermsVersion".clone())
+    let mut_history_loaded = we_b(doc.clone(), "savingsHistoryLoaded".clone(), false)
+    if has_history { mut_history_loaded = true }
+
+    let daily_arr: Vec<WeJVal> = mut_daily
+    let hourly_arr: Vec<WeJVal> = mut_hourly
+
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "appVersion".clone(), val: WeJVal.Str("0.0.0".clone()) })
+    f.push(WeJMember { key: "launchExperience".clone(), val: WeJVal.Str(launch_experience) })
+    f.push(WeJMember { key: "bootstrapComplete".clone(), val: WeJVal.Bool(python_installed) })
+    f.push(WeJMember { key: "pythonRuntimeInstalled".clone(), val: WeJVal.Bool(python_installed) })
+    f.push(WeJMember { key: "lifetimeRequests".clone(), val: mut_lifetime_requests })
+    f.push(WeJMember { key: "lifetimeEstimatedSavingsUsd".clone(), val: mut_lifetime_usd })
+    f.push(WeJMember { key: "lifetimeEstimatedTokensSaved".clone(), val: mut_lifetime_tokens })
+    f.push(WeJMember { key: "sessionRequests".clone(), val: mut_session_requests })
+    f.push(WeJMember { key: "sessionEstimatedSavingsUsd".clone(), val: mut_session_usd })
+    f.push(WeJMember { key: "sessionEstimatedTokensSaved".clone(), val: mut_session_tokens })
+    f.push(WeJMember { key: "sessionSavingsPct".clone(), val: mut_session_pct })
+    f.push(WeJMember { key: "outputReduction".clone(), val: output_reduction })
+    f.push(WeJMember { key: "dailySavings".clone(), val: WeJVal.Arr(daily_arr) })
+    f.push(WeJMember { key: "hourlySavings".clone(), val: WeJVal.Arr(hourly_arr) })
+    f.push(WeJMember { key: "savingsHistoryLoaded".clone(), val: WeJVal.Bool(mut_history_loaded) })
+    f.push(WeJMember { key: "tools".clone(), val: WeJVal.Arr(tools) })
+    f.push(WeJMember { key: "clients".clone(), val: WeJVal.Arr(clients) })
+    f.push(WeJMember { key: "recentUsage".clone(), val: WeJVal.Arr(usage) })
+    f.push(WeJMember { key: "insights".clone(), val: WeJVal.Arr(insights) })
+    f.push(WeJMember { key: "requiredTermsVersion".clone(), val: WeJVal.Num("${WE_REQUIRED_TERMS_VERSION}") })
+    f.push(WeJMember { key: "acceptedTermsVersion".clone(), val: WeJVal.Num("${accepted_terms}") })
+    f.push(WeJMember { key: "termsUrl".clone(), val: WeJVal.Str("".clone()) })
+    let _ = now
+    WeJVal.Obj(f)
+}
+
+// ---------- weekly totals / milestones / monday ----------
+
+pub fn we_weekly_totals_sorted(daily: Vec<WeJVal>, start: str, end: str) -> WeJVal {
+    // BTreeMap range order: sort by date ascending before aggregating.
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<WeJVal> = Vec.new<WeJVal>()
+    loop (i: u64 = 0) {
+        if i >= daily.len() { break }
+        let b = daily[i].clone()
+        let k = we_s_or(b.clone(), "date".clone(), we_s_or(b.clone(), "dayKey".clone(), "".clone()))
+        we_kv_put(mut keys, mut vals, k.clone(), b)
+        continue(i + 1)
+    }
+    let ordered = we_kv_sorted(keys.clone(), vals)
+    let okeys = we_kv_sorted_keys(keys)
+    let total_tokens: u64 = 0u64
+    let total_usd: f64 = 0.0
+    let active_days: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= ordered.len() { break }
+        let k = okeys[i].clone()
+        if k >= start && k <= end {
+            let b = ordered[i].clone()
+            let ts = we_u64_or(b.clone(), "estimatedTokensSaved".clone(), 0u64)
+            let usd = we_f_or(b.clone(), "estimatedSavingsUsd".clone(), 0.0)
+            if ts > 0u64 || usd > 0.0 { active_days = active_days + 1u64 }
+            total_tokens = total_tokens.saturating_add(ts)
+            total_usd = total_usd + usd
+        }
+        continue(i + 1)
+    }
+    let f: Vec<WeJMember> = Vec.new<WeJMember>()
+    f.push(WeJMember { key: "totalTokensSaved".clone(), val: WeJVal.Num("${total_tokens}") })
+    f.push(WeJMember { key: "totalSavingsUsd".clone(), val: WeJVal.Num(we_format_f64(total_usd)) })
+    f.push(WeJMember { key: "activeDays".clone(), val: WeJVal.Num("${active_days}") })
+    WeJVal.Obj(f)
+}
+
+pub fn we_kv_sorted_keys(keys: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        sorted.push(keys[i].clone())
+        continue(i + 1)
+    }
+    sorted.sort()
+    sorted
+}
+
+pub fn we_state_op_json(doc: WeJVal) -> WeJVal needs { std.sys.Clock } {
+    let op = we_s_or(doc.clone(), "op".clone(), "build".clone())
+    if op == "weekly_totals" {
+        return we_weekly_totals_sorted(
+            we_arr(doc.clone(), "daily".clone()),
+            we_s_or(doc.clone(), "start".clone(), "".clone()),
+            we_s_or(doc.clone(), "end".clone(), "".clone()),
+        )
+    }
+    if op == "milestones_usd" {
+        return we_usd_milestones_crossed(we_f(doc.clone(), "previous".clone()), we_f(doc.clone(), "current".clone()))
+    }
+    if op == "milestones_tokens" {
+        return we_token_milestones_crossed(we_u64(doc.clone(), "previous".clone()), we_u64(doc.clone(), "current".clone()))
+    }
+    if op == "monday" {
+        return WeJVal.Str(we_most_recent_monday_key(we_s_or(doc.clone(), "day".clone(), "1970-01-01".clone())))
+    }
+    if op == "merge_daily" {
+        let cutoff = we_s_or(doc.clone(), "cutoffDate".clone(), "2026-01-01".clone())
+        let merged = we_merge_daily_savings(
+            we_arr(doc.clone(), "tracker".clone()),
+            we_arr(doc.clone(), "history".clone()),
+            cutoff,
+        )
+        return WeJVal.Arr(merged)
+    }
+    if op == "merge_hourly" {
+        let cutoff = we_s_or(doc.clone(), "cutoffHour".clone(), "2026-01-01T00:00".clone())
+        let merged = we_merge_hourly_savings(
+            we_arr(doc.clone(), "tracker".clone()),
+            we_arr(doc.clone(), "history".clone()),
+            cutoff,
+        )
+        return WeJVal.Arr(merged)
+    }
+    if op == "local_keys" {
+        let now_ts = we_s_or(doc.clone(), "now".clone(), "1970-01-01T00:00:00Z".clone())
+        let mut_ts: Vec<str> = we_s_arr(doc.clone(), "timestamps".clone())
+        let ts_days: Vec<WeJVal> = Vec.new<WeJVal>()
+        let ts_hours: Vec<WeJVal> = Vec.new<WeJVal>()
+        loop (i: u64 = 0) {
+            if i >= mut_ts.len() { break }
+            let t = mut_ts[i].clone()
+            ts_days.push(WeJVal.Str(we_ts_local_day_key(t.clone())))
+            ts_hours.push(WeJVal.Str(we_ts_local_hour_key(t.clone())))
+            continue(i + 1)
+        }
+        let f: Vec<WeJMember> = Vec.new<WeJMember>()
+        f.push(WeJMember { key: "dayKey".clone(), val: WeJVal.Str(we_ts_local_day_key(now_ts.clone())) })
+        f.push(WeJMember { key: "hourKey".clone(), val: WeJVal.Str(we_ts_local_hour_key(now_ts.clone())) })
+        f.push(WeJMember { key: "timezone".clone(), val: WeJVal.Str(we_ts_local_timezone_label(now_ts)) })
+        f.push(WeJMember { key: "timestampDayKeys".clone(), val: WeJVal.Arr(ts_days) })
+        f.push(WeJMember { key: "timestampHourKeys".clone(), val: WeJVal.Arr(ts_hours) })
+        return WeJVal.Obj(f)
+    }
+    if op == "tracker_snapshot" {
+        return we_tracker_snapshot_json(match we_jfield(doc.clone(), "tracker".clone()) { .Some(t) => t, .None => doc.clone() })
+    }
+    we_dashboard_fixture_json(doc)
+}

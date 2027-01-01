@@ -420,7 +420,7 @@ pub fn we_most_recent_monday_key(key: str) -> str {
     we_day_from_days(z - past)
 }
 
-// RFC3339-ish timestamp to epoch seconds (assumes Z or numeric offset; ignores subseconds)
+// RFC3339-ish timestamp to epoch seconds (Z or numeric offset; ignores subseconds)
 pub fn we_ts_secs(ts: str) -> i64 {
     let n = ts.len()
     if n < 19 { return 0i64 }
@@ -431,13 +431,43 @@ pub fn we_ts_secs(ts: str) -> i64 {
     let mm = we_parse_i64_slice(ts, 14, 16)
     let ss = we_parse_i64_slice(ts, 17, 19)
     let days = we_days_from_civil(y, mo, d)
-    days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+    let base = days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+    let i: u64 = 19
+    if i < n && ts.byte(i) == 46u8 {
+        // skip fractional seconds
+        i = loop (j: u64 = i + 1u64) {
+            if j >= n { break j }
+            let b = ts.byte(j)
+            if b < 48u8 || b > 57u8 { break j }
+            continue(j + 1u64)
+        }
+    }
+    if i < n {
+        let b = ts.byte(i)
+        if (b == 43u8 || b == 45u8) && i + 5u64 < n {
+            let oh = we_parse_i64_slice(ts, i + 1u64, i + 3u64)
+            let om = we_parse_i64_slice(ts, i + 4u64, i + 6u64)
+            let off = oh * 3600i64 + om * 60i64
+            if b == 45u8 { return base + off }
+            return base - off
+        }
+    }
+    base
 }
 
-// day key from RFC3339 local time: UTC simplification (fixtures pass UTC timestamps)
+// UTC day key from an RFC3339 timestamp (chrono DateTime<Utc>::date_naive)
 pub fn we_ts_day_key(ts: str) -> str {
     let n = ts.len()
-    if n >= 10 { ts[0..10].clone() } else { ts.clone() }
+    if n < 19 { return if n >= 10 { ts[0..10].clone() } else { ts.clone() } }
+    let secs = we_ts_secs(ts)
+    we_day_from_days(we_floor_div(secs, 86400i64))
+}
+
+pub fn we_floor_div(a: i64, b: i64) -> i64 {
+    if b == 0i64 { return 0i64 }
+    let q = a / b
+    let r = a - q * b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
 }
 
 // format epoch seconds as RFC3339 UTC ("YYYY-MM-DDTHH:MM:SSZ")

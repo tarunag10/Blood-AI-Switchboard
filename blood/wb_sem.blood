@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Pure-logic ports of:
 //  - src-tauri/src/semantic_cache_experiment.rs (offline semantic-cache contract)
 //  - src-tauri/src/semantic_cache.rs (request gating + SHA-256 key hashing;
@@ -334,6 +333,138 @@ pub fn wb_sem_quality_benchmark_passes(b: WbSemQualityBenchmark) -> bool {
 
 pub fn wb_sem_experiment_promotion_ready(rep: WbSemRepresentation, b: WbSemQualityBenchmark) -> bool {
     wb_sem_valid_representation(rep) && wb_sem_quality_benchmark_passes(b)
+}
+
+// ---------------- semantic quality benchmark / promotion gate CLI model ----------------
+
+pub struct WbSemQualityVerdict {
+    pub benchmark_passes: bool,
+    pub promotion_ready: bool,
+    pub representation_verified: bool,
+    pub reasons: Vec<str>,
+}
+
+pub fn wb_sem_quality_reasons(b: WbSemQualityBenchmark, has_rep: bool, rep_valid: bool) -> Vec<str> {
+    let reasons: Vec<str> = Vec.new<str>()
+    if !b.measured { reasons.push("not_measured".clone()) }
+    if b.sample_count < 100u64 { reasons.push("insufficient_samples".clone()) }
+    if b.unsafe_hits != 0u64 { reasons.push("unsafe_hits".clone()) }
+    let total_hits = b.true_positive_hits + b.false_positive_hits
+    if total_hits == 0u64 {
+        reasons.push("no_hits".clone())
+    } else {
+        if b.true_positive_hits * 10_000u64 < total_hits * 9_800u64 {
+            reasons.push("hit_precision_below_98_percent".clone())
+        }
+        if b.successful_cached_tasks * 10_000u64 < b.true_positive_hits * 9_800u64 {
+            reasons.push("successful_cached_tasks_below_98_percent".clone())
+        }
+    }
+    if !has_rep {
+        reasons.push("representation_missing".clone())
+    } else if !rep_valid {
+        reasons.push("invalid_representation".clone())
+    }
+    reasons
+}
+
+pub fn wb_sem_quality_verdict(rep: Option<WbSemRepresentation>, b: WbSemQualityBenchmark) -> WbSemQualityVerdict {
+    let has_rep = rep is .Some
+    let rep_valid = match rep {
+        .Some(r) => wb_sem_valid_representation(r)
+        .None => false
+    }
+    let benchmark_passes = wb_sem_quality_benchmark_passes(b.clone())
+    let promotion_ready = match rep {
+        .Some(r) => wb_sem_experiment_promotion_ready(r, b.clone())
+        .None => false
+    }
+    WbSemQualityVerdict {
+        benchmark_passes: benchmark_passes,
+        promotion_ready: promotion_ready,
+        representation_verified: rep_valid,
+        reasons: wb_sem_quality_reasons(b, has_rep, rep_valid),
+    }
+}
+
+pub fn wb_sem_quality_verdict_json(v: WbSemQualityVerdict) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"benchmarkPasses\":${v.benchmark_passes},\"promotionReady\":${v.promotion_ready},\"representationVerified\":${v.representation_verified},\"reasons\":[")
+    loop (i: u64 = 0) {
+        if i >= v.reasons.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wb_encode_string(v.reasons[i]))
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wb_bt(out)
+}
+
+fn wb_sem_req_bool(v: WbJ, key: str) -> Result<bool, str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_bool(x) {
+            .Some(b) => .Ok(b)
+            .None => .Err("bad ${key}".clone())
+        }
+        .None => .Err("missing ${key}".clone())
+    }
+}
+
+fn wb_sem_req_u64(v: WbJ, key: str) -> Result<u64, str> {
+    match wb_field_of(v, key) {
+        .Some(x) => match wb_as_u64(x) {
+            .Some(n) => .Ok(n)
+            .None => .Err("bad ${key}".clone())
+        }
+        .None => .Err("missing ${key}".clone())
+    }
+}
+
+pub fn wb_sem_quality_benchmark_from_j(v: WbJ) -> Result<WbSemQualityBenchmark, str> {
+    let measured = match wb_sem_req_bool(v.clone(), "measured") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let sample_count = match wb_sem_req_u64(v.clone(), "sampleCount") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let true_positive_hits = match wb_sem_req_u64(v.clone(), "truePositiveHits") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let false_positive_hits = match wb_sem_req_u64(v.clone(), "falsePositiveHits") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let successful_cached_tasks = match wb_sem_req_u64(v.clone(), "successfulCachedTasks") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let unsafe_hits = match wb_sem_req_u64(v, "unsafeHits") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(WbSemQualityBenchmark {
+        measured: measured, sample_count: sample_count,
+        true_positive_hits: true_positive_hits, false_positive_hits: false_positive_hits,
+        successful_cached_tasks: successful_cached_tasks, unsafe_hits: unsafe_hits,
+    })
+}
+
+fn wb_sem_quality_representation_from_j(v: WbJ) -> Result<WbSemRepresentation, str> {
+    match wb_field_of(v.clone(), "encoderId") { .Some(x) => match wb_as_str(x) { .Some(_) => (), .None => return .Err("bad encoderId".clone()) }, .None => return .Err("missing encoderId".clone()) }
+    match wb_field_of(v.clone(), "encoderVersion") { .Some(x) => match wb_as_str(x) { .Some(_) => (), .None => return .Err("bad encoderVersion".clone()) }, .None => return .Err("missing encoderVersion".clone()) }
+    match wb_field_of(v.clone(), "providerImplementationFingerprint") { .Some(x) => match wb_as_str(x) { .Some(_) => (), .None => return .Err("bad fingerprint".clone()) }, .None => return .Err("missing fingerprint".clone()) }
+    match wb_field_of(v.clone(), "providerVerified") { .Some(x) => match wb_as_bool(x) { .Some(_) => (), .None => return .Err("bad providerVerified".clone()) }, .None => return .Err("missing providerVerified".clone()) }
+    match wb_field_of(v.clone(), "quantizedEmbedding") { .Some(x) => match wb_as_items(x) { .Some(_) => (), .None => return .Err("bad quantizedEmbedding".clone()) }, .None => return .Err("missing quantizedEmbedding".clone()) }
+    match wb_field_of(v.clone(), "sourceFingerprint") { .Some(x) => match wb_as_str(x) { .Some(_) => (), .None => return .Err("bad sourceFingerprint".clone()) }, .None => return .Err("missing sourceFingerprint".clone()) }
+    wb_representation_from_j(v)
+}
+
+pub fn wb_sem_quality_verdict_from_j(root: WbJ) -> Result<WbSemQualityVerdict, str> {
+    let bench_v = match wb_field_of(root.clone(), "benchmark") {
+        .Some(b) => b,
+        .None => root.clone()
+    }
+    let b = match wb_sem_quality_benchmark_from_j(bench_v) {
+        .Ok(x) => x
+        .Err(e) => return .Err(e)
+    }
+    let rep: Option<WbSemRepresentation> = match wb_field_of(root.clone(), "representation") {
+        .Some(r) => {
+            if r is .Null { .None } else {
+                match wb_sem_quality_representation_from_j(r) {
+                    .Ok(x) => .Some(x)
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        .None => .None
+    }
+    .Ok(wb_sem_quality_verdict(rep, b))
 }
 
 // ---------------- exact response cache request gating ----------------

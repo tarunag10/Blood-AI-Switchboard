@@ -201,11 +201,11 @@ pub fn main() -> u8 {
         if has_arg(args, "--disable-routing") || has_arg(args, "--disable-rtk") || has_arg(args, "--disable-markitdown") || has_arg(args, "--disable-caveman") || has_arg(args, "--uninstall-managed-config") || has_arg(args, "--purge-logs") || has_arg(args, "--doctor-reset") {
             return wa_main(args)
         }
-        if has_arg(args, "--restore-codex-thread-db-backup") { return cmd_restore_backup(args) }
+        if has_arg(args, "--restore-codex-thread-db-backup") { return wa_main(args) }
         if has_arg(args, "--print-compression-engine-info") { return cmd_engine_info() }
         if has_arg(args, "--compress-text") { return cmd_compress_text(args) }
         if has_export_flag(raw) { return run_exports_cli(raw) }
-        if has_arg(args, "--print-token-xray") || has_arg(args, "--semantic-cache-experiment") || has_arg(args, "--exact-cache-inspect") || has_arg(args, "--key-hash") {
+        if has_arg(args, "--print-token-xray") || has_arg(args, "--xray-live") || has_arg(args, "--semantic-quality-gate") || has_arg(args, "--local-day-key") || has_arg(args, "--exact-cache-service") || has_arg(args, "--semantic-cache-experiment") || has_arg(args, "--exact-cache-inspect") || has_arg(args, "--key-hash") {
             return wb_main(args)
         }
         let n = args.len()
@@ -214,6 +214,9 @@ pub fn main() -> u8 {
         if first == "--version" || first == "-v" || first == "version" {
             if write_stdout_line("Switchboard CLI 0.0.2") { return EXIT_SUCCESS }
             return EXIT_INTERNAL
+        }
+        if first == "apply" || first == "verify" || first == "disable" || first == "configure" || first == "retag-codex-threads" {
+            return wa_main(args)
         }
         if first == "sbz1" {
             return z1_main(args.slice(1, n))
@@ -239,13 +242,13 @@ pub fn main() -> u8 {
         if first == "gate" || first == "--gate" || first == "--gate-lmcache" || first == "--gate-plugin" || first == "--gate-gateway" || first == "--gate-semantic" {
             return wc_main(args)
         }
-        if first == "mcp" || first == "--mcp-print" || first == "--mcp-install" || first == "--mcp-uninstall" || first == "--mcp-verify" || first == "--mcp-registry" {
+        if first == "mcp" || first == "mcp-http" || first == "mcp-serve" || first == "--mcp-print" || first == "--mcp-install" || first == "--mcp-uninstall" || first == "--mcp-verify" || first == "--mcp-registry" || first == "--mcp-http" || first == "--mcp-serve" {
             return wc_main(args)
         }
-        if first == "doctor" || first == "doctor-pure" || first == "rollback" {
+        if first == "doctor" || first == "doctor-pure" || first == "doctor-probe" || first == "rollback" {
             return wd_main(args)
         }
-        if first == "insights" || first == "briefing" || first == "savings" || first == "activity" {
+        if first == "insights" || first == "briefing" || first == "savings" || first == "activity" || first == "dashboard" || first == "store" || first == "facts" {
             return we_main(args)
         }
         if first == "router" && n >= 2 && args[1] != "endpoint" && !(n == 3 && args[2] == "plan") {

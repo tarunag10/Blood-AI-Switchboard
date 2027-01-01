@@ -1,6 +1,6 @@
 namespace switchboard
 
-const WE_USAGE: str = "switchboard insights/briefing/savings/activity\n\nUsage:\n  switchboard insights [FILE] [--json]\n  switchboard briefing [FILE] [--date YYYY-MM-DD] [--json] [--history] [--clear-preview] [--safe-check] [--path-check]\n  switchboard savings [FILE] [--json]\n  switchboard activity [FILE] [--json]\n"
+const WE_USAGE: str = "switchboard insights/briefing/savings/activity/dashboard/store/facts\n\nUsage:\n  switchboard insights [FILE] [--json]\n  switchboard briefing [FILE] [--date YYYY-MM-DD] [--json] [--history] [--clear-preview] [--safe-check] [--path-check]\n  switchboard savings [FILE] [--json]\n  switchboard activity [FILE] [--json]\n  switchboard dashboard [FILE] [--json]\n  switchboard store [FILE] [--json]\n  switchboard facts [FILE] [--json]\n"
 
 pub fn we_emit(s: str) -> bool needs { std.sys.Stdio } {
     try {
@@ -40,7 +40,7 @@ pub fn we_parse_args(args: Vec<str>) -> (Option<str>, Option<str>) {
     loop (i: u64 = 0) {
         if i >= args.len() { break }
         let a = args[i].clone()
-        if a == "insights" || a == "briefing" || a == "savings" || a == "activity" { command = Option<str>.Some(a.clone()) }
+        if a == "insights" || a == "briefing" || a == "savings" || a == "activity" || a == "dashboard" || a == "store" || a == "facts" { command = Option<str>.Some(a.clone()) }
         continue(i + 1)
     }
     match command.clone() {
@@ -116,7 +116,7 @@ pub fn we_run_insights(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio }
     0u8
 }
 
-pub fn we_run_briefing(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio } {
+pub fn we_run_briefing(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
     if we_has_arg(sub.clone(), "--safe-check".clone()) {
         let day = we_s_or(doc.clone(), "dayKey".clone(), "".clone())
         let ev = we_s_or(doc.clone(), "eventId".clone(), "".clone())
@@ -153,9 +153,12 @@ pub fn we_run_briefing(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio }
     let date_override = we_arg_value(sub.clone(), "--date".clone())
     let day_key = match date_override.clone() {
         .Some(d) => d,
-        .None => match we_s(doc.clone(), "dayKey".clone()) { .Some(d) => d, .None => we_ts_day_key(now.clone()) }
+        .None => match we_s(doc.clone(), "dayKey".clone()) { .Some(d) => d, .None => we_ts_local_day_key(now.clone()) }
     }
-    let timezone = we_s_or(doc.clone(), "timezone".clone(), "UTC".clone())
+    let timezone = match we_s(doc.clone(), "timezone".clone()) {
+        .Some(t) => t,
+        .None => we_ts_local_timezone_label(now.clone()),
+    }
     let attribution = we_arr(doc.clone(), "attribution".clone())
     let briefing = we_build_briefing(doc.clone(), attribution, now.clone(), day_key.clone(), timezone.clone())
     if we_has_arg(sub.clone(), "--json".clone()) {
@@ -313,15 +316,32 @@ pub fn we_run_savings(sub: Vec<str>, doc: WeJVal) -> u8 needs { std.sys.Stdio } 
     0u8
 }
 
-pub fn we_dispatch(sub: Vec<str>, cmd: str, doc: WeJVal) -> u8 needs { std.sys.Stdio } {
+pub fn we_doc_now_secs(doc: WeJVal) -> i64 needs { std.sys.Clock } {
+    match we_s(doc.clone(), "now".clone()) {
+        .Some(t) => we_ts_secs(t),
+        .None => match we_ns(doc.clone(), "nowSecs".clone()) {
+            .Some(t) => we_parse_i64_plain(t),
+            .None => std.time.wall_ns() / 1_000_000_000i64,
+        },
+    }
+}
+
+pub fn we_dispatch(sub: Vec<str>, cmd: str, doc: WeJVal) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     if cmd == "insights" { return we_run_insights(sub, doc) }
     if cmd == "briefing" { return we_run_briefing(sub, doc) }
     if cmd == "savings" { return we_run_savings(sub, doc) }
     if cmd == "activity" { let _ = we_emit_line(we_jpretty(we_activity_fixture_json(doc))); return 0u8 }
+    if cmd == "dashboard" { let _ = we_emit_line(we_jpretty(we_state_op_json(doc))); return 0u8 }
+    if cmd == "store" {
+        let now_secs = we_doc_now_secs(doc.clone())
+        let _ = we_emit_line(we_jpretty(we_store_op_json(doc, now_secs)))
+        return 0u8
+    }
+    if cmd == "facts" { let _ = we_emit_line(we_jpretty(we_facts_op_json(doc))); return 0u8 }
     2u8
 }
 
-pub fn we_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn we_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let (file, cmd_opt) = we_parse_args(args.clone())
     let cmd = match cmd_opt {
         .Some(c) => c,
@@ -335,6 +355,7 @@ pub fn we_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     we_dispatch(sub, cmd, doc)
 }
 
-pub fn we_main_entry_for_tests(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+
+pub fn we_main_entry_for_tests(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     we_main(args)
 }

@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Client setup disable/clear, RTK toggle, full cleanup and purge.
 
 fn wa_remove_kv_keys(map: Vec<WaKV>, keys: Vec<str>) -> Vec<WaKV> {
@@ -43,14 +42,21 @@ pub fn wa_disable_client_setup(client_id: str) -> Option<str> needs { std.sys.Fs
     if client_id == "codex" || client_id == "codex_cli" {
         wa_disable_codex_cli()
         wa_remove_codex_gui_env()
+        wa_retag_codex_thread_providers("headroom", "openai")
     } else if client_id == "codex_gui" {
         wa_remove_codex_gui_env()
     } else if client_id == "claude_code" {
-        let targets = wa_resolve_client_shell_targets_for_cleanup(state, "claude_code")
+        let targets = wa_resolve_client_shell_targets_for_cleanup(wa_state_clone(state), "claude_code")
         let _ = wa_remove_shell_block(targets.clone(), "claude_code")
         let _ = wa_remove_shell_block(targets, "managed_rtk")
-        let _ = wa_remove_claude_settings_env("ANTHROPIC_BASE_URL", HEADROOM_BASE_URL)
-        let _ = wa_remove_legacy_vscode_base_url_keys()
+        match wa_remove_claude_settings_env_checked("ANTHROPIC_BASE_URL".clone(), HEADROOM_BASE_URL.clone()) {
+            .Ok(_) => {}
+            .Err(err) => { return .Some(err) }
+        }
+        match wa_remove_legacy_vscode_base_url_keys_checked() {
+            .Ok(_) => {}
+            .Err(err) => { return .Some(err) }
+        }
         let cands = wa_claude_settings_candidates()
         loop (i: u64 = 0) {
             if i >= cands.len() { break }
@@ -62,10 +68,16 @@ pub fn wa_disable_client_setup(client_id: str) -> Option<str> needs { std.sys.Fs
             let _ = wa_remove_file(hook_path)
         }
     } else if client_id == "vscode" {
-        let _ = wa_remove_claude_settings_env("ANTHROPIC_BASE_URL", HEADROOM_BASE_URL)
-        let _ = wa_remove_legacy_vscode_base_url_keys()
+        match wa_remove_claude_settings_env_checked("ANTHROPIC_BASE_URL".clone(), HEADROOM_BASE_URL.clone()) {
+            .Ok(_) => {}
+            .Err(err) => { return .Some(err) }
+        }
+        match wa_remove_legacy_vscode_base_url_keys_checked() {
+            .Ok(_) => {}
+            .Err(err) => { return .Some(err) }
+        }
     } else if client_id == "gemini_cli" {
-        let targets = wa_resolve_client_shell_targets_for_cleanup(state, "gemini_cli")
+        let targets = wa_resolve_client_shell_targets_for_cleanup(wa_state_clone(state), "gemini_cli")
         let _ = wa_remove_shell_block(targets, "gemini_cli")
         match wa_planned_sidecar_routing_path("gemini_cli") {
             .Some(p) => { let _ = wa_remove_managed_block(p, "gemini_cli") }
@@ -114,7 +126,7 @@ pub fn wa_disable_client_setup(client_id: str) -> Option<str> needs { std.sys.Fs
         return .Some("Automatic setup disable is not supported yet for ${client_id}.".clone())
     }
 
-    let st = wa_load_setup_state()
+    let st = state
     if client_id == "codex" || client_id == "codex_cli" {
         let keys: Vec<str> = Vec.new<str>()
         keys.push("codex")
@@ -320,12 +332,17 @@ pub fn wa_sweep_managed_backups(target: str) -> Vec<str> needs { std.sys.Fs, std
 
 pub fn wa_perform_full_cleanup() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let removed: Vec<str> = Vec.new<str>()
-    let _ = wa_clear_client_setups()
+    match wa_clear_client_setups() {
+        .Some(err) => wa_log_warn("mac_ai_switchboard_lib::client_adapters", "cleanup: clear_client_setups failed: ${err}"),
+        .None => {}
+    }
     let cands = wa_claude_settings_candidates()
     loop (i: u64 = 0) {
         if i >= cands.len() { break }
-        if wa_strip_headroom_hook_from_settings(cands[i].clone()) {
-            removed.push(cands[i].clone())
+        match wa_strip_headroom_hook_from_settings_checked(cands[i].clone()) {
+            .Ok(true) => { removed.push(cands[i].clone()) }
+            .Ok(false) => {}
+            .Err(err) => wa_log_warn("mac_ai_switchboard_lib::client_adapters", "cleanup: stripping hook from ${cands[i]} failed: ${err}"),
         }
         continue(i + 1)
     }
@@ -401,13 +418,4 @@ pub fn wa_purge_message_logs(activity_facts_path: str) -> str needs { std.sys.Fs
         }
     }
     wa_purge_report_json(removed)
-}
-
-pub fn wa_log_init() needs { std.sys.Fs, std.sys.Env } {
-    let dir = wa_joinp(wa_data_local_dir(), "headroom")
-    let _ = wa_make_dir_all(dir.clone())
-    let path = wa_joinp(dir, "mac-ai-switchboard.log")
-    if !wa_path_exists(path.clone()) {
-        let _ = wa_write_text(path, "".clone())
-    }
 }

@@ -1,0 +1,84 @@
+namespace switchboard
+
+// Local-timezone helpers (chrono Local equivalent) built on std.time.local.
+// Used by daily briefing day keys, dashboard history bucket keys, and
+// analytics retention cutoffs. Pure offset math is split out so tests can
+// exercise non-UTC offsets deterministically.
+
+pub fn we_epoch_secs_of_civil(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    we_days_from_civil(y, m, d) * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+}
+
+// Local UTC offset (seconds east of UTC) for the instant `epoch_secs`.
+pub fn we_local_offset_secs(epoch_secs: i64) -> i64 needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: epoch_secs * 1_000_000_000i64 }
+    let local = std.time.local(t) ?? std.time.utc(t)
+    let utc = std.time.utc(t)
+    let ly = local.date.year.to_i64()
+    let lm = local.date.month.to_i64()
+    let ld = local.date.day.to_i64()
+    let lh = local.time.hour.to_i64()
+    let lmin = local.time.minute.to_i64()
+    let ls = local.time.second.to_i64()
+    let uy = utc.date.year.to_i64()
+    let um = utc.date.month.to_i64()
+    let ud = utc.date.day.to_i64()
+    let uh = utc.time.hour.to_i64()
+    let umin = utc.time.minute.to_i64()
+    let us = utc.time.second.to_i64()
+    let lsecs = we_epoch_secs_of_civil(ly, lm, ld, lh, lmin, ls)
+    let usecs = we_epoch_secs_of_civil(uy, um, ud, uh, umin, us)
+    lsecs - usecs
+}
+
+pub fn we_day_key_at_offset(epoch_secs: i64, offset_secs: i64) -> str {
+    let z = we_floor_div(epoch_secs + offset_secs, 86400i64)
+    we_day_from_days(z)
+}
+
+pub fn we_hour_key_at_offset(epoch_secs: i64, offset_secs: i64) -> str {
+    let shifted = epoch_secs + offset_secs
+    let z = we_floor_div(shifted, 86400i64)
+    let rem = shifted - z * 86400i64
+    let hh = rem / 3600i64
+    "${we_day_from_days(z)}T${we_two_digit(hh)}:00"
+}
+
+// chrono Local::format("%Y-%m-%d") for an RFC3339 timestamp.
+pub fn we_ts_local_day_key(ts: str) -> str needs { std.sys.Clock } {
+    let epoch = we_ts_secs(ts)
+    let off = we_local_offset_secs(epoch)
+    we_day_key_at_offset(epoch, off)
+}
+
+// chrono Local::format("%Y-%m-%dT%H:00") for an RFC3339 timestamp.
+pub fn we_ts_local_hour_key(ts: str) -> str needs { std.sys.Clock } {
+    let epoch = we_ts_secs(ts)
+    let off = we_local_offset_secs(epoch)
+    we_hour_key_at_offset(epoch, off)
+}
+
+// chrono Local::format("%Z") on Linux renders a numeric offset ("+05:30").
+pub fn we_offset_label(offset_secs: i64) -> str {
+    let neg = offset_secs < 0i64
+    let a = if neg { 0i64 - offset_secs } else { offset_secs }
+    let hh = a / 3600i64
+    let mm = (a - hh * 3600i64) / 60i64
+    let body = "${we_two_digit(hh)}:${we_two_digit(mm)}"
+    if neg { "-${body}" } else { "+${body}" }
+}
+
+pub fn we_ts_local_timezone_label(ts: str) -> str needs { std.sys.Clock } {
+    let epoch = we_ts_secs(ts)
+    we_offset_label(we_local_offset_secs(epoch))
+}
+
+pub fn we_local_day_key_now(now_secs: i64) -> str needs { std.sys.Clock } {
+    let off = we_local_offset_secs(now_secs)
+    we_day_key_at_offset(now_secs, off)
+}
+
+pub fn we_local_hour_key_now(now_secs: i64) -> str needs { std.sys.Clock } {
+    let off = we_local_offset_secs(now_secs)
+    we_hour_key_at_offset(now_secs, off)
+}

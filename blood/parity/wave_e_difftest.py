@@ -418,6 +418,289 @@ def run_activity_parity(tmp):
         out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
         check(f"activity:{idx}", out, exp)
 
+# ---------------- state/dashboard, insights rules, weekly/milestones ----------------
+def full_tool(tid="t1", enabled=True, status="healthy", required=False):
+    return {"id": tid, "name": "Tool " + tid, "description": "d", "runtime": "python",
+            "required": required, "enabled": enabled, "status": status,
+            "sourceUrl": "https://x", "version": "1.0", "checksum": None}
+
+def full_client(cid="c1", installed=True, configured=True, health="healthy"):
+    return {"id": cid, "name": "Client " + cid, "installed": installed, "configured": configured,
+            "health": health, "notes": []}
+
+def full_daily(date, usd=0.5, tokens=500, cost=0.1, sent=2000):
+    return {"date": date, "estimatedSavingsUsd": usd, "estimatedTokensSaved": tokens,
+            "actualCostUsd": cost, "totalTokensSent": sent}
+
+def full_hourly(hour, usd=0.5, tokens=500, cost=0.1, sent=2000, by_provider=None):
+    out = {"hour": hour, "estimatedSavingsUsd": usd, "estimatedTokensSaved": tokens,
+           "actualCostUsd": cost, "totalTokensSent": sent}
+    if by_provider is not None:
+        out["byProvider"] = by_provider
+    return out
+
+def full_tracker(**kw):
+    base = {"sessionRequests": 4, "sessionEstimatedSavingsUsd": 1.5,
+            "sessionEstimatedTokensSaved": 1500, "sessionSavingsPct": 12.5,
+            "lifetimeRequests": 10, "lifetimeEstimatedSavingsUsd": 2.5,
+            "lifetimeEstimatedTokensSaved": 2500, "dailySavings": [], "hourlySavings": []}
+    base.update(kw)
+    return base
+
+def dashboard_fixtures():
+    t = lambda *a, **kw: full_tool(*a, **kw)
+    c = lambda *a, **kw: full_client(*a, **kw)
+    fx = []
+    fx.append({"pythonRuntimeInstalled": True, "tools": [t()], "clients": [c()]})
+    fx.append({"pythonRuntimeInstalled": False, "tools": [], "clients": []})
+    fx.append({"pythonRuntimeInstalled": True, "tools": [t(status="degraded"), t("t2", enabled=False, status="degraded")],
+               "clients": [c(installed=False, configured=False, health="not_detected")],
+               "recentUsage": [usage_event(cost=0.75)]})
+    fx.append({"pythonRuntimeInstalled": True, "clients": [c(), c("c2", installed=False, configured=False, health="attention")],
+               "tracker": full_tracker(dailySavings=[full_daily("2026-12-30")],
+                                        hourlySavings=[full_hourly("2026-12-30T09:00")]),
+               "stats": {"sessionRequests": 7, "sessionEstimatedSavingsUsd": 3.25,
+                         "sessionEstimatedTokensSaved": 3250, "sessionSavingsPct": 20.0,
+                         "outputReduction": {"method": "measured", "reductionPercent": 11.5,
+                                             "ciLowPercent": 9.0, "ciHighPercent": 14.0, "requests": 4}}})
+    fx.append({"pythonRuntimeInstalled": False, "clients": [c()],
+               "tracker": full_tracker(),
+               "stats": {"outputReduction": None}})
+    fx.append({"pythonRuntimeInstalled": True, "clients": [c()],
+               "tracker": full_tracker(sessionRequests=10, sessionEstimatedSavingsUsd=4.0,
+                                        sessionEstimatedTokensSaved=4000, sessionSavingsPct=50.0,
+                                        baseline={"sessionRequests": 3, "sessionEstimatedSavingsUsd": 1.25,
+                                                  "sessionEstimatedTokensSaved": 1000, "sessionTotalTokensSent": 2000},
+                                        lastObservationTotalTokensSent=10000)})
+    history = {"lifetimeEstimatedSavingsUsd": 9.75, "lifetimeEstimatedTokensSaved": 9750,
+               "daily": [
+                   {"timestamp": "2026-12-28T10:00:00Z", "tokensSaved": 100, "compressionSavingsUsdDelta": 0.1,
+                    "totalInputTokensDelta": 500, "totalInputCostUsdDelta": 0.05},
+                   {"timestamp": "2026-12-31T10:00:00Z", "tokensSaved": 700, "compressionSavingsUsdDelta": 0.7,
+                    "totalInputTokensDelta": 3000, "totalInputCostUsdDelta": 0.35},
+                   {"timestamp": "2026-12-31T22:00:00Z", "tokensSaved": 50, "compressionSavingsUsdDelta": 0.05,
+                    "totalInputTokensDelta": 100, "totalInputCostUsdDelta": 0.01}],
+               "hourly": [
+                   {"timestamp": "2026-12-31T10:00:00Z", "tokensSaved": 700, "compressionSavingsUsdDelta": 0.7,
+                    "totalInputTokensDelta": 3000, "totalInputCostUsdDelta": 0.35,
+                    "byProvider": [{"provider": "anthropic", "tokensSaved": 500, "compressionSavingsUsdDelta": 0.5,
+                                    "totalInputTokensDelta": 2000, "totalInputCostUsdDelta": 0.2},
+                                   {"provider": "openai", "tokensSaved": 200, "compressionSavingsUsdDelta": 0.2,
+                                    "totalInputTokensDelta": 1000, "totalInputCostUsdDelta": 0.15}]}]}
+    fx.append({"pythonRuntimeInstalled": True, "clients": [c()],
+               "tracker": full_tracker(dailySavings=[full_daily("2026-12-31", usd=0.2, tokens=200),
+                                                      full_daily("2026-12-01", usd=0.9, tokens=900)],
+                                        hourlySavings=[full_hourly("2026-12-31T10:00", usd=0.2, tokens=200),
+                                                       full_hourly("2026-12-01T10:00", usd=0.9, tokens=900)]),
+               "history": history, "cutoffDate": "2026-12-20", "savingsHistoryLoaded": False})
+    fx.append({"pythonRuntimeInstalled": True, "clients": [], "history": history,
+               "cutoffDate": "2026-12-20", "launchProfile": {"launchExperience": "first_run", "acceptedTermsVersion": 0}})
+    fx.append({"pythonRuntimeInstalled": True, "clients": [c()],
+               "launchProfile": {"launchExperience": "resumed", "acceptedTermsVersion": 3}})
+    fx.append({"pythonRuntimeInstalled": True, "clients": [c()],
+               "launchExperience": "dashboard", "savingsHistoryLoaded": True,
+               "tracker": full_tracker(sessionRequests=0, sessionEstimatedSavingsUsd=0.0,
+                                        sessionEstimatedTokensSaved=0, sessionSavingsPct=15.0)})
+    fx.append({"pythonRuntimeInstalled": True, "clients": [c()],
+               "tracker": full_tracker(dailySavings=[full_daily("2026-12-31")])})
+    return fx
+
+def norm_insight_ids(arr):
+    return [dict(x, id=re.sub(r"savings-\d+", "savings-NOW", x.get("id", ""))) for x in arr]
+
+def run_state_parity(tmp):
+    # build_insights runtime-missing / clients-missing rules
+    clients_sets = [[], [full_client(installed=False, configured=False, health="not_detected")],
+                    [full_client()], [full_client(), full_client("c2", installed=False, configured=False, health="not_detected")]]
+    usage_sets = [[], [usage_event(cost=1.25)], [usage_event(cost=0.5), usage_event("u2", cost=0.25)]]
+    cases = []
+    for py in [True, False]:
+        for ci, cl in enumerate(clients_sets):
+            us = usage_sets[(ci + (0 if py else 1)) % len(usage_sets)]
+            cases.append({"op": "build_insights", "usage": us, "clients": cl, "pythonRuntimeInstalled": py})
+    expected = run_rust_cases(cases)
+    for idx, (case, exp) in enumerate(zip(cases, expected)):
+        fx = {"nowSecs": 1767175200, "pythonRuntimeInstalled": case["pythonRuntimeInstalled"],
+              "clients": case["clients"], "recentUsage": case["usage"]}
+        p = write_fixture(tmp, f"bi_{idx}", fx)
+        br = run([BLOOD, "insights", p, "--json"])
+        out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
+        got = json.loads(out)["insights"]
+        check(f"insights_rules:{idx}", json.dumps(norm_insight_ids(got)), json.dumps(norm_insight_ids(exp)))
+
+    # dashboard shaping
+    dfx = dashboard_fixtures()
+    dcases = [dict({"op": "dashboard_build"}, **fx) for fx in dfx]
+    dexp = run_rust_cases(dcases)
+    for idx, (fx, exp) in enumerate(zip(dfx, dexp)):
+        p = write_fixture(tmp, f"dash_{idx}", fx)
+        br = run([BLOOD, "dashboard", p], env={**os.environ, "TZ": "UTC"})
+        out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
+        got = json.loads(out)
+        got["insights"] = norm_insight_ids(got.get("insights", []))
+        exp = dict(exp)
+        exp["insights"] = norm_insight_ids(exp.get("insights", []))
+        check(f"dashboard:{idx}", json.dumps(got), json.dumps(exp))
+
+    # weekly totals, milestones, monday
+    wcases = []
+    daily = [("2026-04-19", 100, 1.0), ("2026-04-20", 500, 0.5), ("2026-04-22", 0, 0.0),
+             ("2026-04-26", 250, 0.25), ("2026-04-27", 999, 9.0)]
+    for start, end in [("2026-04-20", "2026-04-26"), ("2026-04-27", "2026-05-03"), ("2026-04-19", "2026-04-27"), ("2026-01-01", "2026-12-31")]:
+        wcases.append({"op": "weekly_totals", "start": start, "end": end,
+                       "daily": [{"date": d, "estimatedTokensSaved": t, "estimatedSavingsUsd": u} for d, t, u in daily]})
+    wcases.append({"op": "weekly_totals", "start": "2026-04-20", "end": "2026-04-26",
+                   "daily": [{"date": d, "estimatedTokensSaved": t, "estimatedSavingsUsd": u}
+                             for d, t, u in [("2026-04-26", 250, 0.25), ("2026-04-20", 500, 0.5), ("2026-04-20", 300, 0.25)]]})
+    wcases.append({"op": "weekly_totals", "start": "2026-04-20", "end": "2026-04-26", "daily": []})
+    mcases = [{"op": "milestones_usd", "previous": p, "current": c} for p, c in
+              [(0, 9.99), (9.99, 10.0), (0, 250.5), (100.5, 99.0), (250.9, 400.0), (-5.0, 50.0)]]
+    mcases += [{"op": "milestones_tokens", "previous": p, "current": c} for p, c in
+               [(0, 100000), (99999, 1000000), (0, 25000000), (5000000, 5000000), (9999999, 20000000), (0, 0)]]
+    mcases += [{"op": "monday", "day": d} for d in ["2026-04-27", "2026-04-26", "2026-01-01", "2026-12-31", "2024-02-29"]]
+    scases = wcases + mcases
+    sexp = run_rust_cases(scases)
+    for idx, (case, exp) in enumerate(zip(scases, sexp)):
+        p = write_fixture(tmp, f"st_{idx}", case)
+        br = run([BLOOD, "dashboard", p])
+        out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
+        check(f"state_op:{case['op']}:{idx}", out, json.dumps(exp))
+
+    # local day/hour keys across timezones
+    lfx = {"op": "local_keys", "now": "2026-03-01T23:30:00Z",
+           "timestamps": ["2026-03-01T23:30:00Z", "2026-03-01T18:30:00-05:00",
+                          "2026-01-01T00:00:00+05:30", "2026-07-01T12:00:00.500Z",
+                          "2026-12-31T23:59:59Z"]}
+    for tz in ["UTC", "Asia/Kolkata", "America/New_York", "Europe/Berlin", "Australia/Lord_Howe"]:
+        env = {**os.environ, "TZ": tz}
+        r = run([str(ORACLE_BIN)], env=env, input_text=json.dumps([dict(lfx, op="dashboard_local_keys")]))
+        if r.returncode != 0:
+            print("oracle local keys failed:", r.stderr[-1000:]); sys.exit(1)
+        exp = json.loads(r.stdout)[0]
+        p = write_fixture(tmp, "local_keys", lfx)
+        br = run([BLOOD, "dashboard", p], env=env)
+        out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
+        check(f"local_keys:{tz}", out, exp)
+
+# ---------------- analytics_store filesystem I/O ----------------
+def briefing_full(day, generated="2026-07-11T00:00:00Z"):
+    def metric():
+        return {"value": None, "confidence": "unavailable", "source": "fixture",
+                "observedAt": None, "caveat": "fixture"}
+    return {"schemaVersion": 1, "dayKey": day, "timezone": "UTC", "generatedAt": generated,
+            "completeness": "insufficient_data",
+            "totals": {"requests": 0, "activeAgents": 0, "inputTokens": metric(), "outputTokens": metric(),
+                       "savedTokens": metric(), "avoidedTokens": metric(),
+                       "estimatedCostUsd": metric(), "estimatedSavingsUsd": metric()},
+            "agents": [], "providers": [], "attentionItems": [], "recommendations": [],
+            "evidenceCoverage": {"measuredSources": 0, "estimatedSources": 0, "inferredSources": 0,
+                                 "unavailableMetrics": 8, "notes": []}}
+
+def norm_event(eid, occurred):
+    return {"schemaVersion": 1, "id": eid, "occurredAt": occurred, "kind": "usage",
+            "label": "Agent request", "confidence": "estimated", "inputTokens": 1,
+            "outputTokens": 0, "savedTokens": 0, "avoidedTokens": 0, "requestCount": 1,
+            "latencyMs": None, "outcome": None, "source": "recent_usage"}
+
+def run_store_fs_parity(tmp):
+    today = datetime.now(timezone.utc)
+    dk = lambda off: (today + timedelta(days=off)).strftime("%Y-%m-%d")
+    nowstr = today.strftime("%Y-%m-%dT%H:%M:%SZ")
+    scenarios = [
+        [{"act": "save_snapshot", "briefing": briefing_full(dk(0))},
+         {"act": "save_snapshot", "briefing": briefing_full(dk(-366))},
+         {"act": "save_snapshot", "briefing": briefing_full(dk(-10))},
+         {"act": "list_snapshot_days"},
+         {"act": "list_files"},
+         {"act": "save_events", "events": [norm_event("e-1", dk(0) + "T01:00:00Z"),
+                                           norm_event("e-2", dk(0) + "T02:00:00Z")]},
+         {"act": "list_events"},
+         {"act": "preview"},
+         {"act": "save_events", "events": [norm_event("e-old", dk(-31) + "T02:00:00Z"),
+                                           norm_event("e-keep", dk(-30) + "T02:00:00Z")]},
+         {"act": "list_files"},
+         {"act": "preview"},
+         {"act": "clear"},
+         {"act": "list_files"},
+         {"act": "preview"}],
+        [{"act": "preview"}, {"act": "clear"}, {"act": "list_events"}],
+    ]
+    for sidx, steps in enumerate(scenarios):
+        case = {"op": "analytics_fs", "steps": steps}
+        r = run([str(ORACLE_BIN)], env={**os.environ, "TZ": "UTC"}, input_text=json.dumps([case]))
+        if r.returncode != 0:
+            print("oracle analytics_fs failed:", r.stderr[-1000:]); sys.exit(1)
+        exp = json.loads(r.stdout)[0]
+        root = str(Path(tmp) / f"store_{sidx}")
+        Path(root).mkdir(parents=True, exist_ok=True)
+        for sidx2, st in enumerate(steps):
+            fx = {"root": root, "now": nowstr, "op": st["act"]}
+            for k, v in st.items():
+                if k != "act":
+                    fx[k] = v
+            p = write_fixture(tmp, f"store_{sidx}_{sidx2}", fx)
+            br = run([BLOOD, "store", p], env={**os.environ, "TZ": "UTC"})
+            out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
+            check(f"store_fs:{sidx}:{sidx2}:{st['act']}", out, exp[sidx2])
+
+# ---------------- activity_facts persistence ----------------
+def run_facts_persist_parity(tmp):
+    def trans(rid, tokens, pct, ts, now, msgs=None):
+        return {"op": "transformation", "observedAt": ts, "now": now, "event": {
+            "requestId": rid, "timestamp": ts, "provider": "p", "model": "m",
+            "inputTokensOriginal": 5000, "inputTokensOptimized": 1000, "tokensSaved": tokens,
+            "savingsPercent": pct, "transformsApplied": ["kompress"], "workspace": None,
+            "turnId": None, "requestMessages": msgs, "compressedMessages": None}}
+    proj_root = Path(tmp) / "facts_projects"
+    proj_root.mkdir(exist_ok=True)
+    ppath = str(proj_root / "a")
+    Path(ppath).mkdir(exist_ok=True)
+    proj = {"id": "c1", "projectPath": ppath, "displayName": "P",
+            "lastWorkedAt": "2026-12-31T09:00:00Z", "sessionCount": 5, "sessionsToday": 0,
+            "lastLearnRanAt": None, "hasPersistedLearnings": False,
+            "activeDaysSinceLastLearn": 0, "lastLearnPatternCount": None}
+    actions = [
+        trans("r1", 2000, 60.0, "2026-12-31T09:00:00Z", "2026-12-31T09:00:00Z"),
+        {"op": "learnings", "observedAt": "2026-12-31T10:00:00Z", "patternsToday": 2,
+         "activeProjectPath": "/p", "projectInputs": [{"projectPath": "/p", "projectDisplayName": "P",
+                                                       "claudeMdBullets": ["a", "b"], "memoryMdBullets": ["m"]}]},
+        {"op": "trainSuggestions", "observedAt": "2026-12-31T10:00:00Z", "projects": [proj]},
+        {"op": "weeklyRecap", "observedAt": "2026-04-27T10:00:00Z", "recapMonday": "2026-04-27",
+         "totals": {"totalTokensSaved": 1000, "totalSavingsUsd": 1.5, "activeDays": 3}}]
+    raw_tolerant = {"schemaVersion": 5, "allTimeRecordTokens": 123, "dailyRecord": None,
+                    "lastWeeklyRecapWeekKey": None, "learningsSnapshotDay": None,
+                    "learningsSnapshots": {}, "allTimeRecordEmittedAt": None,
+                    "dailyRecordEmittedAt": None, "lastWeeklyRecapCheckAt": None,
+                    "trainSuggestionsFired": [], "staleTrainSuggestionsFiredAt": {},
+                    "lastTransformation": None, "lastRecord": {"observedAt": 5},
+                    "lastLearningsMilestone": None,
+                    "lastWeeklyRecap": {"observedAt": "2026-04-27T10:00:00Z", "weekStart": "2026-04-20",
+                                        "weekEnd": "2026-04-26", "totalTokensSaved": 1000,
+                                        "totalSavingsUsd": 1.5, "activeDays": 3},
+                    "lastTrainSuggestion": None}
+    big = [{"role": "user", "content": "x" * 600000}]
+    cases = [
+        {"actions": actions},
+        {"actions": actions, "purge": True},
+        {"raw": json.dumps({"schemaVersion": 4, "allTimeRecordTokens": 99}), "actions": []},
+        {"rawSize": 3 * 1024 * 1024 + 1, "actions": []},
+        {"raw": json.dumps(raw_tolerant), "actions": []},
+        {"actions": [trans("r1", 2000, 60.0, "2026-12-31T09:00:00Z", "2026-12-31T09:00:00Z", big)]},
+    ]
+    ocases = [dict({"op": "activity_persist"}, **c) for c in cases]
+    exp = run_rust_cases(ocases)
+    for idx, (case, want) in enumerate(zip(cases, exp)):
+        root = str(Path(tmp) / f"facts_{idx}")
+        fx = {"baseDir": root, "now": "2026-12-31T00:00:00Z",
+              "op": "purge" if case.get("purge") else "run"}
+        for k, v in case.items():
+            if k in ("actions", "raw", "rawSize"):
+                fx[k] = v
+        p = write_fixture(tmp, f"facts_{idx}", fx)
+        br = run([BLOOD, "facts", p])
+        out = br.stdout[:-1] if br.stdout.endswith("\n") else br.stdout
+        check(f"facts_persist:{idx}", out, want)
+
 def main():
     ensure_rust_oracle()
     tmp = tempfile.mkdtemp(prefix="we-difftest-")
@@ -428,6 +711,9 @@ def main():
     run_briefing_parity(tmp, day, nowstr)
     run_analytics_parity(tmp)
     run_activity_parity(tmp)
+    run_state_parity(tmp)
+    run_store_fs_parity(tmp)
+    run_facts_persist_parity(tmp)
     print(f"passed={passed} failed={failed}")
     if failed:
         print(f"cases={passed+failed} match={passed} mismatches={failed}")

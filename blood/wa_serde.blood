@@ -1,0 +1,562 @@
+namespace switchboard
+// serde_json-compatible strict-JSON error text + typed schema error helpers.
+// Ports the error strings surfaced by load_setup_state and codex retag settings.
+
+pub struct WaSP {
+    pub s: str,
+    pub i: u64,
+}
+
+fn wa_sp_line_start(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let lim = if at < n { at } else { n }
+    let start: u64 = 0
+    loop (k: u64 = 0) {
+        if k >= lim { break }
+        if s.byte(k) == 10u8 { start = k + 1u64 }
+        continue(k + 1)
+    }
+    start
+}
+
+fn wa_sp_line_of(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let lim = if at < n { at } else { n }
+    let line: u64 = 1
+    loop (k: u64 = 0) {
+        if k >= lim { break }
+        if s.byte(k) == 10u8 { line += 1 }
+        continue(k + 1)
+    }
+    line
+}
+
+fn wa_sp_fmt(msg: str, s: str, at: u64, eof: bool, newline: bool) -> str {
+    if eof {
+        let ls = wa_sp_line_start(s, s.len())
+        let line = wa_sp_line_of(s, s.len())
+        let col = s.len() - ls
+        return "${msg} at line ${line} column ${col}"
+    }
+    if newline {
+        let line = wa_sp_line_of(s, at) + 1u64
+        return "${msg} at line ${line} column 0"
+    }
+    let ls = wa_sp_line_start(s, at)
+    let line = wa_sp_line_of(s, at)
+    let col = at - ls + 1u64
+    "${msg} at line ${line} column ${col}"
+}
+
+fn wa_sp_ws(mut p: WaSP) {
+    let n = p.s.len()
+    loop {
+        if p.i >= n { break }
+        let b = p.s.byte(p.i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.i += 1
+            continue
+        }
+        break
+    }
+}
+
+fn wa_sp_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn wa_sp_hex4_ok(s: str, at: u64) -> bool {
+    if at + 4u64 > s.len() { return false }
+    loop (k: u64 = 0) {
+        if k >= 4u64 { break true }
+        let b = s.byte(at + k)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+        continue(k + 1)
+    }
+}
+
+fn wa_sp_parse_string(mut p: WaSP) -> Option<str> {
+    // assumes s[p.i] == '"'
+    let n = p.s.len()
+    p.i += 1
+    loop {
+        if p.i >= n {
+            return .Some(wa_sp_fmt("EOF while parsing a string", p.s, p.i, true, false))
+        }
+        let b = p.s.byte(p.i)
+        if b == 34u8 {
+            p.i += 1
+            return .None
+        }
+        if b == 92u8 {
+            p.i += 1
+            if p.i >= n {
+                return .Some(wa_sp_fmt("EOF while parsing a string", p.s, p.i, true, false))
+            }
+            let e = p.s.byte(p.i)
+            if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+                p.i += 1
+                continue
+            }
+            if e == 117u8 {
+                if p.i + 4u64 >= n {
+                    return .Some(wa_sp_fmt("EOF while parsing a string", p.s, p.i + 1u64, true, false))
+                }
+                if !wa_sp_hex4_ok(p.s.clone(), p.i + 1u64) {
+                    return .Some(wa_sp_fmt("EOF while parsing a string", p.s, p.i + 1u64, true, false))
+                }
+                p.i += 5u64
+                continue
+            }
+            return .Some(wa_sp_fmt("invalid escape", p.s, p.i, false, false))
+        }
+        if b < 32u8 {
+            if b == 10u8 {
+                return .Some(wa_sp_fmt("control character (\\u0000-\\u001F) found while parsing a string", p.s, p.i, false, true))
+            }
+            return .Some(wa_sp_fmt("control character (\\u0000-\\u001F) found while parsing a string", p.s, p.i, false, false))
+        }
+        p.i += 1
+    }
+    .None
+}
+
+fn wa_sp_parse_number(mut p: WaSP) -> Option<str> {
+    let n = p.s.len()
+    let start = p.i
+    if p.i < n && p.s.byte(p.i) == 45u8 { p.i += 1 }
+    if p.i >= n {
+        return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false))
+    }
+    let first = p.s.byte(p.i)
+    if first == 48u8 {
+        p.i += 1
+        if p.i < n && wa_sp_is_digit(p.s.byte(p.i)) {
+            return .Some(wa_sp_fmt("invalid number", p.s, p.i, false, false))
+        }
+    } else if first >= 49u8 && first <= 57u8 {
+        p.i += 1
+        loop {
+            if p.i >= n { break }
+            if wa_sp_is_digit(p.s.byte(p.i)) { p.i += 1; continue }
+            break
+        }
+    } else {
+        return .Some(wa_sp_fmt("expected value", p.s, start, false, false))
+    }
+    let is_float = false
+    if p.i < n && p.s.byte(p.i) == 46u8 {
+        is_float = true
+        p.i += 1
+        if p.i >= n {
+            return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false))
+        }
+        if !wa_sp_is_digit(p.s.byte(p.i)) {
+            return .Some(wa_sp_fmt("invalid number", p.s, p.i, false, false))
+        }
+        loop {
+            if p.i >= n { break }
+            if wa_sp_is_digit(p.s.byte(p.i)) { p.i += 1; continue }
+            break
+        }
+    }
+    if p.i < n && (p.s.byte(p.i) == 101u8 || p.s.byte(p.i) == 69u8) {
+        is_float = true
+        p.i += 1
+        if p.i < n && (p.s.byte(p.i) == 43u8 || p.s.byte(p.i) == 45u8) { p.i += 1 }
+        if p.i >= n {
+            return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false))
+        }
+        if !wa_sp_is_digit(p.s.byte(p.i)) {
+            return .Some(wa_sp_fmt("invalid number", p.s, p.i, false, false))
+        }
+        loop {
+            if p.i >= n { break }
+            if wa_sp_is_digit(p.s.byte(p.i)) { p.i += 1; continue }
+            break
+        }
+    }
+    if is_float {
+        let txt = p.s[start..p.i].clone()
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(txt)?) } catch { e => .None }
+        match parsed {
+            .Some(v) => {
+                let finite = v == v && v < 1e308 && v > -1e308
+                if !finite {
+                    return .Some(wa_sp_fmt("number out of range", p.s, p.i, true, false))
+                }
+            }
+            .None => {
+                return .Some(wa_sp_fmt("number out of range", p.s, p.i, true, false))
+            }
+        }
+    }
+    .None
+}
+
+fn wa_sp_parse_value(mut p: WaSP, depth: u64) -> Option<str> {
+    if depth > 128u64 {
+        return .Some(wa_sp_fmt("recursion limit exceeded", p.s, p.i, false, false))
+    }
+    wa_sp_ws(mut p)
+    let n = p.s.len()
+    if p.i >= n {
+        return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false))
+    }
+    let b = p.s.byte(p.i)
+    if b == 123u8 {
+        p.i += 1
+        wa_sp_ws(mut p)
+        if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing an object", p.s, p.i, true, false)) }
+        if p.s.byte(p.i) == 125u8 { p.i += 1; return .None }
+        loop {
+            wa_sp_ws(mut p)
+            if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing an object", p.s, p.i, true, false)) }
+            if p.s.byte(p.i) != 34u8 {
+                if p.s.byte(p.i) == 125u8 {
+                    return .Some(wa_sp_fmt("trailing comma", p.s, p.i, false, false))
+                }
+                return .Some(wa_sp_fmt("key must be a string", p.s, p.i, false, false))
+            }
+            match wa_sp_parse_string(mut p) {
+                .Some(e) => return .Some(e),
+                .None => {}
+            }
+            wa_sp_ws(mut p)
+            if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing an object", p.s, p.i, true, false)) }
+            if p.s.byte(p.i) != 58u8 {
+                return .Some(wa_sp_fmt("expected `:`", p.s, p.i, false, false))
+            }
+            p.i += 1
+            match wa_sp_parse_value(mut p, depth + 1u64) {
+                .Some(e) => return .Some(e),
+                .None => {}
+            }
+            wa_sp_ws(mut p)
+            if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing an object", p.s, p.i, true, false)) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 {
+                p.i += 1
+                wa_sp_ws(mut p)
+                if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false)) }
+                if p.s.byte(p.i) == 125u8 {
+                    return .Some(wa_sp_fmt("trailing comma", p.s, p.i, false, false))
+                }
+                continue
+            }
+            if c == 125u8 { p.i += 1; return .None }
+            return .Some(wa_sp_fmt("expected `,` or `}`", p.s, p.i, false, false))
+        }
+    }
+    if b == 91u8 {
+        p.i += 1
+        wa_sp_ws(mut p)
+        if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing a list", p.s, p.i, true, false)) }
+        if p.s.byte(p.i) == 93u8 { p.i += 1; return .None }
+        loop {
+            match wa_sp_parse_value(mut p, depth + 1u64) {
+                .Some(e) => return .Some(e),
+                .None => {}
+            }
+            wa_sp_ws(mut p)
+            if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing a list", p.s, p.i, true, false)) }
+            let c = p.s.byte(p.i)
+            if c == 44u8 {
+                p.i += 1
+                wa_sp_ws(mut p)
+                if p.i >= n { return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false)) }
+                if p.s.byte(p.i) == 93u8 {
+                    return .Some(wa_sp_fmt("trailing comma", p.s, p.i, false, false))
+                }
+                continue
+            }
+            if c == 93u8 { p.i += 1; return .None }
+            return .Some(wa_sp_fmt("expected `,` or `]`", p.s, p.i, false, false))
+        }
+    }
+    if b == 34u8 {
+        return wa_sp_parse_string(mut p)
+    }
+    if b == 45u8 || wa_sp_is_digit(b) {
+        return wa_sp_parse_number(mut p)
+    }
+    if b == 116u8 {
+        if wa_starts_at(p.s.clone(), p.i, "true") { p.i += 4u64; return .None }
+        if wa_starts_at(p.s.clone(), p.i, "tru") && p.i + 3u64 == n {
+            return .Some(wa_sp_fmt("EOF while parsing a value", p.s, n, true, false))
+        }
+        return .Some(wa_sp_fmt("expected value", p.s, p.i, false, false))
+    }
+    if b == 102u8 {
+        if wa_starts_at(p.s.clone(), p.i, "false") { p.i += 5u64; return .None }
+        if p.s.len() - p.i < 5u64 && wa_starts_at(p.s.clone(), p.i, "fals") {
+            return .Some(wa_sp_fmt("EOF while parsing a value", p.s, n, true, false))
+        }
+        return .Some(wa_sp_fmt("expected value", p.s, p.i, false, false))
+    }
+    if b == 110u8 {
+        if wa_starts_at(p.s.clone(), p.i, "null") { p.i += 4u64; return .None }
+        if p.s.len() - p.i < 4u64 && wa_starts_at(p.s.clone(), p.i, "nul") {
+            return .Some(wa_sp_fmt("EOF while parsing a value", p.s, n, true, false))
+        }
+        return .Some(wa_sp_fmt("expected value", p.s, p.i, false, false))
+    }
+    .Some(wa_sp_fmt("expected value", p.s, p.i, false, false))
+}
+
+pub fn wa_serde_syntax_error(raw: str) -> Option<str> {
+    let p = WaSP { s: raw.clone(), i: 0 }
+    wa_sp_ws(mut p)
+    if p.i >= p.s.len() {
+        return .Some(wa_sp_fmt("EOF while parsing a value", p.s, p.i, true, false))
+    }
+    match wa_sp_parse_value(mut p, 1u64) {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    wa_sp_ws(mut p)
+    if p.i < p.s.len() {
+        return .Some(wa_sp_fmt("trailing characters", p.s, p.i, false, false))
+    }
+    .None
+}
+
+// ---- token position scanner (for schema error columns) ----
+
+fn wa_scan_string_end(raw: str, start: u64) -> u64 {
+    let n = raw.len()
+    let i: u64 = start + 1u64
+    loop {
+        if i >= n { return n }
+        let b = raw.byte(i)
+        if b == 92u8 { i += 2u64; continue }
+        if b == 34u8 { return i + 1u64 }
+        i += 1u64
+    }
+}
+
+fn wa_scan_skip_ws(raw: str, at: u64) -> u64 {
+    let n = raw.len()
+    let i: u64 = at
+    loop {
+        if i >= n { return i }
+        let b = raw.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64; continue }
+        return i
+    }
+}
+
+pub fn wa_scan_value_end(raw: str, start: u64) -> u64 {
+    let n = raw.len()
+    if start >= n { return n }
+    let b = raw.byte(start)
+    if b == 34u8 { return wa_scan_string_end(raw.clone(), start) }
+    if b == 123u8 || b == 91u8 {
+        let close: u8 = if b == 123u8 { 125u8 } else { 93u8 }
+        let depth: u64 = 0
+        let i: u64 = start
+        loop {
+            if i >= n { return n }
+            let c = raw.byte(i)
+            if c == 34u8 { i = wa_scan_string_end(raw.clone(), i); continue }
+            if c == 123u8 || c == 91u8 { depth += 1u64; i += 1u64; continue }
+            if c == 125u8 || c == 93u8 {
+                depth -= 1u64
+                i += 1u64
+                if depth == 0u64 { return i }
+                continue
+            }
+            i += 1u64
+        }
+        let _ = close
+    }
+    // scalar: number / true / false / null
+    let i: u64 = start
+    loop {
+        if i >= n { return i }
+        let c = raw.byte(i)
+        let is_scalar = (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8 || (c >= 97u8 && c <= 122u8)
+        if !is_scalar { return i }
+        i += 1u64
+    }
+    n
+}
+
+// Find the value span for a top-level field key in a JSON object text.
+pub fn wa_json_field_span(raw: str, key: str) -> Option<(u64, u64)> {
+    let needle = "\"${key}\""
+    let pos = match wa_find_opt(raw.clone(), needle) { .Some(p) => p, .None => return .None }
+    let after = pos + key.len() + 2u64
+    let n = raw.len()
+    let i = after
+    loop {
+        if i >= n { return .None }
+        let b = raw.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64; continue }
+        if b == 58u8 { i += 1u64; break }
+        return .None
+    }
+    let start = wa_scan_skip_ws(raw.clone(), i)
+    let end = wa_scan_value_end(raw.clone(), start)
+    .Some((start, end))
+}
+
+fn wa_sp_desc_value(raw: str, start: u64) -> str {
+    let n = raw.len()
+    if start >= n { return "EOF".clone() }
+    let b = raw.byte(start)
+    if b == 34u8 {
+        let end = wa_scan_string_end(raw.clone(), start)
+        let inner = raw[start + 1u64..end - 1u64]
+        return "string \"${inner}\"".clone()
+    }
+    if b == 123u8 { return "map".clone() }
+    if b == 91u8 { return "sequence".clone() }
+    if b == 116u8 { return "boolean `true`".clone() }
+    if b == 102u8 { return "boolean `false`".clone() }
+    if b == 110u8 { return "null".clone() }
+    let end = wa_scan_value_end(raw.clone(), start)
+    let txt = raw[start..end]
+    if wa_contains(txt.clone(), ".") || wa_contains(txt.clone(), "e") || wa_contains(txt.clone(), "E") {
+        return "floating point `${txt}`".clone()
+    }
+    "integer `${txt}`".clone()
+}
+
+fn wa_sp_err_at(raw: str, end: u64, msg: str) -> str {
+    // schema errors report the position after the token
+    let at = if end > 0u64 { end - 1u64 } else { 0u64 }
+    let ls = wa_sp_line_start(raw.clone(), at)
+    let line = wa_sp_line_of(raw.clone(), at)
+    let col = end - ls
+    "${msg} at line ${line} column ${col}"
+}
+
+fn wa_state_map_value_err(raw: str, map_start: u64, expected: str) -> Option<str> {
+    // iterate top-level entries of a JSON object starting at `map_start`
+    let n = raw.len()
+    let i = map_start + 1u64
+    loop {
+        i = wa_scan_skip_ws(raw.clone(), i)
+        if i >= n { return .None }
+        let b = raw.byte(i)
+        if b == 125u8 { return .None }
+        if b == 44u8 { i += 1u64; continue }
+        if b != 34u8 { return .None }
+        let key_end = wa_scan_string_end(raw.clone(), i)
+        let key = raw[i + 1u64..key_end - 1u64]
+        i = wa_scan_skip_ws(raw.clone(), key_end)
+        if i >= n || raw.byte(i) != 58u8 { return .None }
+        let vstart = wa_scan_skip_ws(raw.clone(), i + 1u64)
+        let vend = wa_scan_value_end(raw.clone(), vstart)
+        if raw.byte(vstart) != 34u8 {
+            let desc = wa_sp_desc_value(raw.clone(), vstart)
+            return .Some(wa_sp_err_at(raw.clone(), vend, "invalid type: ${desc}, expected ${expected}"))
+        }
+        let _ = key
+        i = vend
+    }
+    .None
+}
+
+pub fn wa_state_parse_error(raw: str) -> Option<str> {
+    match wa_serde_syntax_error(raw.clone()) {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    let n = raw.len()
+    let first = wa_scan_skip_ws(raw.clone(), 0u64)
+    if first >= n { return .Some("EOF while parsing a value at line 1 column 0".clone()) }
+    let b = raw.byte(first)
+    if b == 91u8 {
+        let end = wa_scan_value_end(raw.clone(), first)
+        return .Some(wa_sp_err_at(raw.clone(), end, "invalid length 0, expected struct ClientSetupState with 7 elements"))
+    }
+    if b != 123u8 {
+        let end = wa_scan_value_end(raw.clone(), first)
+        let desc = wa_sp_desc_value(raw.clone(), first)
+        return .Some(wa_sp_err_at(raw.clone(), end, "invalid type: ${desc}, expected struct ClientSetupState"))
+    }
+    // object: validate known fields
+    let span = wa_json_field_span(raw.clone(), "configuredClients")
+    match span {
+        .None => {
+            let end = wa_scan_value_end(raw.clone(), first)
+            return .Some(wa_sp_err_at(raw.clone(), end, "missing field `configuredClients`"))
+        }
+        .Some((s, e)) => {
+            let b2 = raw.byte(s)
+            if b2 == 123u8 {
+                match wa_state_map_value_err(raw.clone(), s, "a string") {
+                    .Some(err) => return .Some(err),
+                    .None => {}
+                }
+            } else {
+                let desc = wa_sp_desc_value(raw.clone(), s)
+                return .Some(wa_sp_err_at(raw.clone(), e, "invalid type: ${desc}, expected a map"))
+            }
+        }
+    }
+    // rtkDisabled
+    match wa_json_field_span(raw.clone(), "rtkDisabled") {
+        .Some((s, e)) => {
+            let b2 = raw.byte(s)
+            if b2 != 116u8 && b2 != 102u8 {
+                let desc = wa_sp_desc_value(raw.clone(), s)
+                return .Some(wa_sp_err_at(raw.clone(), e, "invalid type: ${desc}, expected a boolean"))
+            }
+        }
+        .None => {}
+    }
+    // other string maps
+    let maps: Vec<str> = Vec.new<str>()
+    maps.push("rememberedClients")
+    maps.push("managedShellFiles")
+    maps.push("rememberedShellFiles")
+    loop (mi: u64 = 0) {
+        if mi >= maps.len() { break }
+        match wa_json_field_span(raw.clone(), maps[mi].clone()) {
+            .Some((s, e)) => {
+                if raw.byte(s) != 123u8 {
+                    let desc = wa_sp_desc_value(raw.clone(), s)
+                    return .Some(wa_sp_err_at(raw.clone(), e, "invalid type: ${desc}, expected a map"))
+                }
+            }
+            .None => {}
+        }
+        continue(mi + 1)
+    }
+    .None
+}
+
+// CodexThreadRetaggingSettings schema: field codexThreadRetagging: "ask"|"enabled"|"disabled".
+pub fn wa_retag_settings_parse_error(raw: str) -> Option<str> {
+    match wa_serde_syntax_error(raw.clone()) {
+        .Some(e) => return .Some(e),
+        .None => {}
+    }
+    let n = raw.len()
+    let first = wa_scan_skip_ws(raw.clone(), 0u64)
+    if first >= n { return .Some("EOF while parsing a value at line 1 column 0".clone()) }
+    if raw.byte(first) != 123u8 {
+        let end = wa_scan_value_end(raw.clone(), first)
+        let desc = wa_sp_desc_value(raw.clone(), first)
+        return .Some(wa_sp_err_at(raw.clone(), end, "invalid type: ${desc}, expected struct CodexThreadRetaggingSettings"))
+    }
+    match wa_json_field_span(raw.clone(), "codexThreadRetagging") {
+        .None => {
+            let end = wa_scan_value_end(raw.clone(), first)
+            .Some(wa_sp_err_at(raw.clone(), end, "missing field `codexThreadRetagging`"))
+        }
+        .Some((s, e)) => {
+            if raw.byte(s) != 34u8 {
+                // serde enum over a non-string reports `expected value`
+                return .Some(wa_sp_err_at(raw.clone(), s + 1u64, "expected value"))
+            }
+            let inner = raw[s + 1u64..e - 1u64]
+            if inner == "ask" || inner == "enabled" || inner == "disabled" { return .None }
+            .Some(wa_sp_err_at(raw.clone(), e, "unknown variant `${inner}`, expected one of `ask`, `enabled`, `disabled`"))
+        }
+    }
+}

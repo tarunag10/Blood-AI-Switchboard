@@ -1,5 +1,4 @@
 namespace switchboard
-
 // JSON value tree, serde_json-compatible wc_pretty/wc_compact printer, and an
 // RFC 8259 parser.
 

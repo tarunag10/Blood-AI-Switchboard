@@ -1,0 +1,13 @@
+[package]
+name = "wb-exact-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log = "0.4"
+parking_lot = "0.12"
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+tauri = { path = "tauri_shim" }

@@ -1,5 +1,4 @@
 namespace switchboard
-
 // CLI entry for wave-c promotion gates + Repo Memory MCP management.
 //
 // Gate commands (JSON in from FILE or stdin -> deterministic compact JSON out):
@@ -73,7 +72,7 @@ fn wc_read_stdin_all() -> str needs { std.sys.Stdio } {
     buf.to_str() ?? ""
 }
 
-fn wc_gate_eval(cmd: str, raw: str) -> Result<str, str> {
+fn wc_gate_eval(cmd: str, raw: str) -> Result<str, str> needs { std.sys.Net } {
     if cmd == "lmcache" { return wc_lmcache_eval_json_text(raw) }
     if cmd == "plugin" { return wc_plugin_eval_json_text(raw) }
     if cmd == "gateway" { return wc_gateway_eval_json_text(raw) }
@@ -81,7 +80,7 @@ fn wc_gate_eval(cmd: str, raw: str) -> Result<str, str> {
     .Err("unknown gate: ${cmd}")
 }
 
-fn wc_gate_cmd(cmd: str, file_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn wc_gate_cmd(cmd: str, file_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } {
     let raw = match file_opt {
         .Some(f) => {
             if f == "-" {
@@ -114,6 +113,10 @@ fn wc_gate_cmd(cmd: str, file_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sy
 fn wc_default_stamp() -> u64 needs { std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     (ns / 1_000_000i64).to_u64()
+}
+
+fn wc_now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
 fn wc_env_home() -> str needs { std.sys.Env } {
@@ -285,7 +288,7 @@ fn wc_mcp_cmd(cmd: str, a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         let snap = wc_build_registry(home)
         let now = match wc_arg_val(a.clone(), "--now") {
             .Some(t) => t
-            .None => "".clone()
+            .None => wc_now_iso()
         }
         let j = wc_registry_json(snap, now)
         if wc_emit_line(j) { return 0u8 }
@@ -354,7 +357,7 @@ fn wc_mcp_cmd(cmd: str, a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         let snap = wc_build_registry(home.clone())
         let now = match wc_arg_val(a, "--now") {
             .Some(t) => t
-            .None => "".clone()
+            .None => wc_now_iso()
         }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"configured\":")
@@ -380,18 +383,68 @@ fn wc_mcp_cmd(cmd: str, a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     2u8
 }
 
+fn wc_parse_u16_arg(s: str) -> Option<u16> {
+    let v = std.num.parse_u64(s) ?? 65_536u64
+    if v > 65_535u64 { return .None }
+    .Some(v.to_u16())
+}
+
+fn wc_parse_wait_args(a: Vec<str>, default_port: u16) -> (u32, str, u64) {
+    let port = match wc_arg_val(a.clone(), "--port") {
+        .Some(p) => match wc_parse_u16_arg(p) {
+            .Some(n) => n.to_u32()
+            .None => 65_536u32
+        }
+        .None => default_port.to_u32()
+    }
+    let repo = match wc_arg_val(a.clone(), "--repo") {
+        .Some(r) => r
+        .None => ".".clone()
+    }
+    let max_requests = match wc_arg_val(a.clone(), "--max-requests") {
+        .Some(m) => std.num.parse_u64(m) ?? 1u64
+        .None => 0u64
+    }
+    (port, repo, max_requests)
+}
+
+fn wc_mcp_http_cmd(a: Vec<str>) -> u8 needs { std.sys.Host } {
+    let (port, repo, max_requests) = wc_parse_wait_args(a, WC_HTTP_DEFAULT_PORT)
+    if port > 65_535u32 {
+        std.sys.Stdio.eprintln("mcp-http: invalid --port")
+        return 2u8
+    }
+    wc_mcp_http_serve(repo, port.to_u16(), max_requests)
+}
+
+fn wc_mcp_serve_cmd(a: Vec<str>) -> u8 needs { std.sys.Host } {
+    let repo = match wc_arg_val(a, "--repo") {
+        .Some(r) => r
+        .None => ".".clone()
+    }
+    mcp_serve(repo)
+}
+
 fn wc_usage() needs { std.sys.Stdio } {
     wc_eprint("usage: wave_c gate lmcache|plugin|gateway|semantic [FILE|-] | --gate-<name> [FILE|-]")
     wc_eprint("       wave_c mcp print|install|uninstall|verify|registry [--home DIR] [options]")
+    wc_eprint("       wave_c mcp-serve [--repo PATH]")
+    wc_eprint("       wave_c mcp-http [--port N] [--repo PATH] [--max-requests N]")
 }
 
-pub fn wc_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn wc_main(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let rest = wc_take_from(args, 0u64)
     if rest.len() == 0u64 {
         wc_usage()
         return 2u8
     }
     let first = rest[0u64].clone()
+    if first == "mcp-http" || first == "--mcp-http" {
+        return wc_mcp_http_cmd(wc_take_from(rest, 1u64))
+    }
+    if first == "mcp-serve" || first == "--mcp-serve" {
+        return wc_mcp_serve_cmd(wc_take_from(rest, 1u64))
+    }
     if first == "gate" {
         if rest.len() < 2u64 {
             wc_usage()
@@ -444,4 +497,3 @@ pub fn wc_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     wc_usage()
     2u8
 }
-

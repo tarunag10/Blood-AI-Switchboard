@@ -1,5 +1,4 @@
 namespace switchboard
-
 // client-setup.json state load/normalize/write and shell-target resolution.
 
 pub struct WaKV {
@@ -20,6 +19,34 @@ pub struct WaState {
     pub rtk_disabled: bool,
     pub switchboard_mode: Option<WaJVal>,
     pub savings_mode: Option<WaJVal>,
+}
+
+pub fn wa_state_clone(s: WaState) -> WaState {
+    let cfg: Vec<WaKV> = Vec.new<WaKV>()
+    loop (i: u64 = 0) {
+        if i >= s.configured.len() { break }
+        cfg.push(move WaKV { key: s.configured[i].key.clone(), val: s.configured[i].val.clone() })
+        continue(i + 1)
+    }
+    let rem: Vec<WaKV> = Vec.new<WaKV>()
+    loop (i: u64 = 0) {
+        if i >= s.remembered.len() { break }
+        rem.push(move WaKV { key: s.remembered[i].key.clone(), val: s.remembered[i].val.clone() })
+        continue(i + 1)
+    }
+    let ms: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    loop (i: u64 = 0) {
+        if i >= s.managed_shell.len() { break }
+        ms.push(move WaShellKV { key: s.managed_shell[i].key.clone(), files: s.managed_shell[i].files.clone() })
+        continue(i + 1)
+    }
+    let rs: Vec<WaShellKV> = Vec.new<WaShellKV>()
+    loop (i: u64 = 0) {
+        if i >= s.remembered_shell.len() { break }
+        rs.push(move WaShellKV { key: s.remembered_shell[i].key.clone(), files: s.remembered_shell[i].files.clone() })
+        continue(i + 1)
+    }
+    WaState { configured: cfg, remembered: rem, managed_shell: ms, remembered_shell: rs, rtk_disabled: s.rtk_disabled, switchboard_mode: wa_opt_jclone(s.switchboard_mode), savings_mode: wa_opt_jclone(s.savings_mode) }
 }
 
 pub fn wa_state_default() -> WaState {
@@ -139,12 +166,20 @@ pub fn wa_normalize_state(s: WaState) -> WaState {
     }
 }
 
-pub fn wa_load_setup_state() -> WaState needs { std.sys.Fs, std.sys.Env } {
+pub fn wa_load_setup_state() -> WaState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let path = wa_setup_state_path()
     if !wa_path_exists(path.clone()) { return wa_state_default() }
-    match wa_read_text(path) {
+    match wa_read_text(path.clone()) {
         .None => wa_state_default(),
         .Some(raw) => {
+            match wa_state_parse_error(raw.clone()) {
+                .Some(detail) => {
+                    let err = "parsing ${path}: ${detail}"
+                    wa_log_warn("mac_ai_switchboard_lib::client_setup_state", "load_setup_state: failed to read/parse ${path} twice (${err}; ${err}); returning default")
+                    return wa_state_default()
+                }
+                .None => {}
+            }
             match wa_json_parse(raw) {
                 .None => wa_state_default(),
                 .Some(v) => {
@@ -214,7 +249,7 @@ pub fn wa_state_json(s: WaState) -> str {
     wa_jpretty(WaJVal.Obj(ms))
 }
 
-pub fn wa_write_setup_state(s: WaState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+pub fn wa_write_setup_state(s: WaState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
     let path = wa_setup_state_path()
     let payload = wa_state_json(s)
     let tmp = "${path}.tmp"

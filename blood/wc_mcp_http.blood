@@ -1,0 +1,346 @@
+namespace switchboard
+// Non-stdio MCP transport for Repo Memory: streamable HTTP JSON-RPC over
+// loopback. Serves the same 6 read-only tools/results as mcp_serve
+// (stdio), using mcp_handle_line directly so response bodies are the
+// exact stdio JSON-RPC lines.
+//
+// Local boundary (docs/threat-model.md): bind 127.0.0.1 only, reject browser
+// Origin requests and non-loopback Host headers.
+
+pub struct WcHttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct WcHttpRequest {
+    pub method: str,
+    pub target: str,
+    pub path: str,
+    pub version: str,
+    pub headers: Vec<WcHttpHeader>,
+    pub body: str,
+}
+
+pub const WC_HTTP_BIND_HOST: str = "127.0.0.1"
+pub const WC_HTTP_DEFAULT_PORT: u16 = 8787u16
+
+pub fn wc_http_find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(from) }
+    let n = s.len()
+    let m = needle.len()
+    if from + m > n { return .None }
+    loop (i: u64 = from) {
+        if i + m > n { break .None }
+        let ok = loop (k: u64 = 0) {
+            if k >= m { break true }
+            if s.byte(i + k) != needle.byte(k) { break false }
+            continue(k + 1)
+        }
+        if ok { break .Some(i) }
+        continue(i + 1)
+    }
+}
+
+pub fn wc_http_trim(s: str) -> str { s.trim().clone() }
+
+pub fn wc_http_lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+// Byte length of the full request once headers (and Content-Length body) are
+// available; None while the header block is still incomplete.
+pub fn wc_http_expected_total(raw: str) -> Option<u64> {
+    let sep_len: u64 = match wc_http_find_sub(raw.clone(), "\r\n\r\n".clone(), 0u64) {
+        .Some(_) => 4u64
+        .None => match wc_http_find_sub(raw.clone(), "\n\n".clone(), 0u64) {
+            .Some(_) => 2u64
+            .None => return .None
+        }
+    }
+    let header_end: u64 = match wc_http_find_sub(raw.clone(), "\r\n\r\n".clone(), 0u64) {
+        .Some(i) => i
+        .None => match wc_http_find_sub(raw.clone(), "\n\n".clone(), 0u64) {
+            .Some(i) => i
+            .None => return .None
+        }
+    }
+    let head = raw[0u64..header_end].clone()
+    let content_len: u64 = wc_http_parse_content_length(head)
+    .Some(header_end + sep_len + content_len)
+}
+
+pub fn wc_http_parse_content_length(head: str) -> u64 {
+    let lines = head.lines()
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break 0u64 }
+        let line = lines[i].clone()
+        let colon = match wc_find(line.clone(), ":".clone()) {
+            .Some(c) => c
+            .None => continue(i + 1)
+        }
+        let name = wc_http_lower(wc_http_trim(line[0u64..colon].clone()))
+        if name == "content-length" {
+            let val = wc_http_trim(line[colon + 1u64..line.len()].clone())
+            let parsed = std.num.parse_u64(val) ?? 0u64
+            break parsed
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn wc_http_parse_request(raw: str) -> Result<WcHttpRequest, str> {
+    let sep_len: u64 = match wc_http_find_sub(raw.clone(), "\r\n\r\n".clone(), 0u64) {
+        .Some(_) => 4u64
+        .None => match wc_http_find_sub(raw.clone(), "\n\n".clone(), 0u64) {
+            .Some(_) => 2u64
+            .None => return .Err("incomplete http request".clone())
+        }
+    }
+    let header_end: u64 = match wc_http_find_sub(raw.clone(), "\r\n\r\n".clone(), 0u64) {
+        .Some(i) => i
+        .None => match wc_http_find_sub(raw.clone(), "\n\n".clone(), 0u64) {
+            .Some(i) => i
+            .None => 0u64
+        }
+    }
+    let head = raw[0u64..header_end].clone()
+    let lines = head.lines()
+    if lines.len() == 0u64 { return .Err("empty http request".clone()) }
+    let first = lines[0u64].clone()
+    let parts = first.split(" ")
+    let toks: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0) {
+        if i >= parts.len() { break }
+        let t = wc_http_trim(parts[i].clone())
+        if t.len() > 0u64 { toks.push(t) }
+        continue(i + 1)
+    }
+    if toks.len() < 2u64 { return .Err("bad http request line".clone()) }
+    let method = wc_http_lower(toks[0u64].clone())
+    let target = toks[1u64].clone()
+    let version = if toks.len() >= 3u64 { toks[2u64].clone() } else { "HTTP/1.1".clone() }
+    let path = match wc_find(target.clone(), "?".clone()) {
+        .Some(q) => target[0u64..q].clone()
+        .None => target.clone()
+    }
+    let headers: Vec<WcHttpHeader> = Vec.new<WcHttpHeader>()
+    loop (i: u64 = 1) {
+        if i >= lines.len() { break }
+        let line = lines[i].clone()
+        if line.len() == 0u64 { continue(i + 1) }
+        let colon = match wc_find(line.clone(), ":".clone()) {
+            .Some(c) => c
+            .None => continue(i + 1)
+        }
+        let name = wc_http_lower(wc_http_trim(line[0u64..colon].clone()))
+        let value = wc_http_trim(line[colon + 1u64..line.len()].clone())
+        headers.push(WcHttpHeader { name: name, value: value })
+        continue(i + 1)
+    }
+    let body_start = header_end + sep_len
+    let body = if body_start <= raw.len() { raw[body_start..raw.len()].clone() } else { "".clone() }
+    .Ok(WcHttpRequest {
+        method: method,
+        target: target,
+        path: path,
+        version: version,
+        headers: headers,
+        body: body,
+    })
+}
+
+pub fn wc_http_header(req: WcHttpRequest, name: str) -> Option<str> {
+    let want = wc_http_lower(name.clone())
+    let hs = req.headers
+    loop (i: u64 = 0) {
+        if i >= hs.len() { break .None }
+        if hs[i].name == want { break .Some(hs[i].value.clone()) }
+        continue(i + 1)
+    }
+}
+
+// Host must name loopback (127.x.x.x, localhost, ::1) or be absent.
+pub fn wc_http_host_allowed(host: str) -> bool {
+    let h = wc_http_trim(host)
+    if h.len() == 0u64 { return true }
+    let lower = wc_http_lower(h)
+    let host_only = if lower.starts_with("[") {
+        match wc_find(lower.clone(), "]".clone()) {
+            .Some(c) => lower[1u64..c].clone()
+            .None => lower.clone()
+        }
+    } else {
+        match wc_find(lower.clone(), ":".clone()) {
+            .Some(c) => lower[0u64..c].clone()
+            .None => lower.clone()
+        }
+    }
+    if host_only == "localhost" { return true }
+    if host_only == "::1" || host_only == "0:0:0:0:0:0:0:1" { return true }
+    if host_only.starts_with("127.") {
+        let parts = host_only.split(".")
+        if parts.len() != 4u64 { return false }
+        let ok = loop (i: u64 = 0) {
+            if i >= 4u64 { break true }
+            let p = parts[i]
+            if p.len() == 0u64 { break false }
+            let parsed = std.num.parse_u64(p.clone()) catch { std.Malformed { .. } => 999u64, std.Overflow { .. } => 999u64 }
+            if parsed > 255u64 { break false }
+            continue(i + 1)
+        }
+        return ok
+    }
+    false
+}
+
+pub fn wc_http_reject_origin(req: WcHttpRequest) -> bool {
+    match wc_http_header(req, "origin".clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn wc_http_response(status: u16, reason: str, content_type: str, body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status} ${reason}\r\n")
+    out.push_str("Content-Type: ${content_type}\r\n")
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("\r\n")
+    out.push_str(body)
+    wc_bt(out)
+}
+
+pub fn wc_http_json_escape(s: str) -> str { wc_encode_string(s) }
+
+// Pure HTTP layer: local boundary + route independent of MCP summary.
+pub fn wc_http_route_precheck(req: WcHttpRequest) -> Option<str> {
+    match wc_http_header(req.clone(), "host".clone()) {
+        .Some(h) => {
+            if !wc_http_host_allowed(h) {
+                return .Some(wc_http_response(403u16, "Forbidden".clone(), "application/json".clone(), "{\"error\":\"non-loopback Host\"}".clone()))
+            }
+        }
+        .None => ()
+    }
+    if wc_http_reject_origin(req.clone()) {
+        return .Some(wc_http_response(403u16, "Forbidden".clone(), "application/json".clone(), "{\"error\":\"browser Origin rejected\"}".clone()))
+    }
+    .None
+}
+
+fn wc_http_is_post_path(path: str) -> bool {
+    path == "/mcp" || path == "/" || path == "/messages"
+}
+
+fn wc_http_wants_sse(req: WcHttpRequest) -> bool {
+    match wc_http_header(req, "accept".clone()) {
+        .Some(a) => {
+            let lower = wc_http_lower(a)
+            lower.contains("text/event-stream")
+        }
+        .None => false
+    }
+}
+
+// Dispatch a complete HTTP request against the read-only MCP summary.
+pub fn wc_mcp_http_handle(summary: Summary, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = match wc_http_parse_request(raw) {
+        .Ok(r) => r
+        .Err(e) => return wc_http_response(400u16, "Bad Request".clone(), "application/json".clone(), "{\"error\":${wc_encode_string(e)}}".clone())
+    }
+    match wc_http_route_precheck(req.clone()) {
+        .Some(resp) => return resp
+        .None => ()
+    }
+    if req.method == "post" {
+        if !wc_http_is_post_path(req.path.clone()) {
+            return wc_http_response(404u16, "Not Found".clone(), "application/json".clone(), "{\"error\":\"not found\"}".clone())
+        }
+        let line = req.body.trim().clone()
+        return match mcp_handle_line(summary, line) {
+            .Some(resp) => wc_http_response(200u16, "OK".clone(), "application/json".clone(), resp)
+            .None => wc_http_response(202u16, "Accepted".clone(), "application/json".clone(), "".clone())
+        }
+    } else if req.method == "get" {
+        if req.path == "/health" {
+            return wc_http_response(200u16, "OK".clone(), "application/json".clone(), "{\"status\":\"ok\",\"readOnly\":true,\"transport\":\"http\",\"bound\":\"${WC_HTTP_BIND_HOST}\"}".clone())
+        }
+        if wc_http_is_post_path(req.path.clone()) {
+            if wc_http_wants_sse(req) {
+                return wc_http_response(200u16, "OK".clone(), "text/event-stream".clone(), ": repo-memory mcp ready\n\n".clone())
+            }
+            return wc_http_response(405u16, "Method Not Allowed".clone(), "application/json".clone(), "{\"error\":\"use POST /mcp (or GET with Accept: text/event-stream)\"}".clone())
+        }
+        return wc_http_response(404u16, "Not Found".clone(), "application/json".clone(), "{\"error\":\"not found\"}".clone())
+    }
+    wc_http_response(405u16, "Method Not Allowed".clone(), "application/json".clone(), "{\"error\":\"method not allowed\"}".clone())
+}
+
+fn wc_http_read_request(client: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let cur = buf.to_str() ?? ""
+        match wc_http_expected_total(cur.clone()) {
+            .Some(total) => {
+                if buf.len() >= total { return cur }
+            }
+            .None => ()
+        }
+        let n = std.sys.Net.recv_upto(client, mut buf, 65_536u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+fn wc_http_answer(move client: std.os.Fd, summary: Summary) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move client)
+    let raw = wc_http_read_request(client)
+    let resp = wc_mcp_http_handle(summary, raw)
+    let _ = std.sys.Net.send(client, std.bytes.of_str(resp).view_of()) catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+// Serve until max_requests accepted connections (0 = unlimited). Binds
+// 127.0.0.1 only and prints one readiness line with the actual port.
+pub fn wc_mcp_http_serve(repo: str, port: u16, max_requests: u64) -> u8 needs { std.sys.Host } {
+    let summary = try { build_summary(repo.clone())? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Repository path does not exist or not directory: ${repo}")
+            return 1u8
+        },
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let listener_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 64 })?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let listener = match listener_opt {
+        .Some(l) => l
+        .None => {
+            std.sys.Stdio.eprintln("mcp-http: failed to bind ${WC_HTTP_BIND_HOST}:${port}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+    let ready = "mcp-http listening on ${WC_HTTP_BIND_HOST}:${bound}\n"
+    let ok_ready = try { std.sys.Stdio.write_out(std.bytes.of_str(ready).view_of())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok_ready { return 1u8 }
+    let handled: u64 = 0u64
+    loop {
+        if max_requests > 0u64 && handled >= max_requests { break }
+        let cfd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match cfd_opt {
+            .Some(cfd) => {
+                wc_http_answer(move cfd, summary.clone())
+                handled += 1u64
+            }
+            .None => break
+        }
+    }
+    0u8
+}

@@ -1,0 +1,1344 @@
+namespace switchboard
+// YAML parser + serde_yaml-style serializer for the Continue, Aider and Goose
+// config files (block scalars, flow maps/sequences, quoted strings, anchors,
+// tags, numbers, comments).
+
+pub enum WdYVal {
+    Null,
+    Bool(bool),
+    Num(str),
+    Str(str),
+    Arr(Vec<WdYVal>),
+    Obj(Vec<WdYMember>),
+}
+
+pub struct WdYMember {
+    pub key: str,
+    pub key_plain: bool,
+    pub val: WdYVal,
+}
+
+pub struct WdYLine {
+    pub indent: u64,
+    pub text: str,
+    pub raw: str,
+    pub blank: bool,
+}
+
+pub struct WdYAnchor {
+    pub name: str,
+    pub val: WdYVal,
+}
+
+pub struct WdYParser {
+    pub lines: Vec<WdYLine>,
+    pub i: u64,
+    pub anchors: Vec<WdYAnchor>,
+}
+
+pub fn wd_y_yclone(v: WdYVal) -> WdYVal {
+    match v {
+        .Null => WdYVal.Null,
+        .Bool(b) => WdYVal.Bool(b),
+        .Num(n) => WdYVal.Num(n.clone()),
+        .Str(s) => WdYVal.Str(s.clone()),
+        .Arr(xs) => {
+            let out: Vec<WdYVal> = Vec.new<WdYVal>()
+            loop (i: u64 = 0) {
+                if i >= xs.len() { break }
+                out.push(move wd_y_yclone(xs[i].clone()))
+                continue(i + 1)
+            }
+            WdYVal.Arr(out)
+        }
+        .Obj(ms) => {
+            let out: Vec<WdYMember> = Vec.new<WdYMember>()
+            loop (i: u64 = 0) {
+                if i >= ms.len() { break }
+                out.push(move WdYMember { key: ms[i].key.clone(), key_plain: ms[i].key_plain, val: wd_y_yclone(ms[i].val.clone()) })
+                continue(i + 1)
+            }
+            WdYVal.Obj(out)
+        }
+    }
+}
+
+fn wd_y_leading_spaces(line: str) -> u64 {
+    let n = line.len()
+    let c: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if line.byte(i) != 32u8 { break }
+        c += 1
+        continue(i + 1)
+    }
+    c
+}
+
+fn wd_y_strip_comment(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    let sq: bool = false
+    let dq: bool = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 39u8 && !dq { sq = !sq }
+        if b == 34u8 && !sq { dq = !dq }
+        if b == 35u8 && !sq && !dq && (i == 0u64 || s.byte(i - 1u64) == 32u8 || s.byte(i - 1u64) == 9u8) {
+            break
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+fn wd_y_y_parse_lines(text: str) -> Vec<WdYLine> {
+    let out: Vec<WdYLine> = Vec.new<WdYLine>()
+    let raw_all = text.split("\n")
+    let raw_lines = if text.len() > 0u64 && text.byte(text.len() - 1u64) == 10u8 && raw_all.len() > 0u64 {
+        raw_all.slice(0u64, raw_all.len() - 1u64)
+    } else { raw_all }
+    loop (i: u64 = 0) {
+        if i >= raw_lines.len() { break }
+        let raw0 = raw_lines[i].replace("\r", "")
+        let t0 = raw0.trim()
+        if t0 == "---" || t0 == "..." {
+            out.push(move WdYLine { indent: 0u64, text: "".clone(), raw: raw0.clone(), blank: true })
+            continue(i + 1)
+        }
+        let ind = wd_y_leading_spaces(raw0.clone())
+        let stripped = wd_y_strip_comment(raw0[ind..raw0.len()].clone())
+        let trimmed = std.text.trim(stripped)
+        let is_blank = trimmed.len() == 0u64
+        out.push(move WdYLine { indent: ind, text: trimmed.clone(), raw: raw0.clone(), blank: is_blank })
+        continue(i + 1)
+    }
+    out
+}
+
+fn wd_y_yskip(mut p: WdYParser) {
+    let n = p.lines.len()
+    loop {
+        if p.i >= n { break }
+        if p.lines[p.i].blank { p.i += 1; continue }
+        break
+    }
+}
+
+// ---- scalar decoding ----
+
+fn wd_y_y_unquote_single(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    loop {
+        if i + 1u64 >= n { break }
+        let b = s.byte(i)
+        if b == 39u8 && i + 2u64 < n && s.byte(i + 1u64) == 39u8 {
+            out.push_byte(39u8)
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn wd_y_y_unquote_double(s: str) -> str {
+    let n = s.len()
+    if n < 2u64 { return s.clone() }
+    let inner = s[1u64..n - 1u64].clone()
+    let out = std.bytes.Bytes.new()
+    let m = inner.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= m { break }
+        let b = inner.byte(i)
+        if b == 92u8 && i + 1u64 < m {
+            let e = inner.byte(i + 1u64)
+            if e == 110u8 { out.push_byte(10u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 34u8 { out.push_byte(34u8) }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == 47u8 { out.push_byte(47u8) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
+            else if e == 48u8 { out.push_byte(0u8) }
+            else if e == 118u8 { out.push_byte(11u8) }
+            else if e == 78u8 { out.push_byte(0xC2u8); out.push_byte(0x85u8) }
+            else if e == 95u8 { out.push_byte(0xC2u8); out.push_byte(0xA0u8) }
+            else if e == 76u8 { out.push_byte(0xE2u8); out.push_byte(0x80u8); out.push_byte(0xA8u8) }
+            else if e == 80u8 { out.push_byte(0xE2u8); out.push_byte(0x80u8); out.push_byte(0xA9u8) }
+            else if e == 120u8 && i + 3u64 < m {
+                match wd_y_hex_digit(inner.byte(i + 2u64)) {
+                    .Some(h1) => match wd_y_hex_digit(inner.byte(i + 3u64)) {
+                        .Some(h2) => {
+                            out.push_byte((h1 * 16u64 + h2).to_u8())
+                            i += 4u64
+                            continue
+                        }
+                        .None => { out.push_byte(e) }
+                    }
+                    .None => { out.push_byte(e) }
+                }
+            }
+            else if e == 117u8 && i + 5u64 < m {
+                let cp: u64 = 0u64
+                let ok = true
+                loop (k: u64 = 0) {
+                    if k >= 4u64 { break }
+                    match wd_y_hex_digit(inner.byte(i + 2u64 + k)) {
+                        .Some(d) => { cp = cp * 16u64 + d }
+                        .None => { ok = false; break }
+                    }
+                    continue(k + 1)
+                }
+                if ok {
+                    wd_y_push_utf8(mut out, cp)
+                    i += 6u64
+                    continue
+                }
+                out.push_byte(e)
+            }
+            else { out.push_byte(e) }
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn wd_y_y_unquote(s: str) -> str {
+    let n = s.len()
+    if n >= 2u64 {
+        let f = s.byte(0)
+        let l = s.byte(n - 1u64)
+        if f == 39u8 && l == 39u8 { return wd_y_y_unquote_single(s) }
+        if f == 34u8 && l == 34u8 { return wd_y_y_unquote_double(s) }
+    }
+    s.clone()
+}
+
+fn wd_y_y_is_int_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        continue(i + 1)
+    }
+    true
+}
+
+fn wd_y_y_parse_int_raw(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let neg = s.byte(0) == 45u8
+    let pos = s.byte(0) == 43u8
+    let start: u64 = if neg || pos { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let body = s[start..n].clone()
+    // hex / octal / binary
+    if body.len() > 2u64 && body.byte(0) == 48u8 {
+        let b1 = body.byte(1u64)
+        let base: u64 = if b1 == 120u8 || b1 == 88u8 { 16u64 }
+            else if b1 == 111u8 || b1 == 79u8 { 8u64 }
+            else if b1 == 98u8 || b1 == 66u8 { 2u64 }
+            else { 0u64 }
+        if base != 0u64 {
+            let val: u64 = 0u64
+            loop (i: u64 = 2u64) {
+                if i >= body.len() { break }
+                let c = body.byte(i)
+                let d: u64 = if c >= 48u8 && c <= 57u8 { c.to_u64() - 48u64 }
+                    else if c >= 65u8 && c <= 70u8 { c.to_u64() - 55u64 }
+                    else if c >= 97u8 && c <= 102u8 { c.to_u64() - 87u64 }
+                    else { return .None }
+                if d >= base { return .None }
+                val = val * base + d
+                continue(i + 1)
+            }
+            let signed: i64 = if neg { -(val.to_i64()) } else { val.to_i64() }
+            return .Some(std.text.show(signed))
+        }
+    }
+    if !wd_y_y_is_int_digits(body.clone()) { return .None }
+    // leading zeros are not YAML 1.2 ints (except "0")
+    if body.len() > 1u64 && body.byte(0) == 48u8 { return .None }
+    let txt = if neg { "-${body}" } else { body }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(txt.clone())?) } catch { e => .None }
+    match parsed {
+        .Some(v) => .Some(std.text.show(v)),
+        .None => .None,
+    }
+}
+
+fn wd_y_y_parse_float_text(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let lower = wd_ascii_lower(s)
+    if lower == ".inf" { return .Some(".inf".clone()) }
+    if lower == "-.inf" { return .Some("-.inf".clone()) }
+    if lower == "+.inf" { return .Some(".inf".clone()) }
+    if lower == ".nan" { return .Some(".nan".clone()) }
+    // must contain '.' or exponent
+    let has_dot = wd_contains(s.clone(), ".")
+    let has_exp = wd_contains(lower.clone(), "e")
+    if !has_dot && !has_exp { return .None }
+    // normalize leading/trailing dot
+    let body = s.clone()
+    if body.byte(0) == 46u8 { body = "0${body}" }
+    if body.len() > 0u64 && body.byte(body.len() - 1u64) == 46u8 { body = "${body}0" }
+    // handle exponent after trailing dot like 1.e5
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(body)?) } catch { e => .None }
+    match parsed {
+        .Some(v) => {
+            let finite = v == v && v < 1e308 && v > -1e308
+            if !finite { return .None }
+            .Some(wd_y_fmt_f64_mode(v, false))
+        }
+        .None => .None,
+    }
+}
+
+fn wd_y_y_is_quoted(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 { return false }
+    let f = s.byte(0)
+    let l = s.byte(n - 1u64)
+    (f == 39u8 && l == 39u8) || (f == 34u8 && l == 34u8)
+}
+
+fn wd_y_y_split_flow(inner: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = inner.len()
+    let cur = std.bytes.Bytes.new()
+    let sq: bool = false
+    let dq: bool = false
+    let depth: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = inner.byte(i)
+        if b == 39u8 && !dq { sq = !sq }
+        if b == 34u8 && !sq { dq = !dq }
+        if !sq && !dq {
+            if b == 91u8 || b == 123u8 { depth += 1u64 }
+            if b == 93u8 || b == 125u8 { if depth > 0u64 { depth -= 1u64 } }
+            if b == 44u8 && depth == 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+                continue(i + 1)
+            }
+        }
+        cur.push_byte(b)
+        continue(i + 1)
+    }
+    let tail = cur.to_str() ?? ""
+    if tail.trim().len() > 0u64 { out.push(tail) }
+    out
+}
+
+fn wd_y_y_find_colon_q(s: str) -> u64 {
+    let n = s.len()
+    let sq: bool = false
+    let dq: bool = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 39u8 && !dq { sq = !sq }
+        if b == 34u8 && !sq { dq = !dq }
+        if b == 58u8 && !sq && !dq {
+            if i + 1u64 >= n { return i }
+            let nx = s.byte(i + 1u64)
+            if nx == 32u8 || nx == 9u8 { return i }
+        }
+        continue(i + 1)
+    }
+    std.u64.MAX
+}
+
+fn wd_y_y_scalar(raw0: str, anchors: Vec<WdYAnchor>) -> WdYVal {
+    let s = raw0.trim()
+    let n = s.len()
+    if n == 0u64 { return WdYVal.Null }
+    let f = s.byte(0)
+    if f == 42u8 {
+        // alias *name
+        let name = s[1u64..n].clone()
+        loop (i: u64 = 0) {
+            if i >= anchors.len() { break }
+            if anchors[i].name == name { return wd_y_yclone(anchors[i].val.clone()) }
+            continue(i + 1)
+        }
+        return WdYVal.Null
+    }
+    if f == 39u8 || f == 34u8 {
+        if wd_y_y_is_quoted(s.clone()) { return WdYVal.Str(wd_y_y_unquote(s)) }
+        return WdYVal.Str(s.clone())
+    }
+    if f == 91u8 && s.byte(n - 1u64) == 93u8 {
+        let inner = std.text.trim(s[1u64..n - 1u64].clone())
+        let items: Vec<WdYVal> = Vec.new<WdYVal>()
+        if inner.len() == 0u64 { return WdYVal.Arr(items) }
+        let parts = wd_y_y_split_flow(inner)
+        loop (i: u64 = 0) {
+            if i >= parts.len() { break }
+            items.push(move wd_y_y_scalar(parts[i].clone(), anchors.clone()))
+            continue(i + 1)
+        }
+        return WdYVal.Arr(items)
+    }
+    if f == 123u8 && s.byte(n - 1u64) == 125u8 {
+        let inner = std.text.trim(s[1u64..n - 1u64].clone())
+        let members: Vec<WdYMember> = Vec.new<WdYMember>()
+        if inner.len() == 0u64 { return WdYVal.Obj(members) }
+        let parts = wd_y_y_split_flow(inner)
+        loop (i: u64 = 0) {
+            if i >= parts.len() { break }
+            let part = parts[i]
+            let ci = wd_y_y_find_colon_q(part.clone())
+            if ci != std.u64.MAX {
+                let k = wd_y_y_unquote(std.text.trim(part[0..ci].clone()))
+                let v = wd_y_y_scalar(std.text.trim(part[ci + 1u64..part.len()].clone()), anchors.clone())
+                members.push(move WdYMember { key: k, key_plain: false, val: v })
+            }
+            continue(i + 1)
+        }
+        return WdYVal.Obj(members)
+    }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" { return WdYVal.Null }
+    if s == "true" || s == "True" || s == "TRUE" { return WdYVal.Bool(true) }
+    if s == "false" || s == "False" || s == "FALSE" { return WdYVal.Bool(false) }
+    match wd_y_y_parse_int_raw(s.clone()) {
+        .Some(c) => return WdYVal.Num(c),
+        .None => {}
+    }
+    match wd_y_y_parse_float_text(s.clone()) {
+        .Some(c) => return WdYVal.Num(c),
+        .None => {}
+    }
+    WdYVal.Str(s.clone())
+}
+
+fn wd_y_y_strip_anchor(rest: str) -> (Option<str>, str) {
+    let s = rest.trim()
+    if s.len() == 0u64 || s.byte(0) != 38u8 { return (.None, s.clone()) }
+    let n = s.len()
+    let e: u64 = loop (i: u64 = 1u64) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 { break i }
+        continue(i + 1)
+    }
+    let name = s[1u64..e].clone()
+    let tail = std.text.trim(s[e..n].clone())
+    (.Some(name), tail)
+}
+
+fn wd_y_y_strip_tag(rest: str) -> (Option<str>, str) {
+    let s = rest.trim()
+    if s.len() == 0u64 || s.byte(0) != 33u8 { return (.None, s.clone()) }
+    let n = s.len()
+    let e: u64 = loop (i: u64 = 1u64) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 { break i }
+        continue(i + 1)
+    }
+    let tag = s[1u64..e].clone()
+    let tail = std.text.trim(s[e..n].clone())
+    (.Some(tag), tail)
+}
+
+fn wd_y_y_is_block_header(rest: str) -> bool {
+    let s = rest.trim()
+    let n = s.len()
+    if n == 0u64 { return false }
+    let f = s.byte(0)
+    if f != 124u8 && f != 62u8 { return false } // | or >
+    loop (i: u64 = 1u64) {
+        if i >= n { break true }
+        let b = s.byte(i)
+        if b == 43u8 || b == 45u8 { continue(i + 1) }
+        if b >= 49u8 && b <= 57u8 { continue(i + 1) }
+        return false
+    }
+    true
+}
+
+fn wd_y_y_block_chomp(header: str) -> str {
+    let n = header.len()
+    loop (i: u64 = 1u64) {
+        if i >= n { break }
+        if header.byte(i) == 43u8 { return "keep".clone() }
+        if header.byte(i) == 45u8 { return "strip".clone() }
+        continue(i + 1)
+    }
+    "clip".clone()
+}
+
+fn wd_y_y_block_explicit_indent(header: str) -> u64 {
+    let n = header.len()
+    loop (i: u64 = 1u64) {
+        if i >= n { break }
+        let b = header.byte(i)
+        if b >= 49u8 && b <= 57u8 { return b.to_u64() - 48u64 }
+        continue(i + 1)
+    }
+    0u64
+}
+
+fn wd_y_y_parse_block_scalar(mut p: WdYParser, parent_indent: u64, header: str) -> WdYVal {
+    let folded = header.byte(0) == 62u8
+    let chomp = wd_y_y_block_chomp(header.clone())
+    let explicit = wd_y_y_block_explicit_indent(header.clone())
+    let total = p.lines.len()
+    // determine block indent from first non-blank line after key
+    let block_indent: u64 = if explicit > 0u64 { parent_indent + explicit } else { 0u64 }
+    if block_indent == 0u64 {
+        let j: u64 = p.i
+        loop {
+            if j >= total { break }
+            if p.lines[j].blank { j += 1u64; continue }
+            block_indent = p.lines[j].indent
+            break
+        }
+        if block_indent <= parent_indent { block_indent = parent_indent + 1u64 }
+    }
+    // collect lines while blank or indent >= block_indent
+    let body_lines: Vec<str> = Vec.new<str>()
+    loop {
+        if p.i >= total { break }
+        let ln = p.lines[p.i]
+        if ln.blank {
+            body_lines.push("".clone())
+            p.i += 1u64
+            continue
+        }
+        if ln.indent < block_indent { break }
+        let raw = ln.raw
+        if raw.len() >= block_indent {
+            body_lines.push(raw[block_indent..raw.len()].clone())
+        } else {
+            body_lines.push("".clone())
+        }
+        p.i += 1u64
+    }
+    // trim trailing blank lines for clip/strip chomping
+    let out = std.bytes.Bytes.new()
+    let blen = body_lines.len()
+    if folded {
+        let idx: u64 = 0u64
+        loop {
+            if idx >= blen { break }
+            let line = body_lines[idx]
+            if line.len() == 0u64 {
+                out.push_byte(10u8)
+                idx += 1u64
+                continue
+            }
+            out.push_str(line.clone())
+            if idx + 1u64 < blen {
+                if body_lines[idx + 1u64].len() == 0u64 {
+                    out.push_byte(10u8)
+                    idx += 2u64
+                    continue
+                } else {
+                    out.push_byte(32u8)
+                }
+            }
+            idx += 1u64
+        }
+        out.push_byte(10u8)
+    } else {
+        loop (k: u64 = 0) {
+            if k >= blen { break }
+            out.push_str(body_lines[k].clone())
+            out.push_byte(10u8)
+            continue(k + 1)
+        }
+    }
+    let txt = out.to_str() ?? ""
+    if chomp == "strip" {
+        return WdYVal.Str(wd_trim_end_nl(txt))
+    }
+    if chomp == "clip" {
+        let t = wd_trim_end_nl(txt.clone())
+        if t.len() == 0u64 { return WdYVal.Str("".clone()) }
+        return WdYVal.Str("${t}\n".clone())
+    }
+    WdYVal.Str(txt)
+}
+
+// ---- parser ----
+
+fn wd_y_y_child_or_null(mut p: WdYParser, indent: u64) -> WdYVal {
+    wd_y_yskip(mut p)
+    if p.i >= p.lines.len() { return WdYVal.Null }
+    let ln = p.lines[p.i]
+    if ln.indent > indent {
+        return wd_y_y_parse_block(mut p, ln.indent)
+    }
+    if ln.indent == indent && (wd_starts_at(ln.text.clone(), 0, "- ") || ln.text == "-") {
+        return wd_y_y_parse_seq(mut p, indent)
+    }
+    WdYVal.Null
+}
+
+fn wd_y_y_inline_value(rest0: str, mut p: WdYParser, indent: u64) -> WdYVal {
+    let rest = std.text.trim(rest0)
+    if wd_y_y_is_block_header(rest.clone()) {
+        return wd_y_y_parse_block_scalar(mut p, indent, rest.clone())
+    }
+    // tag
+    let (tag, rest1) = wd_y_y_strip_tag(rest.clone())
+    match tag.clone() {
+        .Some(t) => {
+            if t == "!str" || t == "!!str" || t == "tag:yaml.org,2002:str" {
+                let inner = rest1.clone()
+                if wd_y_y_is_quoted(inner.clone()) { return WdYVal.Str(wd_y_y_unquote(inner)) }
+                return WdYVal.Str(inner)
+            }
+            return wd_y_y_scalar(rest1, p.anchors.clone())
+        }
+        .None => {}
+    }
+    wd_y_y_scalar(rest, p.anchors.clone())
+}
+
+fn wd_y_y_after_key_value(rest: str, mut p: WdYParser, indent: u64) -> WdYVal {
+    let s = std.text.trim(rest)
+    if s.len() == 0u64 {
+        return wd_y_y_child_or_null(mut p, indent)
+    }
+    // anchor?
+    let (anchor, tail) = wd_y_y_strip_anchor(s.clone())
+    match anchor.clone() {
+        .Some(name) => {
+            let v = if tail.len() == 0u64 {
+                wd_y_y_child_or_null(mut p, indent)
+            } else {
+                wd_y_y_inline_value(tail.clone(), mut p, indent)
+            }
+            p.anchors.push(move WdYAnchor { name: name.clone(), val: wd_y_yclone(v.clone()) })
+            return v
+        }
+        .None => {}
+    }
+    // plain scalar continuation lines (folded with spaces)
+    let f = s.byte(0)
+    let simple = f != 34u8 && f != 39u8 && f != 91u8 && f != 123u8 && f != 33u8 && f != 124u8 && f != 62u8
+    if simple {
+        let combined = s.clone()
+        loop {
+            if p.i >= p.lines.len() { break }
+            if p.lines[p.i].blank { break }
+            if p.lines[p.i].indent <= indent { break }
+            let t = p.lines[p.i].text
+            if wd_starts_at(t.clone(), 0, "- ") || t == "-" { break }
+            combined = "${combined} ${t}"
+            p.i += 1u64
+        }
+        return wd_y_y_scalar(combined, p.anchors.clone())
+    }
+    wd_y_y_inline_value(s, mut p, indent)
+}
+
+fn wd_y_y_parse_map(mut p: WdYParser, indent: u64) -> WdYVal {
+    let members: Vec<WdYMember> = Vec.new<WdYMember>()
+    loop {
+        wd_y_yskip(mut p)
+        if p.i >= p.lines.len() { break }
+        let ln = p.lines[p.i]
+        if ln.indent != indent { break }
+        let txt = ln.text
+        if wd_starts_at(txt.clone(), 0, "- ") || txt == "-" { break }
+        let ci = wd_y_y_find_colon_q(txt.clone())
+        if ci == std.u64.MAX {
+            p.i += 1u64
+            continue
+        }
+        let key_raw = std.text.trim(txt[0..ci].clone())
+        let key = wd_y_y_unquote(key_raw.clone())
+        let key_plain = !wd_y_y_is_quoted(key_raw.clone()) && wd_y_y_is_special_resolved(key.clone())
+        let rest = std.text.trim(txt[ci + 1u64..txt.len()].clone())
+        p.i += 1u64
+        let val = wd_y_y_after_key_value(rest, mut p, indent)
+        members.push(move WdYMember { key: key, key_plain: key_plain, val: val })
+    }
+    WdYVal.Obj(members)
+}
+
+fn wd_y_y_parse_seq(mut p: WdYParser, indent: u64) -> WdYVal {
+    let items: Vec<WdYVal> = Vec.new<WdYVal>()
+    loop {
+        wd_y_yskip(mut p)
+        if p.i >= p.lines.len() { break }
+        let ln = p.lines[p.i]
+        if ln.indent != indent { break }
+        let txt = ln.text
+        let is_dash = wd_starts_at(txt.clone(), 0, "- ") || txt == "-"
+        if !is_dash { break }
+        let rest = if txt == "-" { "".clone() } else { txt[2u64..txt.len()].clone() }
+        let rest_t = std.text.trim(rest.clone())
+        if rest_t.len() == 0u64 {
+            p.i += 1u64
+            items.push(move wd_y_y_child_or_null(mut p, indent))
+            continue
+        }
+        // anchor on sequence item
+        let (anchor, tail) = wd_y_y_strip_anchor(rest_t.clone())
+        match anchor.clone() {
+            .Some(name) => {
+                let v = if tail.len() == 0u64 {
+                    p.i += 1u64
+                    wd_y_y_child_or_null(mut p, indent)
+                } else if wd_y_y_find_colon_q(tail.clone()) != std.u64.MAX {
+                    p.lines[p.i].indent = indent + 2u64
+                    p.lines[p.i].text = tail.clone()
+                    wd_y_y_parse_map(mut p, indent + 2u64)
+                } else {
+                    p.i += 1u64
+                    wd_y_y_inline_value(tail.clone(), mut p, indent)
+                }
+                p.anchors.push(move WdYAnchor { name: name.clone(), val: wd_y_yclone(v.clone()) })
+                items.push(move v)
+                continue
+            }
+            .None => {}
+        }
+        if wd_y_y_find_colon_q(rest_t.clone()) != std.u64.MAX {
+            p.lines[p.i].indent = indent + 2u64
+            p.lines[p.i].text = rest_t.clone()
+            items.push(move wd_y_y_parse_map(mut p, indent + 2u64))
+            continue
+        }
+        // scalar/tagged/block item
+        let v = if wd_y_y_is_block_header(rest_t.clone()) {
+            p.i += 1u64
+            wd_y_y_parse_block_scalar(mut p, indent, rest_t.clone())
+        } else {
+            p.i += 1u64
+            wd_y_y_inline_value(rest_t.clone(), mut p, indent)
+        }
+        items.push(move v)
+    }
+    WdYVal.Arr(items)
+}
+
+fn wd_y_y_parse_block(mut p: WdYParser, indent: u64) -> WdYVal {
+    wd_y_yskip(mut p)
+    if p.i >= p.lines.len() { return WdYVal.Null }
+    let ln = p.lines[p.i]
+    if wd_starts_at(ln.text.clone(), 0, "- ") || ln.text == "-" {
+        return wd_y_y_parse_seq(mut p, ln.indent)
+    }
+    wd_y_y_parse_map(mut p, indent)
+}
+
+pub fn wd_y_yaml_parse(text: str) -> Option<WdYVal> {
+    let lines = wd_y_y_parse_lines(text.clone())
+    let p = WdYParser { lines: lines, i: 0u64, anchors: Vec.new<WdYAnchor>() }
+    wd_y_yskip(mut p)
+    if p.i >= p.lines.len() { return .Some(WdYVal.Obj(Vec.new<WdYMember>())) }
+    let first_indent = p.lines[p.i].indent
+    let v = wd_y_y_parse_block(mut p, first_indent)
+    .Some(v)
+}
+
+// ---- accessors ----
+
+pub fn wd_y_ym_get(ms: Vec<WdYMember>, key: str) -> Option<WdYVal> {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key { return .Some(wd_y_yclone(ms[i].val.clone())) }
+        i += 1
+    }
+    .None
+}
+
+pub fn wd_y_ym_contains(ms: Vec<WdYMember>, key: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wd_y_ym_remove(mut ms: Vec<WdYMember>, key: str) -> bool {
+    let found: u64 = loop (k: u64 = 0) {
+        if k >= ms.len() { break std.u64.MAX }
+        if ms[k].key == key { break k }
+        continue(k + 1)
+    }
+    if found == std.u64.MAX { return false }
+    let i: u64 = found
+    loop {
+        if i + 1u64 >= ms.len() { break }
+        ms[i].key = ms[i + 1u64].key.clone()
+        ms[i].val = wd_y_yclone(ms[i + 1u64].val.clone())
+        i += 1
+    }
+    let _ = ms.pop() catch { std.NotFound { .. } => WdYMember { key: "".clone(), key_plain: false, val: WdYVal.Null } }
+    true
+}
+
+pub fn wd_y_ym_set(mut ms: Vec<WdYMember>, key: str, move val: WdYVal) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key {
+            ms[i].val = val
+            return true
+        }
+        i += 1
+    }
+    ms.push(move WdYMember { key: key.clone(), key_plain: false, val: val })
+    false
+}
+
+pub fn wd_y_ym_insert(mut ms: Vec<WdYMember>, key: str, move val: WdYVal) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= ms.len() { break }
+        if ms[i].key == key {
+            ms[i].val = val
+            return true
+        }
+        i += 1
+    }
+    ms.push(move WdYMember { key: key.clone(), key_plain: false, val: val })
+    false
+}
+
+pub fn wd_y_yobj_members(move v: WdYVal) -> Vec<WdYMember> {
+    match v {
+        .Obj(ms) => ms,
+        _ => Vec.new<WdYMember>(),
+    }
+}
+
+pub fn wd_y_yarr_items(move v: WdYVal) -> Vec<WdYVal> {
+    match v {
+        .Arr(xs) => xs,
+        _ => Vec.new<WdYVal>(),
+    }
+}
+
+// ---- serializer (serde_yaml emitter parity) ----
+
+fn wd_y_y_num_text(v: WdYVal) -> str {
+    match v {
+        .Num(n) => n.clone(),
+        _ => "0".clone(),
+    }
+}
+
+fn wd_y_y_str_bytes_need_double(s: str) -> bool {
+    let n = s.len()
+    let hit = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { hit = true; break }
+        if b == 194u8 && i + 1u64 < n && s.byte(i + 1u64) == 133u8 { hit = true; break }
+        if b == 226u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            if b1 == 128u8 && (b2 == 168u8 || b2 == 169u8) { hit = true; break }
+        }
+        continue(i + 1)
+    }
+    hit
+}
+
+fn wd_y_y_is_special_resolved(s: str) -> bool {
+    if s == "true" || s == "True" || s == "TRUE" { return true }
+    if s == "false" || s == "False" || s == "FALSE" { return true }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" { return true }
+    let lower = wd_ascii_lower(s.clone())
+    if lower == ".inf" || lower == "-.inf" || lower == "+.inf" || lower == ".nan" { return true }
+    if wd_y_y_looks_numeric(s) { return true }
+    false
+}
+
+fn wd_y_y_looks_numeric(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let mut_i: u64 = 0u64
+    let f = s.byte(0)
+    if f == 43u8 || f == 45u8 { mut_i = 1u64 }
+    if mut_i >= n { return false }
+    let rest = s[mut_i..n].clone()
+    if rest.len() > 2u64 && rest.byte(0) == 48u8 {
+        let b1 = rest.byte(1u64)
+        if b1 == 120u8 || b1 == 88u8 || b1 == 111u8 || b1 == 79u8 || b1 == 98u8 || b1 == 66u8 {
+            return true
+        }
+    }
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    let exps: u64 = 0u64
+    loop (i: u64 = 0) {
+        if i >= rest.len() { break }
+        let b = rest.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits += 1u64 }
+        else if b == 46u8 { dots += 1u64 }
+        else if b == 101u8 || b == 69u8 {
+            if exps > 0u64 { return false }
+            exps += 1u64
+            if i + 1u64 < rest.len() {
+                let nx = rest.byte(i + 1u64)
+                if nx == 43u8 || nx == 45u8 {
+                    i += 1u64
+                    if i + 1u64 >= rest.len() { return false }
+                    if !(rest.byte(i + 1u64) >= 48u8 && rest.byte(i + 1u64) <= 57u8) { return false }
+                } else if !(nx >= 48u8 && nx <= 57u8) { return false }
+            } else { return false }
+        }
+        else { return false }
+        continue(i + 1)
+    }
+    dots <= 1u64 && digits > 0u64
+}
+
+fn wd_y_y_plain_ok(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let f = s.byte(0)
+    if f == 32u8 || f == 9u8 { return false }
+    if s.byte(n - 1u64) == 32u8 || s.byte(n - 1u64) == 9u8 { return false }
+    // indicator starts
+    if f == 35u8 || f == 38u8 || f == 42u8 || f == 33u8 || f == 124u8 || f == 62u8 || f == 39u8 || f == 34u8 || f == 91u8 || f == 93u8 || f == 123u8 || f == 125u8 || f == 64u8 || f == 96u8 || f == 37u8 || f == 44u8 { return false }
+    if f == 45u8 || f == 63u8 || f == 58u8 {
+        if n == 1u64 { return true }
+        let nx = s.byte(1u64)
+        if nx == 32u8 || nx == 9u8 { return false }
+    }
+    if wd_y_y_str_bytes_need_double(s.clone()) { return false }
+    if wd_contains(s.clone(), "\n") || wd_contains(s.clone(), "\r") { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 58u8 && i + 1u64 < n && (s.byte(i + 1u64) == 32u8 || s.byte(i + 1u64) == 9u8) { return false }
+        if b == 58u8 && i + 1u64 == n { return false }
+        if b == 35u8 && i > 0u64 && s.byte(i - 1u64) == 32u8 { return false }
+        continue(i + 1)
+    }
+    if wd_y_y_is_special_resolved(s.clone()) { return false }
+    true
+}
+
+fn wd_y_y_double_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    out.push_byte(34u8)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 0u8 { out.push_str("\\0") }
+        else if b < 32u8 || b == 127u8 {
+            out.push_str("\\x")
+            let hi = wd_y_hex_upper(b >> 4u8)
+            let lo = wd_y_hex_upper(b & 15u8)
+            out.push_byte(hi)
+            out.push_byte(lo)
+        }
+        else if b == 194u8 && i + 1u64 < n && s.byte(i + 1u64) == 133u8 {
+            out.push_str("\\N")
+            i += 1u64
+        }
+        else if b == 226u8 && i + 2u64 < n && s.byte(i + 1u64) == 128u8 && (s.byte(i + 2u64) == 168u8 || s.byte(i + 2u64) == 169u8) {
+            out.push_str("\\L")
+            i += 2u64
+        }
+        else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    out.push_byte(34u8)
+    out.to_str() ?? ""
+}
+
+fn wd_y_hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+fn wd_y_y_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39u8)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 39u8 { out.push_str("''") } else { out.push_byte(b) }
+        continue(i + 1)
+    }
+    out.push_byte(39u8)
+    out.to_str() ?? ""
+}
+
+fn wd_y_y_quote_scalar(s: str) -> str {
+    if wd_y_y_plain_ok(s.clone()) { return s.clone() }
+    if wd_y_y_str_bytes_need_double(s.clone()) { return wd_y_y_double_quote(s) }
+    wd_y_y_single_quote(s)
+}
+
+fn wd_y_y_key_str(k: str, plain: bool) -> str {
+    if plain { return k.clone() }
+    wd_y_y_quote_scalar(k)
+}
+
+fn wd_y_y_scalar_str(v: WdYVal) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool(b) => { if b { "true".clone() } else { "false".clone() } },
+        .Num(n) => wd_dup_str(n),
+        .Str(s) => wd_y_y_quote_scalar(s),
+        .Obj(_) => "{}".clone(),
+        .Arr(_) => "[]".clone(),
+    }
+}
+
+fn wd_y_y_indent(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(32u8)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+fn wd_y_y_is_container(v: WdYVal) -> bool {
+    match v {
+        .Obj(ms) => ms.len() > 0u64,
+        .Arr(xs) => xs.len() > 0u64,
+        _ => false,
+    }
+}
+
+fn wd_y_y_empty_container(v: WdYVal) -> bool {
+    match v {
+        .Obj(ms) => ms.len() == 0u64,
+        .Arr(xs) => xs.len() == 0u64,
+        _ => false,
+    }
+}
+
+fn wd_y_y_multiline_str(v: WdYVal) -> Option<str> {
+    let ss = match v.clone() {
+        .Str(s) => s.clone(),
+        _ => return .None,
+    }
+    if wd_contains(ss.clone(), "\n") { return .Some(ss) }
+    .None
+}
+
+// Emit block scalar lines (without header line); returns lines in `out`.
+fn wd_y_y_block_lines(s: str, indent: u64, mut out: Vec<str>) {
+    let pad = wd_y_y_indent(indent)
+    // content lines: split after trailing newline handling
+    let lines = s.split("\n")
+    let n = lines.len()
+    // trailing empties represent final newline(s)
+    let mut_end = n
+    // count trailing empty elements
+    let trail: u64 = loop {
+        if mut_end == 0u64 { break 0u64 }
+        if lines[mut_end - 1u64].len() == 0u64 { mut_end -= 1u64; continue }
+        break n - mut_end
+    }
+    let _ = trail
+    loop (i: u64 = 0) {
+        if i >= mut_end { break }
+        let l = lines[i]
+        if l.len() == 0u64 {
+            out.push("".clone())
+        } else {
+            out.push("${pad}${l}".clone())
+        }
+        continue(i + 1)
+    }
+    // trailing newlines: for keep (|+) emit trailing blank lines count = trail - ... handled by caller via header
+    if trail >= 1u64 {
+        let extra = trail - 1u64
+        loop (i: u64 = 0) {
+            if i >= extra { break }
+            out.push("".clone())
+            continue(i + 1)
+        }
+    }
+}
+
+fn wd_y_y_block_header(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "|-".clone() }
+    let trail: u64 = loop (k: u64 = 0) {
+        if k >= n { break n }
+        if s.byte(n - 1u64 - k) == 10u8 { continue(k + 1) }
+        break k
+    }
+    if trail == 0u64 { "|-".clone() }
+    else if trail == 1u64 { "|".clone() }
+    else { "|+".clone() }
+}
+
+fn wd_y_y_map_lines(ms: Vec<WdYMember>, indent: u64, mut out: Vec<str>) {
+    let pad = wd_y_y_indent(indent)
+    loop (i: u64 = 0) {
+        if i >= ms.len() { break }
+        let k = wd_y_y_key_str(ms[i].key.clone(), ms[i].key_plain)
+        let v = wd_y_yclone(ms[i].val.clone())
+        match wd_y_y_multiline_str(v.clone()) {
+            .Some(text) => {
+                let hdr = wd_y_y_block_header(text.clone())
+                out.push("${pad}${k}: ${hdr}".clone())
+                wd_y_y_block_lines(text.clone(), indent + 2u64, mut out)
+                continue(i + 1)
+            }
+            .None => {}
+        }
+        if wd_y_y_is_container(v.clone()) {
+            out.push("${pad}${k}:".clone())
+            match v {
+                .Obj(ch) => wd_y_y_map_lines(ch, indent + 2u64, mut out),
+                .Arr(xs) => wd_y_y_seq_lines(xs, indent, mut out),
+                other => {}
+            }
+        } else if wd_y_y_empty_container(v) {
+            let ev = match v {
+                .Obj(_) => "{}",
+                _ => "[]",
+            }
+            out.push("${pad}${k}: ${ev}".clone())
+        } else {
+            out.push("${pad}${k}: ${wd_y_y_scalar_str(v)}".clone())
+        }
+        continue(i + 1)
+    }
+}
+
+fn wd_y_y_seq_lines(xs: Vec<WdYVal>, indent: u64, mut out: Vec<str>) {
+    let pad = wd_y_y_indent(indent)
+    loop (i: u64 = 0) {
+        if i >= xs.len() { break }
+        let v = wd_y_yclone(xs[i].clone())
+        match wd_y_y_multiline_str(v.clone()) {
+            .Some(text) => {
+                let hdr = wd_y_y_block_header(text.clone())
+                out.push("${pad}- ${hdr}".clone())
+                wd_y_y_block_lines(text.clone(), indent + 2u64, mut out)
+                continue(i + 1)
+            }
+            .None => {}
+        }
+        if wd_y_y_is_container(v.clone()) {
+            match v {
+                .Obj(ms) => {
+                    let sub: Vec<str> = Vec.new<str>()
+                    wd_y_y_map_lines(ms, indent + 2u64, mut sub)
+                    if sub.len() > 0u64 {
+                        let first = sub[0]
+                        let cut = indent + 2u64
+                        let stripped = if first.len() >= cut { first[cut..first.len()].clone() } else { first.clone() }
+                        out.push("${pad}- ${stripped}".clone())
+                        loop (j: u64 = 1u64) {
+                            if j >= sub.len() { break }
+                            out.push(sub[j].clone())
+                            continue(j + 1)
+                        }
+                    }
+                }
+                .Arr(inner) => {
+                    let sub: Vec<str> = Vec.new<str>()
+                    wd_y_y_seq_lines(inner, indent + 2u64, mut sub)
+                    if sub.len() > 0u64 {
+                        let first = sub[0]
+                        let cut = indent + 2u64
+                        let stripped = if first.len() >= cut { first[cut..first.len()].clone() } else { first.clone() }
+                        out.push("${pad}- ${stripped}".clone())
+                        loop (j: u64 = 1u64) {
+                            if j >= sub.len() { break }
+                            out.push(sub[j].clone())
+                            continue(j + 1)
+                        }
+                    }
+                }
+                other => {}
+            }
+        } else if wd_y_y_empty_container(v) {
+            let ev = match v {
+                .Obj(_) => "{}",
+                _ => "[]",
+            }
+            out.push("${pad}- ${ev}".clone())
+        } else {
+            out.push("${pad}- ${wd_y_y_scalar_str(v)}".clone())
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn wd_y_yaml_serialize(v: WdYVal) -> str {
+    let lines: Vec<str> = Vec.new<str>()
+    match v {
+        .Obj(ms) => {
+            if ms.len() == 0u64 { return "{}\n" }
+            wd_y_y_map_lines(ms, 0u64, mut lines)
+        }
+        .Arr(xs) => {
+            if xs.len() == 0u64 { return "[]\n" }
+            wd_y_y_seq_lines(xs, 0u64, mut lines)
+        }
+        other => return "${wd_y_y_scalar_str(other)}\n",
+    }
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        out.push_str(lines[i].clone())
+        out.push_byte(10u8)
+        continue(i + 1)
+    }
+    out.to_str() ?? ""
+}
+
+
+// ---- helpers used by the YAML scanner (from wave-a JSON/YAML) ----
+
+fn wd_y_hex_digit(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b.to_u64() - 48u64) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b.to_u64() - 55u64) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b.to_u64() - 87u64) }
+    .None
+}
+
+fn wd_y_push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0u64 + (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0u64 + (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0u64 + (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u64 + (cp & 0x3F)).to_u8())
+    }
+}
+
+fn wd_y_fmt_f64_mode(v: f64, plus: bool) -> str {
+    let compact = "".clone()
+    std.text.push_f64_shortest_compact(mut compact, v)
+    let n = compact.len()
+    if n == 0u64 { return "0.0".clone() }
+    let neg = compact.byte(0) == 45u8
+    let body = if neg { compact[1u64..n].clone() } else { compact.clone() }
+    let m = body.len()
+    let epos: u64 = loop (i: u64 = 0) {
+        if i >= m { break std.u64.MAX }
+        let b = body.byte(i)
+        if b == 101u8 || b == 69u8 { break i }
+        continue(i + 1)
+    }
+    let mant = if epos == std.u64.MAX { body.clone() } else { body[0..epos].clone() }
+    let exp: i64 = 0i64
+    if epos != std.u64.MAX {
+        let etxt = body[epos + 1u64..m].clone()
+        let ev: Option<i64> = try { .Some(std.num.parse_i64(etxt)?) } catch { e => .None }
+        match ev {
+            .Some(x) => { exp = x }
+            .None => { exp = 0i64 }
+        }
+    }
+    let ml = mant.len()
+    let dotpos: u64 = loop (i: u64 = 0) {
+        if i >= ml { break std.u64.MAX }
+        if mant.byte(i) == 46u8 { break i }
+        continue(i + 1)
+    }
+    let int_len: u64 = if dotpos == std.u64.MAX { ml } else { dotpos }
+    let digits_b = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        if i >= ml { break }
+        let b = mant.byte(i)
+        if b != 46u8 { digits_b.push_byte(b) }
+        continue(i + 1)
+    }
+    let raw_digits = wd_bt(digits_b)
+    let dl = raw_digits.len()
+    let lz: u64 = loop (i: u64 = 0) {
+        if i >= dl { break dl }
+        if raw_digits.byte(i) == 48u8 { continue(i + 1) }
+        break i
+    }
+    let digits = if lz >= dl { "0".clone() } else { raw_digits[lz..dl].clone() }
+    let x: i64 = exp + int_len.to_i64() - 1i64 - lz.to_i64()
+    if lz >= dl { x = 0i64 }
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte(45u8) }
+    let dn = digits.len()
+    if x >= -5i64 && x <= 15i64 {
+        if x < 0i64 {
+            out.push_str("0.")
+            let zeros: u64 = (-x - 1i64).to_u64()
+            loop (i: u64 = 0) {
+                if i >= zeros { break }
+                out.push_byte(48u8)
+                continue(i + 1)
+            }
+            out.push_str(digits.clone())
+        } else {
+            let xi: u64 = x.to_u64()
+            if xi >= dn - 1u64 {
+                out.push_str(digits.clone())
+                let zeros: u64 = xi - (dn - 1u64)
+                loop (i: u64 = 0) {
+                    if i >= zeros { break }
+                    out.push_byte(48u8)
+                    continue(i + 1)
+                }
+                out.push_str(".0")
+            } else {
+                out.push_str(digits[0..xi + 1u64].clone())
+                out.push_byte(46u8)
+                out.push_str(digits[xi + 1u64..dn].clone())
+            }
+        }
+    } else {
+        out.push_str(digits[0..1u64].clone())
+        if dn > 1u64 {
+            out.push_byte(46u8)
+            out.push_str(digits[1u64..dn].clone())
+        }
+        out.push_byte(101u8)
+        if x >= 0i64 {
+            if plus { out.push_byte(43u8) }
+            out.push_str(std.text.show(x))
+        } else {
+            out.push_byte(45u8)
+            out.push_str(std.text.show(-x))
+        }
+    }
+    wd_bt(out)
+}

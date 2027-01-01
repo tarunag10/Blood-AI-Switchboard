@@ -1,0 +1,341 @@
+namespace switchboard
+// serde_json-compatible parse error detail for registry notes.
+// Rust's mcp_registry::read_json reports `serde_json::Error` Display strings
+// like "key must be a string at line 1 column 3"; wc_parse keeps only an
+// error flag for internal callers, so this scanner reproduces the detail.
+
+struct WcSE {
+    s: str,
+    i: u64,
+}
+
+fn wc_se_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn wc_se_skip_ws(mut p: WcSE) {
+    let n = p.s.len()
+    loop (k: u64 = p.i) {
+        if k >= n { p.i = k; break }
+        if wc_se_ws(p.s.byte(k)) { continue(k + 1) }
+        p.i = k
+        break
+    }
+}
+
+fn wc_se_msg(s: str, kind: str, consumed: u64) -> str {
+    let upto = if consumed > s.len() { s.len() } else { consumed }
+    let line: u64 = 1u64
+    let last_nl: i64 = -1i64
+    loop (i: u64 = 0) {
+        if i >= upto { break }
+        if s.byte(i) == 10u8 {
+            line += 1
+            last_nl = i.to_i64()
+        }
+        continue(i + 1)
+    }
+    let col: u64 = if last_nl < 0i64 { upto } else { upto - (last_nl.to_u64() + 1u64) }
+    "${kind} at line ${line} column ${col}"
+}
+
+fn wc_se_eof(s: str, kind: str) -> str {
+    wc_se_msg(s, kind, s.len())
+}
+
+fn wc_se_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn wc_se_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn wc_se_starts(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    loop (i: u64 = 0) {
+        if i >= lit.len() { break true }
+        if s.byte(at + i) != lit.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+fn wc_se_parse_string(mut p: WcSE) -> Result<(), str> {
+    let n = p.s.len()
+    p.i += 1u64
+    loop {
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a string")) }
+        let b = p.s.byte(p.i)
+        if b == 34u8 {
+            p.i += 1u64
+            return .Ok(())
+        }
+        if b == 92u8 {
+            p.i += 1u64
+            if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a string")) }
+            let e = p.s.byte(p.i)
+            if e == 34u8 || e == 47u8 || e == 92u8 || e == 98u8 || e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+                p.i += 1u64
+                continue
+            }
+            if e == 117u8 {
+                p.i += 1u64
+                if p.i + 4u64 > n {
+                    if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a string")) }
+                    return .Err(wc_se_msg(p.s.clone(), "unexpected end of hex escape", n))
+                }
+                let h0 = p.s.byte(p.i)
+                let h1 = p.s.byte(p.i + 1u64)
+                let h2 = p.s.byte(p.i + 2u64)
+                let h3 = p.s.byte(p.i + 3u64)
+                if !wc_se_hex(h0) || !wc_se_hex(h1) || !wc_se_hex(h2) || !wc_se_hex(h3) {
+                    return .Err(wc_se_msg(p.s.clone(), "invalid escape", p.i + 4u64))
+                }
+                let v = wc_se_hex4(h0, h1, h2, h3)
+                p.i += 4u64
+                if v >= 0xD800u64 && v <= 0xDBFFu64 {
+                    // leading surrogate: require \uXXXX trail
+                    if p.i >= n || p.s.byte(p.i) != 92u8 {
+                        return .Err(wc_se_msg(p.s.clone(), "unexpected end of hex escape", p.i + 1u64))
+                    }
+                    if p.i + 1u64 >= n || p.s.byte(p.i + 1u64) != 117u8 {
+                        return .Err(wc_se_msg(p.s.clone(), "unexpected end of hex escape", p.i + 2u64))
+                    }
+                    if p.i + 6u64 > n {
+                        return .Err(wc_se_msg(p.s.clone(), "unexpected end of hex escape", n))
+                    }
+                    let l0 = p.s.byte(p.i + 2u64)
+                    let l1 = p.s.byte(p.i + 3u64)
+                    let l2 = p.s.byte(p.i + 4u64)
+                    let l3 = p.s.byte(p.i + 5u64)
+                    if !wc_se_hex(l0) || !wc_se_hex(l1) || !wc_se_hex(l2) || !wc_se_hex(l3) {
+                        return .Err(wc_se_msg(p.s.clone(), "invalid escape", p.i + 3u64))
+                    }
+                    let lo = wc_se_hex4(l0, l1, l2, l3)
+                    if lo < 0xDC00u64 || lo > 0xDFFFu64 {
+                        return .Err(wc_se_msg(p.s.clone(), "lone leading surrogate in hex escape", p.i + 6u64))
+                    }
+                    p.i += 6u64
+                } else if v >= 0xDC00u64 && v <= 0xDFFFu64 {
+                    return .Err(wc_se_msg(p.s.clone(), "lone leading surrogate in hex escape", p.i))
+                }
+                continue
+            }
+            return .Err(wc_se_msg(p.s.clone(), "invalid escape", p.i + 1u64))
+        }
+        if b < 32u8 {
+            return .Err(wc_se_msg(p.s.clone(), "control character (\\u0000-\\u001F) found while parsing a string", p.i + 1u64))
+        }
+        p.i += 1u64
+    }
+}
+
+fn wc_se_hexval(x: u8) -> u64 {
+    if x >= 48u8 && x <= 57u8 { x.to_u64() - 48u64 }
+    else if x >= 65u8 && x <= 70u8 { x.to_u64() - 55u64 }
+    else { x.to_u64() - 87u64 }
+}
+
+fn wc_se_hex4(a: u8, b: u8, c: u8, d: u8) -> u64 {
+    (wc_se_hexval(a) << 12) + (wc_se_hexval(b) << 8) + (wc_se_hexval(c) << 4) + wc_se_hexval(d)
+}
+
+fn wc_se_parse_number(mut p: WcSE) -> Result<(), str> {
+    let n = p.s.len()
+    if p.i < n && p.s.byte(p.i) == 45u8 { p.i += 1u64 }
+    if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+    let c = p.s.byte(p.i)
+    if c == 48u8 {
+        p.i += 1u64
+        if p.i < n && wc_se_digit(p.s.byte(p.i)) {
+            return .Err(wc_se_msg(p.s.clone(), "invalid number", p.i + 1u64))
+        }
+    } else if c >= 49u8 && c <= 57u8 {
+        p.i += 1u64
+        loop {
+            if p.i >= n || !wc_se_digit(p.s.byte(p.i)) { break }
+            p.i += 1u64
+        }
+    } else {
+        return .Err(wc_se_msg(p.s.clone(), "invalid number", p.i + 1u64))
+    }
+    if p.i < n && p.s.byte(p.i) == 46u8 {
+        p.i += 1u64
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+        if !wc_se_digit(p.s.byte(p.i)) {
+            return .Err(wc_se_msg(p.s.clone(), "invalid number", p.i + 1u64))
+        }
+        loop {
+            if p.i >= n || !wc_se_digit(p.s.byte(p.i)) { break }
+            p.i += 1u64
+        }
+    }
+    let exp_neg = false
+    let exp_val: u64 = 0u64
+    let has_exp = false
+    if p.i < n && (p.s.byte(p.i) == 101u8 || p.s.byte(p.i) == 69u8) {
+        has_exp = true
+        p.i += 1u64
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+        if p.s.byte(p.i) == 43u8 || p.s.byte(p.i) == 45u8 {
+            exp_neg = p.s.byte(p.i) == 45u8
+            p.i += 1u64
+            if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+        }
+        if !wc_se_digit(p.s.byte(p.i)) {
+            return .Err(wc_se_msg(p.s.clone(), "invalid number", p.i + 1u64))
+        }
+        loop {
+            if p.i >= n || !wc_se_digit(p.s.byte(p.i)) { break }
+            if exp_val < 1_000_000u64 { exp_val = exp_val * 10u64 + (p.s.byte(p.i).to_u64() - 48u64) }
+            p.i += 1u64
+        }
+    }
+    if has_exp {
+        let big = if exp_neg { exp_val > 400u64 } else { exp_val > 308u64 }
+        if big { return .Err(wc_se_msg(p.s.clone(), "number out of range", p.i)) }
+    }
+    .Ok(())
+}
+
+fn wc_se_ident(mut p: WcSE, lit: str) -> Result<(), str> {
+    let n = p.s.len()
+    loop (k: u64 = 0) {
+        if k >= lit.len() {
+            p.i += lit.len()
+            return .Ok(())
+        }
+        let at = p.i + k
+        if at >= n {
+            return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value"))
+        }
+        if p.s.byte(at) != lit.byte(k) {
+            return .Err(wc_se_msg(p.s.clone(), "expected ident", at + 1u64))
+        }
+        continue(k + 1u64)
+    }
+}
+
+fn wc_se_parse_value(mut p: WcSE, depth: u64) -> Result<(), str> {
+    if depth > 128u64 {
+        return .Err(wc_se_msg(p.s.clone(), "recursion limit exceeded", p.i))
+    }
+    wc_se_skip_ws(mut p)
+    let n = p.s.len()
+    if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+    let b = p.s.byte(p.i)
+    if b == 123u8 { return wc_se_parse_object(mut p, depth) }
+    if b == 91u8 { return wc_se_parse_array(mut p, depth) }
+    if b == 34u8 { return wc_se_parse_string(mut p) }
+    if b == 116u8 {
+        p.i += 1u64
+        return wc_se_ident(mut p, "rue".clone())
+    }
+    if b == 102u8 {
+        p.i += 1u64
+        return wc_se_ident(mut p, "alse".clone())
+    }
+    if b == 110u8 {
+        p.i += 1u64
+        return wc_se_ident(mut p, "ull".clone())
+    }
+    if b == 45u8 || wc_se_digit(b) { return wc_se_parse_number(mut p) }
+    .Err(wc_se_msg(p.s.clone(), "expected value", p.i + 1u64))
+}
+
+fn wc_se_parse_object(mut p: WcSE, depth: u64) -> Result<(), str> {
+    let n = p.s.len()
+    p.i += 1u64
+    wc_se_skip_ws(mut p)
+    if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing an object")) }
+    if p.s.byte(p.i) == 125u8 {
+        p.i += 1u64
+        return .Ok(())
+    }
+    loop {
+        wc_se_skip_ws(mut p)
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+        if p.s.byte(p.i) != 34u8 {
+            return .Err(wc_se_msg(p.s.clone(), "key must be a string", p.i + 1u64))
+        }
+        match wc_se_parse_string(mut p) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+        wc_se_skip_ws(mut p)
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing an object")) }
+        if p.s.byte(p.i) != 58u8 {
+            return .Err(wc_se_msg(p.s.clone(), "expected `:`", p.i + 1u64))
+        }
+        p.i += 1u64
+        match wc_se_parse_value(mut p, depth + 1u64) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+        wc_se_skip_ws(mut p)
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing an object")) }
+        let c = p.s.byte(p.i)
+        if c == 44u8 {
+            p.i += 1u64
+            wc_se_skip_ws(mut p)
+            if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+            if p.s.byte(p.i) == 125u8 {
+                return .Err(wc_se_msg(p.s.clone(), "trailing comma", p.i + 1u64))
+            }
+            continue
+        }
+        if c == 125u8 {
+            p.i += 1u64
+            return .Ok(())
+        }
+        return .Err(wc_se_msg(p.s.clone(), "expected `,` or `}`", p.i + 1u64))
+    }
+}
+
+fn wc_se_parse_array(mut p: WcSE, depth: u64) -> Result<(), str> {
+    let n = p.s.len()
+    p.i += 1u64
+    wc_se_skip_ws(mut p)
+    if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a list")) }
+    if p.s.byte(p.i) == 93u8 {
+        p.i += 1u64
+        return .Ok(())
+    }
+    loop {
+        match wc_se_parse_value(mut p, depth + 1u64) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+        wc_se_skip_ws(mut p)
+        if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a list")) }
+        let c = p.s.byte(p.i)
+        if c == 44u8 {
+            p.i += 1u64
+            wc_se_skip_ws(mut p)
+            if p.i >= n { return .Err(wc_se_eof(p.s.clone(), "EOF while parsing a value")) }
+            if p.s.byte(p.i) == 93u8 {
+                return .Err(wc_se_msg(p.s.clone(), "trailing comma", p.i + 1u64))
+            }
+            continue
+        }
+        if c == 93u8 {
+            p.i += 1u64
+            return .Ok(())
+        }
+        return .Err(wc_se_msg(p.s.clone(), "expected `,` or `]`", p.i + 1u64))
+    }
+}
+
+// Returns "" when serde_json would accept the document, else its error Display.
+pub fn wc_serde_json_error(text: str) -> str {
+    let p = WcSE { s: text.clone(), i: 0u64 }
+    match wc_se_parse_value(mut p, 1u64) {
+        .Err(e) => return e,
+        .Ok(_) => ()
+    }
+    wc_se_skip_ws(mut p)
+    if p.i != p.s.len() {
+        return wc_se_msg(p.s.clone(), "trailing characters", p.i + 1u64)
+    }
+    "".clone()
+}

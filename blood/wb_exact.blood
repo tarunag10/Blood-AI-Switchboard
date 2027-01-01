@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Exact Response Cache SQLite store ported from src-tauri/src/semantic_cache.rs.
 // Same semantic_cache table/schema names (plus semantic_cache_namespace_stats),
 // SHA-256 key hashing over namespace JSON + prompt, TTL and receipts.

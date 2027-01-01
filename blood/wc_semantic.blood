@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Semantic-cache promotion gate pieces from
 // src-tauri/src/semantic_cache_experiment.rs: verified representation provider,
 // quality benchmark bounds (>=100 samples, >=98% hit precision, >=98% successful

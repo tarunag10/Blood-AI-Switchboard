@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Port of src-tauri/src/lmcache_promotion_gate.rs (benchmark-only LMCache
 // promotion gate). Native prefix caching is the mandatory baseline and live
 // promotion is always false.

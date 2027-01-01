@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Rollback Center inventory + execution-preview contracts ported from
 // src/lib/managedChanges.ts (managedChangeRecords, plans, previews, undo-all,
 // text formatters, dry-run diff/apply/remove block helpers).
@@ -84,6 +83,35 @@ fn wd_p4(a: str, b: str, c: str, d: str) -> Vec<str> {
     v.push(c.clone())
     v.push(d.clone())
     v
+}
+
+pub fn wd_managed_change_records_platform(platform: str) -> Vec<WdChangeRecord> {
+    let base = wd_managed_change_records()
+    if platform != "linux" { return base }
+    let out: Vec<WdChangeRecord> = Vec.new<WdChangeRecord>()
+    let i: u64 = 0
+    loop {
+        if i >= base.len() { break }
+        let r = base[i].clone()
+        if r.id == "cursor-routing" {
+            r.paths = wd_p1("~/.config/Cursor/ai-switchboard-routing.md".clone())
+        } else if r.id == "goose-provider-routing" {
+            r.paths = wd_p1("~/.config/goose/config.yaml".clone())
+        } else if r.id == "windsurf-routing" {
+            r.paths = wd_p1("~/.config/Windsurf/User/settings.json".clone())
+        } else if r.id == "managed-storage" {
+            r.paths = wd_p4("~/.local/share/ai-switchboard".clone(), "~/.local/share/Mac AI Switchboard".clone(), "~/.local/share/Headroom".clone(), "~/.headroom".clone())
+        } else if r.id == "repo-intelligence" {
+            r.paths = wd_p1("~/.local/share/ai-switchboard/config/repo-intelligence-latest.json".clone())
+        } else if r.id == "login-item" {
+            r.paths = wd_p2("~/.config/autostart/ai-switchboard.desktop".clone(), "~/.config/autostart/AI Switchboard.desktop".clone())
+        } else if r.id == "app-state" {
+            r.paths = wd_p5("~/.config/autostart/ai-switchboard.desktop".clone(), "~/.config/autostart/AI Switchboard.desktop".clone(), "~/.local/share/com.tarunagarwal.mac-ai-switchboard".clone(), "~/.cache/com.tarunagarwal.mac-ai-switchboard".clone(), "~/.local/share/headroom".clone())
+        }
+        out.push(r)
+        i += 1
+    }
+    out
 }
 
 pub fn wd_managed_change_records() -> Vec<WdChangeRecord> {

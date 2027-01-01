@@ -74,20 +74,53 @@ mod models {
     pub enum InsightSeverity { Info, Warning, Critical }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum InsightCategory { Savings, Workflow, Health }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LaunchExperience { FirstRun, Resume, Dashboard }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct DailyInsight {
         #[serde(default)] pub id: String,
+        #[serde(default)] pub category: Option<InsightCategory>,
         #[serde(default = "default_sev")] pub severity: InsightSeverity,
         #[serde(default)] pub title: String,
+        #[serde(default)] pub recommendation: String,
         #[serde(default)] pub evidence: String,
+        #[serde(default)] pub related_workspace: Option<String>,
     }
     fn default_sev() -> InsightSeverity { InsightSeverity::Info }
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct DashboardState {
-        pub recent_usage: Vec<UsageEvent>,
-        pub insights: Vec<DailyInsight>,
+        #[serde(default)] pub app_version: String,
+        #[serde(default = "default_launch")] pub launch_experience: LaunchExperience,
+        #[serde(default)] pub bootstrap_complete: bool,
+        #[serde(default)] pub python_runtime_installed: bool,
+        #[serde(default)] pub lifetime_requests: u64,
+        #[serde(default)] pub lifetime_estimated_savings_usd: f64,
+        #[serde(default)] pub lifetime_estimated_tokens_saved: u64,
+        #[serde(default)] pub session_requests: u64,
+        #[serde(default)] pub session_estimated_savings_usd: f64,
+        #[serde(default)] pub session_estimated_tokens_saved: u64,
+        #[serde(default)] pub session_savings_pct: f64,
+        #[serde(default)] pub output_reduction: Option<serde_json::Value>,
+        #[serde(default)] pub daily_savings: Vec<serde_json::Value>,
+        #[serde(default)] pub hourly_savings: Vec<serde_json::Value>,
+        #[serde(default)] pub savings_history_loaded: bool,
+        #[serde(default)] pub tools: Vec<serde_json::Value>,
+        #[serde(default)] pub clients: Vec<serde_json::Value>,
+        #[serde(default)] pub recent_usage: Vec<UsageEvent>,
+        #[serde(default)] pub insights: Vec<DailyInsight>,
+        #[serde(default)] pub required_terms_version: u32,
+        #[serde(default)] pub accepted_terms_version: u32,
+        #[serde(default)] pub terms_url: String,
     }
+    fn default_launch() -> LaunchExperience { LaunchExperience::Dashboard }
 }
 
 mod analytics_models {
@@ -328,24 +361,171 @@ struct Fixture {
     #[serde(default)] content_class: Option<ContentFixture>,
 }
 
-fn main() {
-    let path = std::env::args().nth(1).expect("fixture path");
-    let raw = std::fs::read_to_string(&path).expect("read");
-    let fx: Fixture = serde_json::from_str(&raw).expect("fixture decode");
-    let dashboard = models::DashboardState { recent_usage: fx.usage, insights: fx.insights };
-    let cache = fx.cache_metrics.map(|c| CacheTokenMetricsEvidence {
+fn cache_from_value(v: Option<&serde_json::Value>) -> Option<CacheTokenMetricsEvidence> {
+    let v = v?;
+    if v.is_null() { return None; }
+    let c: CacheFixture = serde_json::from_value(v.clone()).expect("cache fixture decode");
+    Some(CacheTokenMetricsEvidence {
         metrics: CacheTokenMetrics {
             prompt_tokens: c.prompt_tokens, completion_tokens: c.completion_tokens,
             cache_creation_tokens: c.cache_creation_tokens, cache_read_tokens: c.cache_read_tokens,
         },
         observed_at: c.observed_at,
-    });
-    let billed = fx.headroom_provider_billed.map(|b| (b.sent, b.saved));
-    let content = fx.content_class.map(|c| ContentClassCompressionStats {
+    })
+}
+
+fn billed_from_value(v: Option<&serde_json::Value>) -> Option<(Option<u64>, Option<u64>)> {
+    let v = v?;
+    if v.is_null() { return None; }
+    let b: BilledFixture = serde_json::from_value(v.clone()).expect("billed fixture decode");
+    Some((b.sent, b.saved))
+}
+
+fn content_from_value(v: Option<&serde_json::Value>) -> Option<ContentClassCompressionStats> {
+    let v = v?;
+    if v.is_null() { return None; }
+    let c: ContentFixture = serde_json::from_value(v.clone()).expect("content fixture decode");
+    Some(ContentClassCompressionStats {
         tool_result_tokens: c.tool_result_tokens,
         history_tokens: c.history_tokens,
         user_message_tokens: c.user_message_tokens,
-    });
-    let snapshot = token_xray::build_snapshot_with_cache_metrics(&dashboard, fx.attribution, cache, billed, content);
+    })
+}
+
+fn attribution_from_value(root: &serde_json::Value) -> Vec<models::SavingsAttributionEvent> {
+    match root.get("attribution") {
+        Some(v) => serde_json::from_value(v.clone()).expect("attribution decode"),
+        None => Vec::new(),
+    }
+}
+
+fn build_fixture_snapshot(root: serde_json::Value) -> analytics_models::TokenXraySnapshotV1 {
+    let fx: Fixture = serde_json::from_value(root.clone()).expect("fixture decode");
+    let dashboard = models::DashboardState {
+        recent_usage: fx.usage,
+        insights: fx.insights,
+        app_version: String::new(),
+        launch_experience: models::LaunchExperience::Dashboard,
+        bootstrap_complete: false,
+        python_runtime_installed: false,
+        lifetime_requests: 0,
+        lifetime_estimated_savings_usd: 0.0,
+        lifetime_estimated_tokens_saved: 0,
+        session_requests: 0,
+        session_estimated_savings_usd: 0.0,
+        session_estimated_tokens_saved: 0,
+        session_savings_pct: 0.0,
+        output_reduction: None,
+        daily_savings: Vec::new(),
+        hourly_savings: Vec::new(),
+        savings_history_loaded: false,
+        tools: Vec::new(),
+        clients: Vec::new(),
+        required_terms_version: 0,
+        accepted_terms_version: 0,
+        terms_url: String::new(),
+    };
+    let cache = cache_from_value(root.get("cacheMetrics"));
+    let billed = billed_from_value(root.get("headroomProviderBilled"));
+    let content = content_from_value(root.get("contentClass"));
+    token_xray::build_snapshot_with_cache_metrics(
+        &dashboard, attribution_from_value(&root), cache, billed, content,
+    )
+}
+
+fn build_dashboard_state_snapshot(root: serde_json::Value) -> analytics_models::TokenXraySnapshotV1 {
+    let dashboard: models::DashboardState = serde_json::from_value(root.clone()).expect("dashboard state decode");
+    let cache = cache_from_value(root.get("cacheMetrics"));
+    let billed = billed_from_value(root.get("headroomProviderBilled"));
+    let content = content_from_value(root.get("contentClass"));
+    token_xray::build_snapshot_with_cache_metrics(
+        &dashboard, attribution_from_value(&root), cache, billed, content,
+    )
+}
+
+fn demo_dashboard_state(fx: Fixture) -> models::DashboardState {
+    let insights: Vec<models::DailyInsight> = fx.insights.into_iter().map(|mut ins| {
+        if ins.category.is_none() { ins.category = Some(models::InsightCategory::Savings); }
+        ins
+    }).collect();
+    models::DashboardState {
+        app_version: "1.2.3".into(),
+        launch_experience: models::LaunchExperience::Dashboard,
+        bootstrap_complete: true,
+        python_runtime_installed: false,
+        lifetime_requests: 3,
+        lifetime_estimated_savings_usd: 1.25,
+        lifetime_estimated_tokens_saved: 125,
+        session_requests: 1,
+        session_estimated_savings_usd: 0.5,
+        session_estimated_tokens_saved: 25,
+        session_savings_pct: 20.0,
+        output_reduction: None,
+        daily_savings: Vec::new(),
+        hourly_savings: Vec::new(),
+        savings_history_loaded: true,
+        tools: Vec::new(),
+        clients: Vec::new(),
+        recent_usage: fx.usage,
+        insights: insights,
+        required_terms_version: 1,
+        accepted_terms_version: 1,
+        terms_url: "https://example.test/terms".into(),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--coalesce" {
+        let mut coalescer = token_xray::TokenXrayUpdateCoalescer::default();
+        let mut i = 2usize;
+        while i + 1 < args.len() {
+            let raw = std::fs::read_to_string(&args[i]).expect("read");
+            let root: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+            let rev: u64 = args[i + 1].parse().expect("revision");
+            let snapshot = build_fixture_snapshot(root);
+            match coalescer.project(snapshot, rev) {
+                Some(u) => println!("{}", serde_json::to_string(&u).unwrap()),
+                None => println!("null"),
+            }
+            i += 2;
+        }
+        return;
+    }
+    if args.len() >= 3 && args[1] == "--day-key" {
+        let ts = chrono::DateTime::parse_from_rfc3339(&args[2]).expect("timestamp").with_timezone(&Utc);
+        let key = analytics_normalization::local_day_key(ts);
+        if args.len() >= 4 {
+            let today = analytics_normalization::is_today(ts, &args[3]);
+            println!("{}", serde_json::json!({"dayKey": key, "isToday": today}));
+        } else {
+            println!("{}", serde_json::json!({"dayKey": key}));
+        }
+        return;
+    }
+    let path = args.get(1).expect("fixture path");
+    let raw = std::fs::read_to_string(path).expect("read");
+    let root: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+    let mode = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    if mode == "--emit-dashboard-state" {
+        let out_path = args.get(3).expect("output path");
+        let fx: Fixture = serde_json::from_value(root).expect("fixture decode");
+        let ds = demo_dashboard_state(fx);
+        std::fs::write(out_path, serde_json::to_string(&ds).unwrap()).expect("write");
+        return;
+    }
+    if mode == "--dashboard-state" {
+        let snapshot = build_dashboard_state_snapshot(root);
+        println!("{}", serde_json::to_string(&snapshot).unwrap());
+        return;
+    }
+    if mode == "--live" {
+        let rev: u64 = args.get(3).expect("revision").parse().expect("revision");
+        let snapshot = build_fixture_snapshot(root);
+        let update = token_xray::live_update_projection(snapshot, rev);
+        println!("{}", serde_json::to_string(&update).unwrap());
+        return;
+    }
+    let snapshot = build_fixture_snapshot(root);
     println!("{}", serde_json::to_string(&snapshot).unwrap());
 }

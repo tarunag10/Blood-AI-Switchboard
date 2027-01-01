@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -389,6 +390,99 @@ def fx_custom_xdg(H):
     write(H, ".claude/hooks/headroom-rtk-rewrite.sh", "#!/bin/sh\n")
     write(H, ".zshrc", "# user\n# >>> ai-switchboard:claude_code >>>\nbody\n# <<< ai-switchboard:claude_code <<<\n")
 
+def fx_legacy_headroom(H):
+    write(H, ".local/share/Headroom/config/runtime.json", "{\"x\":1}\n")
+    write(H, ".local/share/Headroom/telemetry/a.json", "t")
+    write(H, ".local/share/Headroom/memory.db", "legacy")
+    write(H, ".zshrc", "# user\n# >>> ai-switchboard:claude_code >>>\nbody\n# <<< ai-switchboard:claude_code <<<\n")
+
+def fx_legacy_previous(H):
+    write(H, ".local/share/Mac AI Switchboard/config/provider-failover.json", "{}\n")
+    write(H, ".local/share/Mac AI Switchboard/config/client-setup.json", """{"configuredClients":{"claude_code":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+    write(H, ".local/share/Headroom/config/runtime.json", "{}")
+    write(H, ".zshrc", "# user\n# >>> ai-switchboard:claude_code >>>\nbody\n# <<< ai-switchboard:claude_code <<<\n")
+
+def fx_legacy_skip(H):
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{},"managedShellFiles":{},"rtkDisabled":false}
+""")
+    write(H, ".local/share/Headroom/config/runtime.json", "{}")
+
+def fx_legacy_blocked(H):
+    write(H, ".local/share/Headroom/telemetry/a.json", "t")
+    os.makedirs(os.path.join(H, ".local/share/Headroom"), exist_ok=True)
+    os.symlink("/tmp", os.path.join(H, ".local/share/Headroom/config"))
+
+def _mk_codex_db(path, rows, with_threads=True, provider_col=True):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path)
+    if with_threads:
+        if provider_col:
+            con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, model_provider TEXT, cwd TEXT)")
+            for i, (tid, prov) in enumerate(rows):
+                con.execute("INSERT INTO threads VALUES (?,?,?,?)", (tid, "t%d" % i, prov, "/w"))
+        else:
+            con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT)")
+            for i, (tid, prov) in enumerate(rows):
+                con.execute("INSERT INTO threads VALUES (?,?,?)", (tid, "t%d" % i, "/w"))
+    else:
+        con.execute("CREATE TABLE other (id TEXT PRIMARY KEY)")
+    con.commit()
+    con.close()
+
+def fx_codex_threads_enabled(H):
+    _mk_codex_db(os.path.join(H, ".codex/sqlite/state_5.sqlite"),
+                 [("t1", "headroom"), ("t2", "anthropic"), ("t3", "headroom")])
+    _mk_codex_db(os.path.join(H, ".codex/state_5.sqlite"),
+                 [("u1", "headroom"), ("u2", "openai")])
+    write(H, ".local/share/ai-switchboard/config/codex-retagging.json", '{"codexThreadRetagging":"enabled"}')
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+    write(H, ".zshrc", "# user\n# >>> ai-switchboard:codex_cli >>>\nexport OPENAI_BASE_URL=http://127.0.0.1:6767/v1\n# <<< ai-switchboard:codex_cli <<<\n")
+
+def fx_codex_threads_ask(H):
+    _mk_codex_db(os.path.join(H, ".codex/sqlite/state_5.sqlite"), [("t1", "headroom")])
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+
+def fx_codex_threads_unknown(H):
+    _mk_codex_db(os.path.join(H, ".codex/sqlite/state_4.sqlite"), [("t1", "headroom")])
+    _mk_codex_db(os.path.join(H, ".codex/state_5.sqlite"), [("u1", "headroom")])
+    write(H, ".local/share/ai-switchboard/config/codex-retagging.json", '{"codexThreadRetagging":"enabled"}')
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+
+def fx_codex_threads_nothreads(H):
+    _mk_codex_db(os.path.join(H, ".codex/sqlite/state_5.sqlite"), [], with_threads=False)
+    _mk_codex_db(os.path.join(H, ".codex/state_5.sqlite"), [], provider_col=False)
+    write(H, ".local/share/ai-switchboard/config/codex-retagging.json", '{"codexThreadRetagging":"enabled"}')
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+
+def fx_codex_retag_malformed(H):
+    write(H, ".local/share/ai-switchboard/config/codex-retagging.json", "{bad")
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+
+def fx_codex_no_store(H):
+    os.makedirs(os.path.join(H, ".codex/sqlite"), exist_ok=True)
+    write(H, ".local/share/ai-switchboard/config/codex-retagging.json", '{"codexThreadRetagging":"enabled"}')
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+
+def fx_restore_backup(H):
+    _mk_codex_db(os.path.join(H, ".codex/state_5.sqlite"), [("t1", "headroom")])
+    _mk_codex_db(os.path.join(H, ".codex/state_5.sqlite.switchboard-backup-20260101T000000Z"), [("t1", "openai")])
+    write(H, ".codex/state_5.sqlite.notabackup", "x")
+    write(H, ".codex/other.sqlite.switchboard-backup-20260101T000000Z", "notadb")
+
+def fx_malformed_settings(H):
+    write(H, ".claude/settings.json", "{not json")
+    write(H, ".claude/settings.local.json", "{bad")
+    write(H, ".zshrc", "# user\n# >>> ai-switchboard:claude_code >>>\nbody\n# <<< ai-switchboard:claude_code <<<\n")
+    write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"claude_code":"t"},"managedShellFiles":{},"rtkDisabled":false}
+""")
+
 FIXTURES = {
     "empty": (fx_empty, {}),
     "claude_rtk": (fx_claude_rtk, {}),
@@ -414,6 +508,18 @@ FIXTURES = {
         "XDG_DATA_HOME": "{H}/xdgdata",
         "XDG_CACHE_HOME": "{H}/xdgcache",
     }),
+    "legacy_headroom": (fx_legacy_headroom, {}),
+    "legacy_previous": (fx_legacy_previous, {}),
+    "legacy_skip": (fx_legacy_skip, {}),
+    "legacy_blocked": (fx_legacy_blocked, {}),
+    "codex_threads_enabled": (fx_codex_threads_enabled, {}),
+    "codex_threads_ask": (fx_codex_threads_ask, {}),
+    "codex_threads_unknown": (fx_codex_threads_unknown, {}),
+    "codex_threads_nothreads": (fx_codex_threads_nothreads, {}),
+    "codex_retag_malformed": (fx_codex_retag_malformed, {}),
+    "codex_no_store": (fx_codex_no_store, {}),
+    "restore_backup": (fx_restore_backup, {}),
+    "malformed_settings": (fx_malformed_settings, {}),
 }
 
 # flag x fixture matrix (>=25 cases)
@@ -463,6 +569,28 @@ CASES = [
     ("--uninstall-managed-config", "custom_xdg"),
     ("--doctor-reset", "custom_xdg"),
     ("--disable-routing", "empty_custom_xdg"),
+    ("--purge-logs", "legacy_headroom"),
+    ("--disable-routing", "legacy_headroom"),
+    ("--uninstall-managed-config", "legacy_headroom"),
+    ("--disable-routing", "legacy_previous"),
+    ("--doctor-reset", "legacy_previous"),
+    ("--disable-routing", "legacy_skip"),
+    ("--purge-logs", "legacy_skip"),
+    ("--disable-routing", "legacy_blocked"),
+    ("--purge-logs", "legacy_blocked"),
+    ("--disable-routing", "codex_threads_enabled"),
+    ("--disable-routing", "codex_threads_ask"),
+    ("--disable-routing", "codex_threads_unknown"),
+    ("--disable-routing", "codex_threads_nothreads"),
+    ("--disable-routing", "codex_retag_malformed"),
+    ("--disable-routing", "codex_no_store"),
+    ("--uninstall-managed-config", "malformed_settings"),
+    ("--disable-routing", "malformed_settings"),
+    ("--restore-codex-thread-db-backup {H}/.codex/state_5.sqlite.switchboard-backup-20260101T000000Z", "restore_backup"),
+    ("--restore-codex-thread-db-backup {H}/.codex/missing.switchboard-backup-20260101T000000Z", "restore_backup"),
+    ("--restore-codex-thread-db-backup {H}/.codex/state_5.sqlite.notabackup", "restore_backup"),
+    ("--restore-codex-thread-db-backup", "restore_backup"),
+    ("--restore-codex-thread-db-backup {H}/.codex/other.sqlite.switchboard-backup-20260101T000000Z", "restore_backup"),
 ]
 
 # ---------- normalization ----------
@@ -477,7 +605,28 @@ def norm_text(s, H):
 
 def norm_tree_path(rel):
     rel = BACKUP_RE.sub(lambda m: "." + m.group(1) + "-TS", rel)
+    rel = SWITCHBACKUP_RE.sub(".switchboard-backup-TS", rel)
+    rel = re.sub(r"\.ai-switchboard\.migration-\d+", ".ai-switchboard.migration-MS", rel)
     return rel
+
+SWITCHBACKUP_RE = re.compile(r"\.switchboard-backup-\d{8}T\d{6}Z")
+
+def sqlite_dump(path):
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        cur = con.cursor()
+        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        parts = []
+        for t in tables:
+            schema = cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()[0]
+            parts.append("TABLE %s %s" % (t, schema))
+            rows = cur.execute("SELECT * FROM %s" % t).fetchall()
+            for r in sorted(rows, key=lambda x: repr(x)):
+                parts.append(repr(r))
+        con.close()
+        return ("\n".join(parts)).encode()
+    except Exception as e:
+        return ("<SQLITE-ERR %s>" % type(e).__name__).encode()
 
 def snapshot_tree(H):
     out = collections.defaultdict(list)
@@ -485,12 +634,16 @@ def snapshot_tree(H):
         for f in files:
             p = os.path.join(root, f)
             rel = os.path.relpath(p, H)
+            if ".ai-switchboard.migration-" in rel:
+                # stale temp dirs left by failed migrations; names depend on
+                # wall-clock millisecond collisions between rapid calls
+                continue
             nrel = norm_tree_path(rel)
             data = open(p, "rb").read()
             if rel.endswith("mac-ai-switchboard.log"):
-                # Logging side effect: timestamped log lines (info/warn text)
-                # are documented as irreducible; compare existence only.
-                data = b"<LOG>"
+                data = norm_text(data.decode(errors="replace"), H).encode()
+            elif rel.endswith(".sqlite") or ".sqlite." in rel or ".sqlite" in rel.split("/")[-1]:
+                data = sqlite_dump(p)
             else:
                 try:
                     data = norm_text(data.decode(), H).encode()
@@ -505,7 +658,8 @@ def norm_stdout(text, H, flag):
     if flag == "--uninstall-managed-config":
         try:
             arr = json.loads(t)
-            arr = [re.sub(r"-[0-9a-f]{8}$", "", x) if isinstance(x, str) else x for x in arr]
+            arr = [re.sub(r"-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$", "", x) if isinstance(x, str) else x for x in arr]
+            arr = [re.sub(r"-[0-9a-fA-F]{8}$", "", x) if isinstance(x, str) else x for x in arr]
             # backup UUIDs are random; compare as a canonical sorted listing
             arr.sort()
             t = json.dumps(arr, indent=2) + "\n"
@@ -533,7 +687,8 @@ def run_case(flag, fx_name):
             env[k] = v.replace("{H}", H)
         if binary == ORACLE:
             env["LD_LIBRARY_PATH"] = LIBRARY_PATH
-        return subprocess.run([binary] + flag.split(), env=env, capture_output=True)
+        argv = [t.replace("{H}", H) for t in flag.split()]
+        return subprocess.run([binary] + argv, env=env, capture_output=True)
     ra = invoke(ORACLE, A)
     rb = invoke(BLOOD, B)
     problems = []
@@ -560,6 +715,190 @@ def run_case(flag, fx_name):
                     break
     return problems
 
+
+# ---------------- apply/configure vector parity (ported Rust logic) ----------------
+
+VECTOR_ORACLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vector_oracle/target/debug/vector_oracle")
+
+def vrun(mode, args, stdin_str=""):
+    if not os.path.exists(VECTOR_ORACLE):
+        subprocess.run(["cargo", "build", "--offline"], cwd=os.path.dirname(os.path.dirname(os.path.dirname(VECTOR_ORACLE))), capture_output=True)
+    r = subprocess.run([VECTOR_ORACLE, mode] + list(args), input=stdin_str.encode(), capture_output=True)
+    out = r.stdout.decode()
+    if not out.startswith("OK\n"):
+        return "ERR", out.strip()
+    body = out[3:]
+    if body.endswith("\n"):
+        body = body[:-1]
+    if body == "UNCHANGED":
+        return "UNCHANGED", stdin_str
+    return "OK", body
+
+def chain_value(input_text, ops):
+    cur = input_text
+    for mode, args in ops:
+        st, val = vrun(mode, args, cur)
+        if st == "ERR":
+            return "ERR:" + val
+        if st == "OK":
+            cur = val
+    return cur
+
+def fx_apply_claude(H):
+    write(H, ".claude/settings.json", json.dumps({
+        "model": "claude-sonnet-4-6",
+        "env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com", "KEEP_ME": "1"},
+        "hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "/old/headroom-rtk-rewrite.sh"}]},
+            {"matcher": "Edit", "hooks": [{"type": "command", "command": "/user/unrelated.sh"}]},
+        ]},
+        "theme": "dark",
+    }, indent=2) + "\n")
+    write(H, ".claude/settings.local.json", '{"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:6767"}}\n')
+    write(H, ".zshrc", "# user\n# >>> headroom:claude_code >>>\nold\n# <<< headroom:claude_code <<<\n# tail\n")
+    write(H, ".local/share/ai-switchboard/headroom/bin/rtk", "#!/bin/sh\n")
+    write(H, ".local/share/ai-switchboard/headroom/runtime/venv/bin/python3", "#!/bin/sh\n")
+
+def fx_apply_codex(H):
+    write(H, ".codex/config.toml", "model = \"gpt-5\"\n[profiles.default]\napproval_policy = \"never\"\n")
+    write(H, ".codex/auth.json", '{"OPENAI_API_KEY": "sk-placeholder"}\n')
+    write(H, ".zshrc", "# user zshrc\n")
+
+def fx_apply_opencode(H):
+    write(H, ".config/opencode/opencode.json", json.dumps({"theme": "system", "provider": {"openai": {"name": "OpenAI", "options": {"baseURL": "https://api.openai.com/v1"}}}}, indent=2) + "\n")
+
+def fx_apply_windsurf(H):
+    write(H, ".config/Windsurf/User/settings.json", json.dumps({"editor.fontSize": 14, "anthropic.baseUrl": "http://127.0.0.1:6767"}, indent=2) + "\n")
+
+def fx_apply_zed(H):
+    write(H, ".config/zed/settings.json", '{"theme": "One Dark"}\n')
+
+def fx_apply_grok(H):
+    write(H, ".grok/config.toml", "[ui]\ntheme = \"dark\"\n\n[endpoints]\nother = 1\n\n[model]\nname = \"grok\"\n")
+
+def fx_apply_continue(H):
+    write(H, ".continue/config.yaml", "name: User Config\nversion: 1.0.0\nschema: v1\nmodels:\n- name: GPT-4o\n  provider: openai\n  model: gpt-4o\n  apiKey: sk-placeholder\n  roles: [chat, edit, apply]\n")
+
+def fx_apply_aider(H):
+    write(H, ".aider.conf.yml", "model: gpt-4o\nopenai-api-key: sk-placeholder\n")
+
+def fx_apply_goose(H):
+    write(H, ".config/goose/config.yaml", "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: gpt-4o\nkeep: true\n")
+
+def fx_apply_gemini(H):
+    write(H, ".zshrc", "# zsh\n")
+
+def apply_check_specs():
+    return [
+        ("apply claude_code", fx_apply_claude, "claude_code", lambda H: [
+            (".claude/settings.json", [
+                ("claude-env", ["ANTHROPIC_BASE_URL", "http://127.0.0.1:6767"]),
+                ("claude-hook", [H + "/.claude/hooks/headroom-rtk-rewrite.sh", "Bash", "headroom-rtk-rewrite.sh"]),
+            ], ".claude/settings.json"),
+            (".claude/settings.local.json", [
+                ("claude-env", ["ANTHROPIC_BASE_URL", "http://127.0.0.1:6767"]),
+            ], ".claude/settings.local.json"),
+            (".claude/hooks/headroom-rtk-rewrite.sh", [
+                ("rtk-hook", [H + "/.local/share/ai-switchboard/headroom/bin/rtk", H + "/.local/share/ai-switchboard/headroom/runtime/venv/bin/python3"]),
+            ], None),
+            (".zshrc", [
+                ("block-upsert", ["managed_rtk", "export PATH=\"%s/.local/share/ai-switchboard/headroom/bin:$PATH\"" % H]),
+                ("block-upsert", ["claude_code", "export ANTHROPIC_BASE_URL=http://127.0.0.1:6767"]),
+            ], ".zshrc"),
+        ]),
+        ("apply codex", fx_apply_codex, "codex", lambda H: [
+            (".codex/config.toml", [("codex-render", ["0"])], ".codex/config.toml"),
+            (".zshrc", [("block-upsert", ["codex_cli", "export OPENAI_BASE_URL=http://127.0.0.1:6767/v1"])], ".zshrc"),
+        ]),
+        ("apply opencode", fx_apply_opencode, "opencode", lambda H: [
+            (".config/opencode/opencode.json", [("opencode-apply", [])], ".config/opencode/opencode.json"),
+            (".config/opencode/ai-switchboard-routing.md", [("sidecar-body", ["opencode"])], None),
+        ]),
+        ("apply windsurf", fx_apply_windsurf, "windsurf", lambda H: [
+            (".config/Windsurf/User/settings.json", [("windsurf-apply", [])], ".config/Windsurf/User/settings.json"),
+        ]),
+        ("apply zed_ai", fx_apply_zed, "zed_ai", lambda H: [
+            (".config/zed/settings.json", [("zed-apply", [])], ".config/zed/settings.json"),
+        ]),
+        ("apply grok_cli", fx_apply_grok, "grok_cli", lambda H: [
+            (".grok/config.toml", [("grok-apply", [])], ".grok/config.toml"),
+            (".config/xai/ai-switchboard-routing.md", [("sidecar-body", ["grok_cli"])], None),
+        ]),
+        ("apply continue", fx_apply_continue, "continue", lambda H: [
+            (".continue/config.yaml", [("continue-apply", [])], ".continue/config.yaml"),
+            (".continue/ai-switchboard-routing.md", [("sidecar-body", ["continue"])], None),
+        ]),
+        ("apply aider", fx_apply_aider, "aider", lambda H: [
+            (".aider.conf.yml", [("aider-apply", [])], ".aider.conf.yml"),
+            (".config/aider/ai-switchboard-routing.md", [("sidecar-body", ["aider"])], None),
+        ]),
+        ("apply goose", fx_apply_goose, "goose", lambda H: [
+            (".config/goose/config.yaml", [("goose-apply", ["openai"])], ".config/goose/config.yaml"),
+            (".config/goose/ai-switchboard-routing.md", [("sidecar-body", ["goose"])], None),
+        ]),
+        ("apply gemini_cli", fx_apply_gemini, "gemini_cli", lambda H: [
+            (".zshrc", [("block-upsert", ["gemini_cli", "export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:6767\nexport GEMINI_BASE_URL=http://127.0.0.1:6767\nexport GEMINI_API_KEY=headroom-local"])], ".zshrc"),
+            (".gemini/ai-switchboard-routing.md", [("sidecar-body", ["gemini_cli"])], None),
+        ]),
+        ("apply qwen_code", fx_apply_gemini, "qwen_code", lambda H: [
+            (".qwen/ai-switchboard-routing.md", [("sidecar-body", ["qwen_code"])], None),
+        ]),
+        ("apply amazon_q", fx_apply_gemini, "amazon_q", lambda H: [
+            (".aws/amazonq/ai-switchboard-routing.md", [("sidecar-body", ["amazon_q"])], None),
+        ]),
+        ("apply cursor", fx_apply_gemini, "cursor", lambda H: [
+            (".config/Cursor/ai-switchboard-routing.md", [("sidecar-body", ["cursor"])], None),
+        ]),
+    ]
+
+def run_apply_case(label, fx, client, checks_fn):
+    H = "/tmp/wa-diff-apply"
+    shutil.rmtree(H, ignore_errors=True)
+    setup_home(H)
+    fx(H)
+    originals = {}
+    for rel, ops, inp in checks_fn(H):
+        if inp:
+            originals[rel] = open(os.path.join(H, inp)).read()
+    env = {
+        "PATH": "/usr/bin:/bin", "HOME": H,
+        "XDG_CONFIG_HOME": H + "/.config", "XDG_DATA_HOME": H + "/.local/share",
+        "XDG_CACHE_HOME": H + "/.cache", "TMPDIR": H + "/tmp",
+    }
+    rb = subprocess.run([BLOOD, "apply", client], env=env, capture_output=True)
+    problems = []
+    if rb.returncode != 0:
+        problems.append("rc %s stderr=%r stdout=%r" % (rb.returncode, rb.stderr.decode()[:400], rb.stdout.decode()[:400]))
+        return problems
+    try:
+        res = json.loads(rb.stdout.decode())
+    except Exception as e:
+        problems.append("stdout not json: %r" % rb.stdout.decode()[:300])
+        return problems
+    if res.get("clientId") != client or res.get("applied") is not True:
+        problems.append("result fields: %r" % {k: res.get(k) for k in ("clientId", "applied", "alreadyConfigured")})
+    ver = res.get("verification") or {}
+    if ver.get("verified") is not True:
+        problems.append("verification: %r" % ver)
+    for rel, ops, inp in checks_fn(H):
+        expected = chain_value(originals.get(rel, ""), ops)
+        path = os.path.join(H, rel)
+        if not os.path.exists(path):
+            problems.append("missing file %s" % rel)
+            continue
+        got = open(path).read()
+        if got != expected:
+            problems.append("content %s\n  EXP: %r\n  GOT: %r" % (rel, expected[:600], got[:600]))
+    state_path = os.path.join(H, ".local/share/ai-switchboard/config/client-setup.json")
+    if not os.path.exists(state_path):
+        problems.append("missing client-setup.json")
+    else:
+        st = json.load(open(state_path))
+        sid = "codex_cli" if client == "codex" else client
+        if sid not in (st.get("configuredClients") or {}):
+            problems.append("state missing configured client %s: %r" % (sid, list((st.get("configuredClients") or {}).keys())))
+    return problems
+
 def main():
     failures = 0
     for flag, fx in CASES:
@@ -572,7 +911,18 @@ def main():
                 print("  " + p.replace("\n", "\n  "))
         else:
             print("OK  ", label)
-    print("\n%d/%d cases matched" % (len(CASES) - failures, len(CASES)))
+    apply_cases = apply_check_specs()
+    for label, fx, client, checks_fn in apply_cases:
+        problems = run_apply_case(label, fx, client, checks_fn)
+        if problems:
+            failures += 1
+            print("FAIL", label)
+            for p in problems:
+                print("  " + p.replace("\n", "\n  "))
+        else:
+            print("OK  ", label)
+    total = len(CASES) + len(apply_cases)
+    print("\n%d/%d cases matched" % (total - failures, total))
     return 1 if failures else 0
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Shared utility helpers (namespace wave_d).
 
 pub fn wd_dup_str(x: str) -> str {

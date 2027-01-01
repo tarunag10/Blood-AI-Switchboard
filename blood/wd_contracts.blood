@@ -1,5 +1,4 @@
 namespace switchboard
-
 // JSON contracts + text formatters for managedChanges.ts (plans, execution
 // previews, undo-all preview, dry-run diff preview, apply plan, block helpers).
 

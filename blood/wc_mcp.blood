@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Repo Memory MCP management + read-only MCP registry ports.
 // Rust sources:
 //   - src-tauri/src/tool_manager/repo_memory.rs (claude json merge, path/command resolution)
@@ -815,6 +814,16 @@ pub fn wc_parse_codex_mcp_servers(content: str) -> Vec<WcCodexServer> {
     servers
 }
 
+// Parse registry JSON with serde_json-compatible note detail on failure.
+pub fn wc_parse_registry_json(raw: str) -> Result<WcJ, str> {
+    let serr = wc_serde_json_error(raw.clone())
+    if serr.len() > 0u64 { return .Err(serr) }
+    match wc_parse(raw) {
+        .Ok(v) => .Ok(v)
+        .Err(at) => .Err("invalid json at ${at}")
+    }
+}
+
 pub fn wc_build_registry(home: str) -> WcMcpSnapshot needs { std.sys.Fs } {
     let servers: Vec<WcMcpServerEntry> = Vec.new<WcMcpServerEntry>()
     let clients: Vec<str> = Vec.new<str>()
@@ -825,7 +834,7 @@ pub fn wc_build_registry(home: str) -> WcMcpSnapshot needs { std.sys.Fs } {
         let source = claude_json.clone()
         match wc_read_text(claude_json.clone()) {
             .Some(raw) => {
-                match wc_parse(raw) {
+                match wc_parse_registry_json(raw) {
                     .Ok(value) => {
                         wc_parse_mcp_servers_object(value.clone(), "mcpServers", "claude_code".clone(), source.clone(), mut servers)
                         match wc_field_of(value, "projects") {
@@ -871,7 +880,7 @@ pub fn wc_build_registry(home: str) -> WcMcpSnapshot needs { std.sys.Fs } {
                             .None => ()
                         }
                     }
-                    .Err(at) => notes.push("could not parse ${claude_json}: invalid json at ${at}")
+                    .Err(detail) => notes.push("could not parse ${claude_json}: ${detail}")
                 }
             }
             .None => ()
@@ -883,9 +892,9 @@ pub fn wc_build_registry(home: str) -> WcMcpSnapshot needs { std.sys.Fs } {
         let source = claude_settings.clone()
         match wc_read_text(claude_settings.clone()) {
             .Some(raw) => {
-                match wc_parse(raw) {
+                match wc_parse_registry_json(raw) {
                     .Ok(value) => wc_parse_mcp_servers_object(value, "mcpServers", "claude_code".clone(), source, mut servers)
-                    .Err(at) => notes.push("could not parse ${claude_settings}: invalid json at ${at}")
+                    .Err(detail) => notes.push("could not parse ${claude_settings}: ${detail}")
                 }
             }
             .None => ()
@@ -931,9 +940,9 @@ pub fn wc_build_registry(home: str) -> WcMcpSnapshot needs { std.sys.Fs } {
         let source = opencode_config.clone()
         match wc_read_text(opencode_config.clone()) {
             .Some(raw) => {
-                match wc_parse(raw) {
+                match wc_parse_registry_json(raw) {
                     .Ok(value) => wc_parse_opencode(value, source, mut servers)
-                    .Err(at) => notes.push("could not parse ${opencode_config}: invalid json at ${at}")
+                    .Err(detail) => notes.push("could not parse ${opencode_config}: ${detail}")
                 }
             }
             .None => ()

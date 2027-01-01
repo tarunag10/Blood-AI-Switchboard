@@ -1,0 +1,312 @@
+namespace switchboard
+// Codex SQLite thread-provider retagging (codex_threads.rs) over bsqlite.
+
+pub struct WaRetagReport {
+    pub path: str,
+    pub from_provider: str,
+    pub to_provider: str,
+    pub rows_changed: u64,
+    pub backup_path: Option<str>,
+    pub skipped_reason: Option<str>,
+}
+
+pub struct WaRetagRun {
+    pub mode: str,
+    pub reports: Vec<WaRetagReport>,
+}
+
+pub fn wa_codex_state_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    let codex = wa_codex_home()
+    out.push(wa_joinp(codex.clone(), "sqlite"))
+    out.push(codex)
+    out
+}
+
+pub fn wa_codex_store_version(path: str) -> Option<u64> {
+    let name = wa_basename(path.clone())
+    if !wa_starts_at(name.clone(), 0, "state_") { return .None }
+    if !wa_ends_with_str(name.clone(), ".sqlite") { return .None }
+    let inner = name[6u64..name.len() - 7u64]
+    if inner.len() == 0u64 { return .None }
+    loop (i: u64 = 0) {
+        if i >= inner.len() { break }
+        let b = inner.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        continue(i + 1)
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(inner)?) } catch { e => .None }
+    parsed
+}
+
+fn wa_ends_with_str(s: str, suffix: str) -> bool {
+    let n = suffix.len()
+    if s.len() < n { return false }
+    wa_starts_at(s, s.len() - n, suffix)
+}
+
+pub fn wa_discover_codex_state_dbs() -> Vec<WaStateDb> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<WaStateDb> = Vec.new<WaStateDb>()
+    let dirs = wa_codex_state_dirs()
+    loop (d: u64 = 0) {
+        if d >= dirs.len() { break }
+        let names = wa_list_names(dirs[d].clone())
+        loop (i: u64 = 0) {
+            if i >= names.len() { break }
+            let path = wa_joinp(dirs[d].clone(), names[i].clone())
+            match wa_codex_store_version(path.clone()) {
+                .Some(v) => {
+                    let seen = false
+                    loop (k: u64 = 0) {
+                        if k >= out.len() { break }
+                        if out[k].path == path { seen = true; break }
+                        continue(k + 1)
+                    }
+                    if !seen { out.push(move WaStateDb { path: path, version: v }) }
+                }
+                .None => {}
+            }
+            continue(i + 1)
+        }
+        continue(d + 1)
+    }
+    out
+}
+
+pub struct WaStateDb {
+    pub path: str,
+    pub version: u64,
+}
+
+pub fn wa_codex_sqlite_store_expected() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dirs = wa_codex_state_dirs()
+    if wa_path_exists(wa_joinp(dirs[0].clone(), "")) && wa_is_dir(dirs[0].clone()) { return true }
+    loop (d: u64 = 0) {
+        if d >= dirs.len() { break }
+        let names = wa_list_names(dirs[d].clone())
+        loop (i: u64 = 0) {
+            if i >= names.len() { break }
+            if wa_starts_at(names[i].clone(), 0, "state_") && wa_ends_with_str(names[i].clone(), ".sqlite") {
+                return true
+            }
+            continue(i + 1)
+        }
+        continue(d + 1)
+    }
+    false
+}
+
+fn wa_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(path)?; true } catch { e => false }
+}
+
+pub fn wa_codex_retag_settings_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    wa_joinp(wa_joinp(wa_app_data_dir(), "config"), "codex-retagging.json")
+}
+
+pub fn wa_codex_retag_mode() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let path = wa_codex_retag_settings_path()
+    if !wa_path_exists(path.clone()) { return "ask".clone() }
+    let raw = match wa_read_text(path.clone()) {
+        .Some(r) => r,
+        .None => return "ask".clone(),
+    }
+    match wa_retag_settings_parse_error(raw.clone()) {
+        .Some(err) => {
+            wa_log_warn("mac_ai_switchboard_lib::codex_threads", "codex retag: reading ${path} failed, falling back to ask mode: ${err}")
+            return "ask".clone()
+        }
+        .None => {}
+    }
+    match wa_json_parse(raw) {
+        .Some(v) => {
+            match wa_jget(v, "codexThreadRetagging") {
+                .Some(fv) => match wa_jstr(fv) {
+                    .Some(s) => {
+                        if s == "enabled" { return "enabled".clone() }
+                        if s == "disabled" { return "disabled".clone() }
+                        "ask".clone()
+                    }
+                    .None => "ask".clone(),
+                },
+                .None => "ask".clone(),
+            }
+        }
+        .None => "ask".clone(),
+    }
+}
+
+fn wa_retag_mode_debug(mode: str) -> str {
+    if mode == "enabled" { "Enabled".clone() }
+    else if mode == "disabled" { "Disabled".clone() }
+    else { "Ask".clone() }
+}
+
+fn wa_codex_backup_stamp() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let t = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(t)
+    std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+}
+
+fn wa_codex_backup_path(path: str) -> str needs { std.sys.Clock } {
+    let name = wa_basename(path.clone())
+    let base = if name.len() == 0u64 { "state.sqlite".clone() } else { name }
+    "${path}.switchboard-backup-${wa_codex_backup_stamp()}"
+}
+
+fn wa_cell_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rows.cell(r, c) {
+        .Some(v) => match v {
+            .Text(b) => std.text.from_utf8_slice(b) ?? "",
+            _ => "",
+        }
+        .None => "",
+    }
+}
+
+pub fn wa_retag_one_codex_db(path: str, from: str, to: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let db = try { bsqlite.Database.open_rw(path.clone())? } catch { e => return .Err("unable to open database file".clone()) }
+    defer bsqlite.Database.close(move db)
+    let trows = try { db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads'")? } catch { e => return .Err("database disk image is malformed".clone()) }
+    let has_table = trows.len() > 0u64
+    if !has_table { return .Ok(0u64) }
+    let cols = try { db.query("PRAGMA table_info(threads)")? } catch { e => return .Err("database disk image is malformed".clone()) }
+    let has_column = false
+    loop (r: u64 = 0) {
+        if r >= cols.len() { break }
+        if wa_cell_str(cols.clone(), r, 1u64) == "model_provider" { has_column = true; break }
+        continue(r + 1)
+    }
+    if !has_column { return .Ok(0u64) }
+    let params: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+    params.push(bsqlite.OwnedVal.text(from.clone()))
+    params.push(bsqlite.OwnedVal.text(to.clone()))
+    let changed = try { db.exec_params("UPDATE threads SET model_provider = ?2 WHERE model_provider = ?1", params.view_of())? } catch { e => return .Err("database is locked".clone()) }
+    if changed < 0i64 { return .Ok(0u64) }
+    .Ok(changed.to_u64())
+}
+
+fn wa_skip_report(path: str, from: str, to: str, reason: str) -> WaRetagReport {
+    WaRetagReport { path: path.clone(), from_provider: from.clone(), to_provider: to.clone(), rows_changed: 0u64, backup_path: .None, skipped_reason: .Some(reason.clone()) }
+}
+
+fn wa_debug_paths(dirs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    loop (i: u64 = 0) {
+        if i >= dirs.len() { break }
+        if i > 0u64 { out.push_str(", ") }
+        out.push_byte(34u8)
+        out.push_str(dirs[i])
+        out.push_byte(34u8)
+        continue(i + 1)
+    }
+    out.push_byte(93u8)
+    wa_bt(out)
+}
+
+pub fn wa_retag_codex_thread_providers(from: str, to: str) -> WaRetagRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let mode = wa_codex_retag_mode()
+    let reports: Vec<WaRetagReport> = Vec.new<WaRetagReport>()
+    if mode != "enabled" {
+        wa_log_info("mac_ai_switchboard_lib::codex_threads", "codex retag ${from}->${to}: skipped because mode is ${wa_retag_mode_debug(mode.clone())}")
+        return WaRetagRun { mode: mode, reports: reports }
+    }
+    let stores = wa_discover_codex_state_dbs()
+    if stores.len() == 0u64 {
+        if wa_codex_sqlite_store_expected() {
+            let dirs = wa_codex_state_dirs()
+            wa_log_warn("mac_ai_switchboard_lib::codex_threads", "codex retag ${from}->${to}: Codex is present but no state_<N>.sqlite store was found under ${wa_debug_paths(dirs)}; the history menu may split. Codex may have moved or renamed its store.")
+        }
+        return WaRetagRun { mode: mode, reports: reports }
+    }
+    loop (i: u64 = 0) {
+        if i >= stores.len() { break }
+        let path = stores[i].path.clone()
+        let version = stores[i].version
+        if version != 5u64 {
+            wa_log_warn("mac_ai_switchboard_lib::codex_threads", "codex retag: store version ${version} at ${path} is outside the known set [5]; skipping until the user explicitly restores compatibility or this version is verified.")
+            reports.push(move wa_skip_report(path.clone(), from.clone(), to.clone(), "unknown Codex store version ${version}"))
+            continue(i + 1)
+        }
+        let backup = wa_codex_backup_path(path.clone())
+        if !wa_copy_file(path.clone(), backup.clone()) {
+            let msg = "creating Codex thread DB backup ${backup}: unable to copy database file"
+            wa_log_warn("mac_ai_switchboard_lib::codex_threads", "codex retag ${from}->${to} skipped for ${path}: backup failed: ${msg}")
+            reports.push(move wa_skip_report(path.clone(), from.clone(), to.clone(), "backup failed: ${msg}"))
+            continue(i + 1)
+        }
+        match wa_retag_one_codex_db(path.clone(), from.clone(), to.clone()) {
+            .Ok(n) => {
+                if n > 0u64 {
+                    wa_log_info("mac_ai_switchboard_lib::codex_threads", "codex retag ${from}->${to}: ${n} thread(s) in ${path}")
+                }
+                reports.push(move WaRetagReport { path: path.clone(), from_provider: from.clone(), to_provider: to.clone(), rows_changed: n, backup_path: .Some(backup.clone()), skipped_reason: .None })
+            }
+            .Err(e) => {
+                wa_log_warn("mac_ai_switchboard_lib::codex_threads", "codex retag ${from}->${to} skipped for ${path}: ${e}")
+                reports.push(move wa_skip_report(path.clone(), from.clone(), to.clone(), e))
+            }
+        }
+        continue(i + 1)
+    }
+    WaRetagRun { mode: mode, reports: reports }
+}
+
+pub fn wa_retag_report_json(run: WaRetagRun) -> str {
+    let reps: Vec<WaJVal> = Vec.new<WaJVal>()
+    loop (i: u64 = 0) {
+        if i >= run.reports.len() { break }
+        let r = run.reports[i]
+        let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+        ms.push(move WaJMember { key: "path".clone(), val: WaJVal.Str(r.path.clone()) })
+        ms.push(move WaJMember { key: "fromProvider".clone(), val: WaJVal.Str(r.from_provider.clone()) })
+        ms.push(move WaJMember { key: "toProvider".clone(), val: WaJVal.Str(r.to_provider.clone()) })
+        ms.push(move WaJMember { key: "rowsChanged".clone(), val: WaJVal.Num(std.text.show(r.rows_changed)) })
+        let bp = match r.backup_path.clone() {
+            .Some(p) => WaJVal.Str(p),
+            .None => WaJVal.Null,
+        }
+        ms.push(move WaJMember { key: "backupPath".clone(), val: bp })
+        let sr = match r.skipped_reason.clone() {
+            .Some(s) => WaJVal.Str(s),
+            .None => WaJVal.Null,
+        }
+        ms.push(move WaJMember { key: "skippedReason".clone(), val: sr })
+        reps.push(move WaJVal.Obj(ms))
+        continue(i + 1)
+    }
+    let top: Vec<WaJMember> = Vec.new<WaJMember>()
+    top.push(move WaJMember { key: "mode".clone(), val: WaJVal.Str(run.mode.clone()) })
+    top.push(move WaJMember { key: "reports".clone(), val: WaJVal.Arr(reps) })
+    wa_jpretty(WaJVal.Obj(top))
+}
+
+pub fn wa_restore_codex_thread_db_backup(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !wa_path_exists(path.clone()) {
+        return .Err("Codex thread DB backup does not exist: ${path}")
+    }
+    let file_name = wa_basename(path.clone())
+    if file_name.len() == 0u64 {
+        return .Err("Invalid Codex backup path: ${path}")
+    }
+    let marker = ".switchboard-backup-"
+    let idx = match wa_find_opt(file_name.clone(), marker) {
+        .Some(p) => p,
+        .None => return .Err("Not a Switchboard Codex DB backup: ${file_name}"),
+    }
+    let original_name = file_name[0..idx].clone()
+    if original_name.len() == 0u64 {
+        return .Err("Not a Switchboard Codex DB backup: ${file_name}")
+    }
+    let parent = match wa_path_parent(path.clone()) { .Some(p) => p, .None => return .Err("Invalid Codex backup path: ${path}") }
+    let original = wa_joinp(parent, original_name)
+    if !wa_copy_file(path.clone(), original.clone()) {
+        return .Err("restoring Codex thread DB from ${path} to ${original}")
+    }
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    ms.push(move WaJMember { key: "restoredPath".clone(), val: WaJVal.Str(original.clone()) })
+    ms.push(move WaJMember { key: "backupPath".clone(), val: WaJVal.Str(path.clone()) })
+    .Ok(wa_jpretty(WaJVal.Obj(ms)))
+}

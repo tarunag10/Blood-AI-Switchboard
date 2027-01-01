@@ -224,14 +224,14 @@ pub fn we_dollar() -> str {
 
 // ---------- briefing build ----------
 
-pub fn we_build_briefing(dashboard: WeJVal, attribution_in: Vec<WeJVal>, now: str, day_key: str, timezone: str) -> WeJVal {
+pub fn we_build_briefing(dashboard: WeJVal, attribution_in: Vec<WeJVal>, now: str, day_key: str, timezone: str) -> WeJVal needs { std.sys.Clock } {
     let usage_all = we_arr(dashboard.clone(), "recentUsage".clone())
     let usage: Vec<WeJVal> = Vec.new<WeJVal>()
     loop (i: u64 = 0) {
         if i >= usage_all.len() { break }
         let ev = usage_all[i].clone()
         let ts = we_s_or(ev.clone(), "timestamp".clone(), "".clone())
-        if we_ts_day_key(ts.clone()) == day_key {
+        if we_ts_local_day_key(ts.clone()) == day_key {
             usage.push(ev.clone())
         }
         continue(i + 1)
@@ -243,7 +243,7 @@ pub fn we_build_briefing(dashboard: WeJVal, attribution_in: Vec<WeJVal>, now: st
         if j >= attribution_in.len() { break }
         let ev = attribution_in[j].clone()
         let oa = we_s_or(ev.clone(), "observedAt".clone(), "".clone())
-        if we_ts_day_key(oa) == day_key {
+        if we_ts_local_day_key(oa) == day_key {
             let id = we_s_or(ev.clone(), "id".clone(), "".clone())
             let dup = att_ids.contains(id.clone())
             if !dup {

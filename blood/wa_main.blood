@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Headless CLI entry for the remaining host-mutating AI Switchboard flags.
 
 const WA_USAGE: str = "wave_a Blood port (AI Switchboard client cleanup)\n\nUsage:\n  wave_a --disable-routing\n  wave_a --disable-rtk\n  wave_a --disable-markitdown\n  wave_a --disable-caveman\n  wave_a --uninstall-managed-config\n  wave_a --purge-logs\n  wave_a --doctor-reset\n"
@@ -102,6 +101,172 @@ pub fn wa_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cl
             }
         }
     }
+    let restore_idx: u64 = loop (i: u64 = 0) {
+        if i >= args.len() { break std.u64.MAX }
+        if args[i] == "--restore-codex-thread-db-backup" { break i }
+        continue(i + 1)
+    }
+    if restore_idx != std.u64.MAX {
+        if restore_idx + 1u64 >= args.len() {
+            std.sys.Stdio.eprintln("missing path for --restore-codex-thread-db-backup")
+            return 2u8
+        }
+        let path = args[restore_idx + 1u64]
+        match wa_restore_codex_thread_db_backup(path) {
+            .Ok(report) => {
+                let _ = wa_emit_line(report)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("failed to restore Codex thread DB backup: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if args.len() >= 1u64 && args[0] == "apply" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("missing client id for apply")
+            return 2u8
+        }
+        let client = args[1]
+        match wa_apply_client_setup(client) {
+            .Ok(report) => {
+                let _ = wa_emit_line(report)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("failed to apply client setup for ${client}: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if args.len() >= 1u64 && args[0] == "verify" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("missing client id for verify")
+            return 2u8
+        }
+        let client = args[1]
+        match wa_verify_client_setup_json(client) {
+            .Ok(report) => {
+                let _ = wa_emit_line(report)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("failed to verify client setup for ${client}: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if args.len() >= 1u64 && args[0] == "disable" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("missing client id for disable")
+            return 2u8
+        }
+        let client = args[1]
+        match wa_disable_client_setup(client) {
+            .None => {
+                let _ = wa_emit_line("disabled ${client}")
+                return 0u8
+            }
+            .Some(err) => {
+                std.sys.Stdio.eprintln("failed to disable client setup for ${client}: ${err}")
+                return 1u8
+            }
+        }
+    }
+    if args.len() >= 3u64 && args[0] == "configure" {
+        let target = args[1]
+        let arg = args[2]
+        if target == "rtk" {
+            if arg != "on" && arg != "off" {
+                std.sys.Stdio.eprintln("expected on or off for configure rtk")
+                return 2u8
+            }
+            match wa_set_rtk_enabled(arg == "on") {
+                .None => {
+                    if arg == "on" {
+                        let _ = wa_emit_line("enabled managed RTK integration".clone())
+                    } else {
+                        let _ = wa_emit_line("disabled managed RTK integration".clone())
+                    }
+                    return 0u8
+                }
+                .Some(err) => {
+                    std.sys.Stdio.eprintln("failed to configure RTK integration: ${err}")
+                    return 1u8
+                }
+            }
+        }
+        if target == "markitdown" {
+            if arg != "on" && arg != "off" {
+                std.sys.Stdio.eprintln("expected on or off for configure markitdown")
+                return 2u8
+            }
+            let shim = wa_markitdown_shim_path()
+            if arg == "on" {
+                match wa_enable_markitdown_integration() {
+                    .Ok(c) => {
+                        let _ = wa_emit_line("enabled managed MarkItDown integration changed=${wa_bool_str(c.changed.len() > 0u64)}")
+                        return 0u8
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("failed to enable MarkItDown integration: ${err}")
+                        return 1u8
+                    }
+                }
+            } else {
+                let changed = wa_disable_markitdown_integration(shim)
+                let _ = wa_emit_line("disabled managed MarkItDown integration changed=${wa_bool_str(changed)}")
+                return 0u8
+            }
+        }
+        if target == "caveman" {
+            if arg != "on" && arg != "off" {
+                std.sys.Stdio.eprintln("expected on or off for configure caveman")
+                return 2u8
+            }
+            if arg == "on" {
+                let level = if args.len() >= 4u64 { args[3].clone() } else { "scoped".clone() }
+                match wa_enable_caveman_integration(level) {
+                    .Ok(c) => {
+                        let _ = wa_emit_line("enabled managed Caveman integration changed=${wa_bool_str(c.changed.len() > 0u64)}")
+                        return 0u8
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("failed to enable Caveman integration: ${err}")
+                        return 1u8
+                    }
+                }
+            } else {
+                let changed = wa_disable_caveman_integration()
+                let _ = wa_emit_line("disabled managed Caveman integration changed=${wa_bool_str(changed)}")
+                return 0u8
+            }
+        }
+        if target == "codex-retag" {
+            match wa_set_codex_retag_mode(arg) {
+                .None => {
+                    let _ = wa_emit_line("codex thread retagging mode set to ${arg}")
+                    return 0u8
+                }
+                .Some(err) => {
+                    std.sys.Stdio.eprintln("failed to configure codex thread retagging: ${err}")
+                    return 1u8
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("unknown configure target: ${target}")
+        return 2u8
+    }
+    if args.len() >= 1u64 && args[0] == "retag-codex-threads" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: wave_a retag-codex-threads <from> <to>")
+            return 2u8
+        }
+        let run = wa_retag_codex_thread_providers(args[1], args[2])
+        let _ = wa_emit_line(wa_retag_report_json(run))
+        return 0u8
+    }
     if args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
         let _ = wa_emit_line(WA_USAGE.clone())
         return 0u8
@@ -109,4 +274,3 @@ pub fn wa_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     let _ = wa_emit_line(WA_USAGE.clone())
     2u8
 }
-

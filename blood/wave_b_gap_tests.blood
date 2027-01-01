@@ -1,0 +1,640 @@
+namespace switchboard
+// Tests for the wave-b gap-closing additions: analytics local day keys,
+// Token X-Ray live projection/coalescer state, semantic quality verdict model,
+// and exact-cache service state/migration/counters.
+
+// ---------------- analytics local day key ----------------
+
+test "local day key formats local calendar date" {
+    provide { std.sys.Host } {
+        let ts = t_ts("2023-11-14T23:30:00Z")
+        let key = wb_local_day_key(ts)
+        assert key.len() == 10u64
+        assert key.byte(4u64) == 45u8
+        assert key.byte(7u64) == 45u8
+        assert wb_local_day_key_at_offset(ts, 0i64) == "2023-11-14"
+    }
+}
+
+test "day key offset crosses midnight east and west" {
+    let ts = t_ts("2023-11-14T23:30:00Z")
+    assert wb_local_day_key_at_offset(ts, 3600i64) == "2023-11-15"
+    assert wb_local_day_key_at_offset(ts, -18000i64) == "2023-11-14"
+    let early = t_ts("2023-11-15T00:30:00Z")
+    assert wb_local_day_key_at_offset(early, -7200i64) == "2023-11-14"
+    assert wb_local_day_key_at_offset(early, 19800i64) == "2023-11-15"
+}
+
+test "is today compares calendar keys" {
+    let ts = t_ts("2023-11-14T23:30:00Z")
+    assert wb_is_today_at_offset(ts, "2023-11-15", 3600i64)
+    assert !wb_is_today_at_offset(ts, "2023-11-14", 3600i64)
+    assert wb_is_today_at_offset(ts, "2023-11-14", 0i64)
+    assert !wb_is_today_at_offset(ts, "2023-11-15", 0i64)
+}
+
+test "utc day key fallback matches civil date math" {
+    assert wb_utc_day_key(t_ts("2024-02-29T12:00:00Z")) == "2024-02-29"
+    assert wb_utc_day_key(t_ts("2023-01-01T00:00:00Z")) == "2023-01-01"
+    assert wb_utc_day_key(t_ts("2023-12-31T23:59:59Z")) == "2023-12-31"
+}
+
+// ---------------- token xray live projection and coalescer ----------------
+
+test "live update json matches snapshot projection fields" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u.push(t_usage("https://api.openai.com/gpt-4o", 96_000u64, 8_000u64))
+    let snap = wb_xray_build(wb_t_input(u, Vec.new<WbAttributionEvent>()))
+    let update = wb_xray_live_projection(snap, 7u64)
+    let text = wb_xray_live_update_json(update)
+    assert text.contains("\"revision\":7")
+    assert text.contains("\"metrics\":{\"inputTokens\"")
+    assert text.contains("\"contextPressure\":{\"usedTokens\":104000")
+    assert !text.contains("\"sources\"")
+    assert !text.contains("\"anomalies\"")
+    assert update.timeline.len() == 1u64
+    assert update.metrics_json.contains("\"value\":96000.0")
+}
+
+test "coalescer state round trips through json" {
+    let c = wb_coalescer_new()
+    let raw0 = wb_coalescer_state_json(c.clone())
+    assert raw0 == "{\"lastFingerprint\":null}"
+    let restored0 = wb_coalescer_from_state_json(raw0)
+    assert restored0.last_fingerprint is .None
+    let c2 = wb_coalescer_from_state_json("{\"lastFingerprint\":\"abc123\"}")
+    match c2.last_fingerprint {
+        .Some(fp) => assert fp == "abc123"
+        .None => assert false
+    }
+}
+
+test "coalescer state file carries suppression across processes" {
+    let u: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u.push(t_usage("https://api.openai.com/gpt-4o", 10u64, 2u64))
+    let snap = wb_xray_build(wb_t_input(u.clone(), Vec.new<WbAttributionEvent>()))
+    let c = wb_coalescer_new()
+    let first = wb_coalescer_project(mut c, snap.clone(), 1u64)
+    assert first is .Some
+    let raw = wb_coalescer_state_json(c)
+    let c2 = wb_coalescer_from_state_json(raw)
+    let second = wb_coalescer_project(mut c2, snap, 2u64)
+    assert second is .None
+}
+
+test "coalescer malformed state defaults to empty" {
+    let c = wb_coalescer_from_state_json("{not json")
+    assert c.last_fingerprint is .None
+    let c2 = wb_coalescer_from_state_json("{\"lastFingerprint\":7}")
+    assert c2.last_fingerprint is .None
+}
+
+// ---------------- semantic quality verdict model ----------------
+
+fn t_benchmark() -> WbSemQualityBenchmark {
+    WbSemQualityBenchmark {
+        measured: true, sample_count: 200u64, true_positive_hits: 100u64,
+        false_positive_hits: 2u64, successful_cached_tasks: 99u64, unsafe_hits: 0u64,
+    }
+}
+
+test "quality verdict ready only with verified representation" {
+    let b = t_benchmark()
+    let ready = wb_sem_quality_verdict(.Some(t_sem_lookup().representation), b.clone())
+    assert ready.benchmark_passes
+    assert ready.promotion_ready
+    assert ready.representation_verified
+    assert ready.reasons.len() == 0u64
+    let missing = wb_sem_quality_verdict(.None, b.clone())
+    assert missing.benchmark_passes
+    assert !missing.promotion_ready
+    assert !missing.representation_verified
+    assert missing.reasons.len() == 1u64
+    assert missing.reasons[0u64] == "representation_missing"
+    let unverified = t_sem_lookup().representation
+    unverified.provider_verified = false
+    let bad = wb_sem_quality_verdict(.Some(unverified), b)
+    assert bad.benchmark_passes
+    assert !bad.promotion_ready
+    assert bad.reasons[0u64] == "invalid_representation"
+}
+
+test "quality verdict records every failing gate reason" {
+    let b = WbSemQualityBenchmark {
+        measured: false, sample_count: 99u64, true_positive_hits: 10u64,
+        false_positive_hits: 20u64, successful_cached_tasks: 1u64, unsafe_hits: 2u64,
+    }
+    let v = wb_sem_quality_verdict(.None, b)
+    assert !v.benchmark_passes
+    assert !v.promotion_ready
+    assert v.reasons.len() == 6u64
+    assert v.reasons[0u64] == "not_measured"
+    assert v.reasons[1u64] == "insufficient_samples"
+    assert v.reasons[2u64] == "unsafe_hits"
+    assert v.reasons[3u64] == "hit_precision_below_98_percent"
+    assert v.reasons[4u64] == "successful_cached_tasks_below_98_percent"
+    assert v.reasons[5u64] == "representation_missing"
+}
+
+test "quality verdict parses fixtures and nested benchmark shape" {
+    let raw = "{\"measured\":true,\"sampleCount\":200,\"truePositiveHits\":100,\"falsePositiveHits\":2,\"successfulCachedTasks\":99,\"unsafeHits\":0,\"representation\":{\"encoderId\":\"encoder\",\"encoderVersion\":\"1\",\"providerImplementationFingerprint\":\"sha256:provider\",\"providerVerified\":true,\"quantizedEmbedding\":[100,50,25],\"sourceFingerprint\":\"query\"}}"
+    let root = wb_parse(raw).unwrap_or(WbJ.Null)
+    match wb_sem_quality_verdict_from_j(root) {
+        .Ok(v) => {
+            assert v.benchmark_passes
+            assert v.promotion_ready
+            assert v.representation_verified
+            assert wb_sem_quality_verdict_json(v) == "{\"benchmarkPasses\":true,\"promotionReady\":true,\"representationVerified\":true,\"reasons\":[]}"
+        }
+        .Err(_) => assert false
+    }
+    let nested = wb_parse("{\"benchmark\":{\"measured\":false,\"sampleCount\":0,\"truePositiveHits\":0,\"falsePositiveHits\":0,\"successfulCachedTasks\":0,\"unsafeHits\":1}}").unwrap_or(WbJ.Null)
+    match wb_sem_quality_verdict_from_j(nested) {
+        .Ok(v) => {
+            assert !v.benchmark_passes
+            assert !v.promotion_ready
+            assert v.reasons[0u64] == "not_measured"
+            assert v.reasons[2u64] == "unsafe_hits"
+        }
+        .Err(_) => assert false
+    }
+    let malformed = wb_parse("{\"measured\":true}").unwrap_or(WbJ.Null)
+    assert wb_sem_quality_verdict_from_j(malformed) is .Err
+}
+
+test "quality verdict boundary percentages at 98 percent" {
+    let pass = WbSemQualityBenchmark {
+        measured: true, sample_count: 100u64, true_positive_hits: 980u64,
+        false_positive_hits: 20u64, successful_cached_tasks: 980u64, unsafe_hits: 0u64,
+    }
+    assert wb_sem_quality_benchmark_passes(pass.clone())
+    let low = WbSemQualityBenchmark {
+        measured: true, sample_count: 100u64, true_positive_hits: 979u64,
+        false_positive_hits: 21u64, successful_cached_tasks: 979u64, unsafe_hits: 0u64,
+    }
+    assert !wb_sem_quality_benchmark_passes(low)
+}
+
+// ---------------- exact cache service state ----------------
+
+test "service state file defaults when missing or malformed" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        let missing = wb_service_state_read("/missing.json")
+        assert !missing.enabled
+        assert !missing.semantic_v2_enabled
+        assert missing.hits == 0u64
+        let bad = wb_service_state_from_json("{not json")
+        assert !bad.enabled
+        let shape = wb_service_state_from_json("{\"version\":\"x\",\"enabled\":true}")
+        assert !shape.enabled
+        let partial = wb_service_state_from_json("{\"version\":1,\"enabled\":true,\"semanticV2Enabled\":true,\"hits\":3}")
+        assert partial.enabled
+        assert partial.semantic_v2_enabled
+        assert partial.hits == 3u64
+        assert partial.misses == 0u64
+        let snake = wb_service_state_from_json("{\"version\":2,\"enabled\":false,\"semantic_v2_enabled\":true,\"hits\":9,\"read_failures\":2}")
+        assert snake.semantic_v2_enabled
+        assert snake.hits == 9u64
+        assert snake.read_failures == 2u64
+    }
+    }
+}
+
+test "service state json round trips version 2" {
+    provide { std.sys.Host } {
+    let st = WbServiceState {
+        version: 2u8, enabled: true, semantic_v2_enabled: false,
+        hits: 4u64, misses: 5u64, read_failures: 1u64, write_failures: 2u64,
+    }
+    let raw = wb_service_state_json(st)
+    assert raw == "{\"version\":2,\"enabled\":true,\"semantic_v2_enabled\":false,\"hits\":4,\"misses\":5,\"read_failures\":1,\"write_failures\":2}"
+    let back = wb_service_state_from_json(raw)
+    assert back.enabled
+    assert back.hits == 4u64
+    assert back.misses == 5u64
+    assert back.read_failures == 1u64
+    assert back.write_failures == 2u64
+    }
+}
+
+test "service open migrates legacy v2 state off and persists counters across reopen" {
+    provide { std.sys.Host } {
+    let root = std.r#test.TempDir.with_prefix("wb-svc")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let base = std.r#test.TempDir.path(root).clone()
+    let db_path = "${base}/semantic-cache.sqlite3"
+    let state_path = "${base}/semantic-cache.json"
+    let _ = wb_service_state_write(state_path.clone(), WbServiceState {
+        version: 1u8, enabled: true, semantic_v2_enabled: true,
+        hits: 0u64, misses: 0u64, read_failures: 0u64, write_failures: 0u64,
+    })
+    let svc = match wb_service_open(db_path.clone(), state_path.clone(), 1_000i64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert svc.enabled
+    assert !svc.semantic_v2_enabled
+    assert svc.hits == 0u64
+    let req = t_sc_request("hello", 0.0)
+    let put_ok = wb_service_put(mut svc, req.clone(), t_response(), 1_000i64)
+    assert put_ok
+    let hit = wb_service_get(mut svc, req.clone(), 1_000i64)
+    assert hit is .Some
+    let miss = wb_service_get(mut svc, t_sc_request("different", 0.0), 1_010i64)
+    assert miss is .None
+    assert svc.hits == 1u64
+    assert svc.misses == 1u64
+    let status = wb_service_status(mut svc, 1_010i64)
+    assert status.entries == 1u64
+    assert status.hits == 1u64
+    assert status.misses == 1u64
+    assert status.storage_available
+    assert status.evidence == "local-observed-exact-replay"
+    assert status.read_failures == 0u64
+    assert status.write_failures == 0u64
+    assert status.policy == "exact-v1"
+    let diag = wb_service_diagnostics(mut svc, 1_010i64)
+    assert diag.product_name == "Exact Response Cache"
+    assert diag.exact_match_only
+    assert diag.namespaces.len() == 1u64
+    assert diag.namespaces[0u64].namespace_id.starts_with("sha256:")
+    assert diag.clear_action.command == "clear_response_cache"
+    assert diag.clear_action.confirmation_phrase == "clear exact response cache"
+    assert !diag.clear_action.restore_available
+    assert !diag.clear_action.has_restore_command
+    assert diag.bypass_rules.len() == 8u64
+    assert diag.safety_rules.len() == 6u64
+    // Reopen: enabled flag, migration and counters persisted in state JSON.
+    let reopened = match wb_service_open(db_path.clone(), state_path.clone(), 1_010i64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert reopened.enabled
+    assert !reopened.semantic_v2_enabled
+    assert reopened.hits == 1u64
+    assert reopened.misses == 1u64
+    let st = wb_service_state_read(state_path.clone())
+    assert st.version == 2u8
+    assert !st.semantic_v2_enabled
+    assert st.hits == 1u64
+    assert st.misses == 1u64
+    }
+}
+
+test "service clear requires confirmation and keeps enabled state" {
+    provide { std.sys.Host } {
+    let root = std.r#test.TempDir.with_prefix("wb-svc-clear")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let base = std.r#test.TempDir.path(root).clone()
+    let svc0 = match wb_service_open("${base}/db.sqlite3", "${base}/semantic-cache.json", 1_000i64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    match wb_service_set_enabled(mut svc0, true) {
+        .Ok(()) => ()
+        .Err(_) => assert false
+    }
+    let req = t_sc_request("hello", 0.0)
+    let _ = wb_service_put(mut svc0, req.clone(), t_response(), 1_000i64)
+    assert wb_service_get(mut svc0, req.clone(), 1_000i64) is .Some
+    match wb_service_clear_confirmed(mut svc0, "wrong".clone(), 1_000i64) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("Type \"clear exact response cache\"")
+    }
+    match wb_service_clear_confirmed(mut svc0, "clear exact response cache".clone(), 1_000i64) {
+        .Ok(r) => {
+            assert r.receipt.entries_cleared == 1u64
+            assert !r.receipt.restore_available
+            assert r.diagnostics.entries == 0u64
+            assert r.diagnostics.enabled
+        }
+        .Err(_) => assert false
+    }
+    assert svc0.enabled
+    assert wb_service_get(mut svc0, req, 1_000i64) is .None
+    }
+}
+
+test "service v2 cannot be re-enabled and disabled service bypasses" {
+    provide { std.sys.Host } {
+    let root = std.r#test.TempDir.with_prefix("wb-svc-v2")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let base = std.r#test.TempDir.path(root).clone()
+    let svc0 = match wb_service_open("${base}/db.sqlite3", "${base}/semantic-cache.json", 1_000i64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert !wb_service_enabled(svc0.clone())
+    let req = t_sc_request("hello", 0.0)
+    // Disabled service: put is a no-op true, get misses without touching counters.
+    assert wb_service_put(mut svc0, req.clone(), t_response(), 1_000i64)
+    assert wb_service_get(mut svc0, req.clone(), 1_000i64) is .None
+    assert svc0.misses == 0u64
+    match wb_service_set_semantic_v2_enabled(mut svc0, true) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("unavailable")
+    }
+    match wb_service_set_semantic_v2_enabled(mut svc0, false) {
+        .Ok(()) => ()
+        .Err(_) => assert false
+    }
+    assert !svc0.semantic_v2_enabled
+    }
+}
+
+test "service namespace clear confirmed and bypass rules fail closed" {
+    provide { std.sys.Host } {
+    let root = std.r#test.TempDir.with_prefix("wb-svc-ns")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let base = std.r#test.TempDir.path(root).clone()
+    let svc0 = match wb_service_open("${base}/db.sqlite3", "${base}/semantic-cache.json", 1_000i64) {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    match wb_service_set_enabled(mut svc0, true) {
+        .Ok(()) => ()
+        .Err(_) => assert false
+    }
+    let req = t_sc_request("hello", 0.0)
+    let _ = wb_service_put(mut svc0, req.clone(), t_response(), 1_000i64)
+    assert wb_service_get(mut svc0, req.clone(), 1_000i64) is .Some
+    let bad = WbServiceNamespaceClearRequest {
+        provider: "local".clone(), model: "m".clone(), account: "a".clone(),
+        workspace: "w".clone(), policy: "p".clone(), confirmation_phrase: "nope".clone(),
+    }
+    match wb_service_clear_namespace_confirmed(mut svc0, bad, 1_000i64) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("Type \"clear cache namespace\"")
+    }
+    let good = WbServiceNamespaceClearRequest {
+        provider: "local".clone(), model: "m".clone(), account: "a".clone(),
+        workspace: "w".clone(), policy: "p".clone(),
+        confirmation_phrase: "clear cache namespace".clone(),
+    }
+    match wb_service_clear_namespace_confirmed(mut svc0, good, 1_010i64) {
+        .Ok(stats) => {
+            assert stats.len() == 1u64
+            assert stats[0u64].entries == 0u64
+        }
+        .Err(_) => assert false
+    }
+    let before = svc0.hits
+    let streaming = t_sc_request("hello", 0.0)
+    streaming.streaming = true
+    assert wb_service_get(mut svc0, streaming.clone(), 1_010i64) is .None
+    assert svc0.hits == before
+    let marked = t_response()
+    marked.no_cache = true
+    assert wb_service_put(mut svc0, req.clone(), marked, 1_010i64)
+    assert wb_service_get(mut svc0, req, 1_010i64) is .None
+    }
+}
+
+// ---------------- DashboardState-shaped input ----------------
+
+fn t_dashboard_state_json() -> str {
+    "{\"appVersion\":\"1.2.3\",\"launchExperience\":\"dashboard\",\"bootstrapComplete\":true,\"pythonRuntimeInstalled\":false,\"lifetimeRequests\":3,\"lifetimeEstimatedSavingsUsd\":1.25,\"lifetimeEstimatedTokensSaved\":125,\"sessionRequests\":1,\"sessionEstimatedSavingsUsd\":0.5,\"sessionEstimatedTokensSaved\":25,\"sessionSavingsPct\":20.0,\"outputReduction\":null,\"dailySavings\":[],\"hourlySavings\":[],\"savingsHistoryLoaded\":true,\"tools\":[],\"clients\":[],\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2023-11-14T22:13:20Z\",\"client\":\"codex?token=x\",\"workspace\":\"/private/ws\",\"upstreamTarget\":\"https://api.openai.com/gpt-4o\",\"stages\":[{\"stageId\":\"s1\",\"stageName\":\"n\",\"applied\":true,\"estimatedTokensSaved\":5,\"addedLatencyMs\":1,\"notes\":[]}],\"estimatedInputTokens\":96000,\"estimatedOutputTokens\":8000,\"estimatedCostSavingsUsd\":0.0,\"latencyMs\":12,\"outcome\":\"success\"}],\"insights\":[{\"id\":\"i1\",\"category\":\"savings\",\"severity\":\"warning\",\"title\":\"Warn\",\"recommendation\":\"r\",\"evidence\":\"e\",\"relatedWorkspace\":null}],\"requiredTermsVersion\":1,\"acceptedTermsVersion\":1,\"termsUrl\":\"https://example.test/terms\",\"now\":\"2023-11-14T22:13:50Z\"}"
+}
+
+test "dashboard state parses usage and insights into snapshot" {
+    let root = wb_parse(t_dashboard_state_json()).unwrap_or(WbJ.Null)
+    let inp = match wb_parse_dashboard_state(root, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(i) => i
+        .Err(_) => { assert false; return }
+    }
+    let snap = wb_xray_build(inp)
+    assert snap.has_model
+    assert snap.model == "gpt-4o"
+    assert snap.has_agent
+    assert snap.agent == "Codex"
+    assert snap.has_provider
+    assert snap.provider == "OpenAI"
+    assert snap.freshness == "live"
+    match snap.input_tokens.value { .Some(v) => assert v == 96000.0, .None => assert false }
+    match snap.saved_tokens.value { .Some(v) => assert v == 0.0, .None => assert false }
+    assert snap.anomalies.len() == 1u64
+    assert snap.anomalies[0u64].severity == "warning"
+    assert snap.anomalies[0u64].message == "Warn"
+    assert snap.timeline.len() == 1u64
+}
+
+test "dashboard state accepts xray extension keys" {
+    let raw = "{\"appVersion\":\"1.2.3\",\"launchExperience\":\"dashboard\",\"bootstrapComplete\":true,\"pythonRuntimeInstalled\":false,\"lifetimeRequests\":0,\"lifetimeEstimatedSavingsUsd\":0.0,\"lifetimeEstimatedTokensSaved\":0,\"sessionRequests\":0,\"sessionEstimatedSavingsUsd\":0.0,\"sessionEstimatedTokensSaved\":0,\"sessionSavingsPct\":0.0,\"outputReduction\":null,\"dailySavings\":[],\"hourlySavings\":[],\"savingsHistoryLoaded\":false,\"tools\":[],\"clients\":[],\"recentUsage\":[],\"insights\":[],\"requiredTermsVersion\":0,\"acceptedTermsVersion\":0,\"termsUrl\":\"\",\"attribution\":[{\"schemaVersion\":1,\"id\":\"a1\",\"observedAt\":\"2023-11-14T22:13:20Z\",\"scope\":\"session\",\"source\":\"repo_intelligence\",\"confidence\":\"measured\",\"deltaTokensSaved\":42,\"deltaUsd\":0.5,\"totalTokensSent\":100,\"requestDelta\":1,\"evidence\":[\"fixture\"]}],\"cacheMetrics\":{\"promptTokens\":1,\"completionTokens\":2,\"cacheCreationTokens\":3,\"cacheReadTokens\":4,\"observedAt\":\"2023-11-14T22:13:20Z\"},\"headroomProviderBilled\":{\"sent\":1000,\"saved\":250},\"contentClass\":{\"toolResultTokens\":7,\"historyTokens\":8,\"userMessageTokens\":9},\"now\":\"2023-11-14T22:13:50Z\"}"
+    let root = wb_parse(raw).unwrap_or(WbJ.Null)
+    let inp = match wb_parse_dashboard_state(root, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(i) => i
+        .Err(_) => { assert false; return }
+    }
+    let snap = wb_xray_build(inp)
+    match snap.avoided_tokens.value { .Some(v) => assert v == 42.0, .None => assert false }
+    match snap.cache_read_tokens.value { .Some(v) => assert v == 4.0, .None => assert false }
+    match snap.provider_billed_baseline_tokens.value { .Some(v) => assert v == 1250.0, .None => assert false }
+    match snap.compression_tool_result_tokens.value { .Some(v) => assert v == 7.0, .None => assert false }
+    assert snap.sources.len() == 1u64
+    assert snap.sources[0u64].source == "RepoIntelligence"
+}
+
+test "dashboard state rejects missing and malformed fields" {
+    let missing = wb_parse("{\"launchExperience\":\"dashboard\"}").unwrap_or(WbJ.Null)
+    match wb_parse_dashboard_state(missing, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "missing dashboardState.appVersion"
+    }
+    let bad_launch = wb_parse("{\"appVersion\":\"1\",\"launchExperience\":\"bogus\"}").unwrap_or(WbJ.Null)
+    match wb_parse_dashboard_state(bad_launch, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "bad dashboardState.launchExperience"
+    }
+    let bad_out = wb_parse("{\"appVersion\":\"1\",\"launchExperience\":\"dashboard\",\"bootstrapComplete\":true,\"pythonRuntimeInstalled\":false,\"lifetimeRequests\":0,\"lifetimeEstimatedSavingsUsd\":0.0,\"lifetimeEstimatedTokensSaved\":0,\"sessionRequests\":0,\"sessionEstimatedSavingsUsd\":0.0,\"sessionEstimatedTokensSaved\":0,\"sessionSavingsPct\":0.0,\"outputReduction\":{\"method\":\"x\"},\"dailySavings\":[],\"hourlySavings\":[],\"savingsHistoryLoaded\":false,\"tools\":[],\"clients\":[],\"recentUsage\":[],\"insights\":[],\"requiredTermsVersion\":0,\"acceptedTermsVersion\":0,\"termsUrl\":\"\"}").unwrap_or(WbJ.Null)
+    match wb_parse_dashboard_state(bad_out, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "missing outputReduction.reductionPercent"
+    }
+}
+
+test "dashboard state rejects bad usage event shapes" {
+    let bad_ts = wb_parse("{\"appVersion\":\"1\",\"launchExperience\":\"dashboard\",\"bootstrapComplete\":true,\"pythonRuntimeInstalled\":false,\"lifetimeRequests\":0,\"lifetimeEstimatedSavingsUsd\":0.0,\"lifetimeEstimatedTokensSaved\":0,\"sessionRequests\":0,\"sessionEstimatedSavingsUsd\":0.0,\"sessionEstimatedTokensSaved\":0,\"sessionSavingsPct\":0.0,\"outputReduction\":null,\"dailySavings\":[],\"hourlySavings\":[],\"savingsHistoryLoaded\":false,\"tools\":[],\"clients\":[],\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"nope\",\"client\":\"c\",\"workspace\":\"w\",\"upstreamTarget\":\"t\",\"stages\":[],\"estimatedInputTokens\":1,\"estimatedOutputTokens\":1,\"estimatedCostSavingsUsd\":0.0,\"latencyMs\":1,\"outcome\":\"success\"}],\"insights\":[],\"requiredTermsVersion\":0,\"acceptedTermsVersion\":0,\"termsUrl\":\"\"}").unwrap_or(WbJ.Null)
+    match wb_parse_dashboard_state(bad_ts, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "bad recentUsage[0].timestamp"
+    }
+    let bad_outcome = wb_parse("{\"appVersion\":\"1\",\"launchExperience\":\"dashboard\",\"bootstrapComplete\":true,\"pythonRuntimeInstalled\":false,\"lifetimeRequests\":0,\"lifetimeEstimatedSavingsUsd\":0.0,\"lifetimeEstimatedTokensSaved\":0,\"sessionRequests\":0,\"sessionEstimatedSavingsUsd\":0.0,\"sessionEstimatedTokensSaved\":0,\"sessionSavingsPct\":0.0,\"outputReduction\":null,\"dailySavings\":[],\"hourlySavings\":[],\"savingsHistoryLoaded\":false,\"tools\":[],\"clients\":[],\"recentUsage\":[{\"id\":\"u1\",\"timestamp\":\"2023-11-14T22:13:20Z\",\"client\":\"c\",\"workspace\":\"w\",\"upstreamTarget\":\"t\",\"stages\":[],\"estimatedInputTokens\":1,\"estimatedOutputTokens\":1,\"estimatedCostSavingsUsd\":0.0,\"latencyMs\":1,\"outcome\":\"weird\"}],\"insights\":[],\"requiredTermsVersion\":0,\"acceptedTermsVersion\":0,\"termsUrl\":\"\"}").unwrap_or(WbJ.Null)
+    match wb_parse_dashboard_state(bad_outcome, t_ts("2023-11-14T22:13:50Z")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == "bad recentUsage[0].outcome"
+    }
+}
+
+// ---------------- service failure counters and JSON ----------------
+
+test "service read and write failures mark storage unavailable and persist" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("wb-svc-fail")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let base = std.r#test.TempDir.path(root).clone()
+        let state_path = "${base}/semantic-cache.json"
+        let svc0 = match wb_service_open("${base}/db.sqlite3", state_path.clone(), 1_000i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        match wb_service_set_enabled(mut svc0, true) {
+            .Ok(()) => ()
+            .Err(_) => assert false
+        }
+        // Point the service at a directory so SQLite open fails deterministically.
+        let blocked = "${base}/blocked"
+        try { std.sys.Fs.make_dir_all(blocked.clone())? } catch { e => () }
+        svc0.db_path = blocked
+        let req = t_sc_request("hello", 0.0)
+        assert wb_service_get(mut svc0, req.clone(), 1_000i64) is .None
+        assert !wb_service_put(mut svc0, req.clone(), t_response(), 1_000i64)
+        let status = wb_service_status(mut svc0, 1_000i64)
+        // get failed (1), put failed (write 1), status read failed (2).
+        assert status.read_failures == 2u64
+        assert status.write_failures == 1u64
+        assert !status.storage_available
+        assert status.evidence == "unavailable-storage-error"
+        let st = wb_service_state_read(state_path.clone())
+        assert st.read_failures == 2u64
+        assert st.write_failures == 1u64
+        // Reopen against the working database path loads the persisted counters.
+        svc0.db_path = "${base}/db.sqlite3"
+        let reopened = match wb_service_open("${base}/db.sqlite3", state_path, 1_000i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.read_failures == 2u64
+        assert reopened.write_failures == 1u64
+        assert reopened.storage_available
+    }
+}
+
+test "service status and stats json match rust field order" {
+    let st = WbServiceStatus {
+        enabled: true, semantic_v2_enabled: false, entries: 2u64, hits: 3u64,
+        misses: 4u64, storage_available: true, read_failures: 0u64,
+        write_failures: 0u64, evidence: "local-observed-exact-replay".clone(),
+        database_path: "/tmp/db".clone(), policy: "exact-v1".clone(),
+        disclosure: "d".clone(),
+    }
+    let j = wb_service_status_json(st)
+    assert j.starts_with("{\"enabled\":true,\"semanticV2Enabled\":false,\"entries\":2,\"hits\":3,\"misses\":4,\"storageAvailable\":true,\"readFailures\":0,\"writeFailures\":0,\"evidence\":")
+    assert j.ends_with("\"databasePath\":\"/tmp/db\",\"policy\":\"exact-v1\",\"disclosure\":\"d\"}")
+    let empty: Vec<WbNamespaceStat> = Vec.new<WbNamespaceStat>()
+    assert wb_service_stats_json(empty) == "{\"namespaces\":[]}"
+}
+
+test "service diagnostics never leak secrets or paths" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("wb-svc-secret")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let base = std.r#test.TempDir.path(root).clone()
+        let svc0 = match wb_service_open("${base}/db.sqlite3", "${base}/semantic-cache.json", 1_000i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        match wb_service_set_enabled(mut svc0, true) {
+            .Ok(()) => ()
+            .Err(_) => assert false
+        }
+        let req = t_sc_request("proprietary prompt content", 0.0)
+        req.ns.account = "secret-account@example.test".clone()
+        req.ns.workspace = "/private/customer/repository".clone()
+        let resp = t_response()
+        resp.body = "private model response".clone()
+        assert wb_service_put(mut svc0, req.clone(), resp, 1_000i64)
+        assert wb_service_get(mut svc0, req.clone(), 1_000i64) is .Some
+        let diag = wb_service_diagnostics(mut svc0, 1_000i64)
+        let j = wb_service_diagnostics_json(diag)
+        assert j.contains("\"productName\":\"Exact Response Cache\"")
+        assert j.contains("\"exactMatchOnly\":true")
+        assert j.contains("\"matchingStrategy\":\"sha256-exact-request-identity\"")
+        assert j.contains("\"restoreCommand\":null")
+        assert j.contains("\"retainsLocalRestoreCopy\":false")
+        assert !j.contains("secret-account@example.test")
+        assert !j.contains("/private/customer/repository")
+        assert !j.contains("proprietary prompt content")
+        assert !j.contains("private model response")
+    }
+}
+
+test "service creates state parent directories and writes atomic state" {
+    provide { std.sys.MemFs } {
+        let svc = match wb_service_open("/data/nested/cache.sqlite3", "/data/state/nested/semantic-cache.json", 1_000i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        match wb_service_set_enabled(mut svc, true) {
+            .Ok(()) => ()
+            .Err(_) => assert false
+        }
+        let st = wb_service_state_read("/data/state/nested/semantic-cache.json".clone())
+        assert st.enabled
+        assert st.version == 2u8
+    }
+}
+
+test "service clear with receipt and namespace clear preserve counters" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("wb-svc-cnt")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let base = std.r#test.TempDir.path(root).clone()
+        let svc0 = match wb_service_open("${base}/db.sqlite3", "${base}/semantic-cache.json", 1_000i64) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        match wb_service_set_enabled(mut svc0, true) {
+            .Ok(()) => ()
+            .Err(_) => assert false
+        }
+        let req = t_sc_request("hello", 0.0)
+        let _ = wb_service_put(mut svc0, req.clone(), t_response(), 1_000i64)
+        assert wb_service_get(mut svc0, req.clone(), 1_000i64) is .Some
+        assert wb_service_get(mut svc0, req.clone(), 1_010i64) is .Some
+        match wb_service_clear_with_receipt(svc0.clone()) {
+            .Ok(r) => {
+                assert r.entries_cleared == 1u64
+                assert !r.restore_available
+            }
+            .Err(_) => assert false
+        }
+        assert svc0.hits == 2u64
+        assert wb_service_clear(svc0.clone()) is .Ok
+        let st = wb_service_status(mut svc0, 1_010i64)
+        assert st.entries == 0u64
+        assert st.hits == 2u64
+        assert st.enabled
+    }
+}
+
+test "coalescer emits new update after material change with new revision" {
+    let u1: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u1.push(t_usage("https://api.openai.com/gpt-4o", 10u64, 2u64))
+    let snap1 = wb_xray_build(wb_t_input(u1, Vec.new<WbAttributionEvent>()))
+    let u2: Vec<WbUsageEvent> = Vec.new<WbUsageEvent>()
+    u2.push(t_usage("https://api.openai.com/gpt-4o", 11u64, 2u64))
+    let snap2 = wb_xray_build(wb_t_input(u2, Vec.new<WbAttributionEvent>()))
+    let c = wb_coalescer_new()
+    match wb_coalescer_project(mut c, snap1, 1u64) {
+        .Some(_) => ()
+        .None => assert false
+    }
+    match wb_coalescer_project(mut c, snap2, 2u64) {
+        .Some(update) => {
+            assert update.revision == 2u64
+            assert update.metrics_json.contains("\"value\":11.0")
+        }
+        .None => assert false
+    }
+}
+
+test "quality verdict json lists reasons in stable order" {
+    let b = WbSemQualityBenchmark {
+        measured: true, sample_count: 99u64, true_positive_hits: 10u64,
+        false_positive_hits: 1u64, successful_cached_tasks: 5u64, unsafe_hits: 0u64,
+    }
+    let v = wb_sem_quality_verdict(.None, b)
+    let j = wb_sem_quality_verdict_json(v)
+    assert j == "{\"benchmarkPasses\":false,\"promotionReady\":false,\"representationVerified\":false,\"reasons\":[\"insufficient_samples\",\"hit_precision_below_98_percent\",\"successful_cached_tasks_below_98_percent\",\"representation_missing\"]}"
+}

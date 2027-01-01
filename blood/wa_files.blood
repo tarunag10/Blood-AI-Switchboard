@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Managed marker blocks, backups, and JSON settings helpers.
 
 pub struct WaRes {

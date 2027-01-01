@@ -1,0 +1,611 @@
+namespace switchboard
+// Exact Response Cache service state / counters / diagnostics ported from
+// src-tauri/src/semantic_cache.rs (ExactResponseCacheService). Tauri command
+// wrappers are intentionally omitted. Blood persists the service counters in
+// semantic-cache.json (state file version 2) so they survive reopen; the
+// legacy version 1 semanticV2Enabled flag is migrated off on open.
+
+pub const WB_SERVICE_STATE_VERSION: u8 = 2u8
+pub const WB_CLEAR_RESPONSE_CACHE_CONFIRMATION: str = "clear exact response cache"
+pub const WB_CLEAR_NAMESPACE_CONFIRMATION: str = "clear cache namespace"
+pub const WB_SERVICE_POLICY: str = "exact-v1"
+pub const WB_SERVICE_EVIDENCE_OK: str = "local-observed-exact-replay"
+pub const WB_SERVICE_EVIDENCE_UNAVAILABLE: str = "unavailable-storage-error"
+pub const WB_SERVICE_DISCLOSURE: str = "Local exact replay only; response bodies remain in local app storage until TTL or clear. Streaming, tools/MCP, image content, sensitive markers in requests or responses, high temperature, and no-cache requests bypass. Marker screening is conservative, not a guarantee of secrecy."
+
+pub struct WbServiceState {
+    pub version: u8,
+    pub enabled: bool,
+    pub semantic_v2_enabled: bool,
+    pub hits: u64,
+    pub misses: u64,
+    pub read_failures: u64,
+    pub write_failures: u64,
+}
+
+pub struct WbExactService {
+    pub db_path: str,
+    pub state_path: str,
+    pub enabled: bool,
+    pub semantic_v2_enabled: bool,
+    pub hits: u64,
+    pub misses: u64,
+    pub read_failures: u64,
+    pub write_failures: u64,
+    pub storage_available: bool,
+}
+
+pub struct WbServiceStatus {
+    pub enabled: bool,
+    pub semantic_v2_enabled: bool,
+    pub entries: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub storage_available: bool,
+    pub read_failures: u64,
+    pub write_failures: u64,
+    pub evidence: str,
+    pub database_path: str,
+    pub policy: str,
+    pub disclosure: str,
+}
+
+pub struct WbNamespaceDiagnostic {
+    pub namespace_id: str,
+    pub entries: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub struct WbClearAction {
+    pub command: str,
+    pub confirmation_phrase: str,
+    pub has_restore_command: bool,
+    pub restore_command: str,
+    pub restore_available: bool,
+    pub retains_local_restore_copy: bool,
+}
+
+pub struct WbServiceDiagnostics {
+    pub product_name: str,
+    pub enabled: bool,
+    pub exact_match_only: bool,
+    pub matching_strategy: str,
+    pub entries: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub namespaces: Vec<WbNamespaceDiagnostic>,
+    pub storage_path: str,
+    pub bypass_rules: Vec<str>,
+    pub safety_rules: Vec<str>,
+    pub clear_action: WbClearAction,
+}
+
+pub struct WbServiceClearResult {
+    pub receipt: WbClearReceipt,
+    pub diagnostics: WbServiceDiagnostics,
+}
+
+pub struct WbServiceNamespaceClearRequest {
+    pub provider: str,
+    pub model: str,
+    pub account: str,
+    pub workspace: str,
+    pub policy: str,
+    pub confirmation_phrase: str,
+}
+
+pub fn wb_service_default_state() -> WbServiceState {
+    WbServiceState {
+        version: 1u8, enabled: false, semantic_v2_enabled: false,
+        hits: 0u64, misses: 0u64, read_failures: 0u64, write_failures: 0u64,
+    }
+}
+
+fn wb_svc_opt_u64(v: WbJ, key: str) -> u64 {
+    match wb_field_of(v, key) {
+        .Some(x) => wb_as_u64(x) ?? 0u64
+        .None => 0u64
+    }
+}
+
+// Mirrors serde decode of SemanticCacheStateFile: version + enabled are
+// required; semanticV2Enabled defaults false; optional counter fields default 0.
+pub fn wb_service_state_from_j(root: WbJ) -> WbServiceState {
+    let version = match wb_field_of(root.clone(), "version") {
+        .Some(x) => match wb_as_u64(x) {
+            .Some(n) => n.to_u8(),
+            .None => return wb_service_default_state()
+        }
+        .None => return wb_service_default_state()
+    }
+    let enabled = match wb_field_of(root.clone(), "enabled") {
+        .Some(x) => match wb_as_bool(x) {
+            .Some(b) => b,
+            .None => return wb_service_default_state()
+        }
+        .None => return wb_service_default_state()
+    }
+    let semantic_v2 = match wb_field_of(root.clone(), "semantic_v2_enabled") {
+        .Some(x) => wb_as_bool(x) ?? false
+        .None => match wb_field_of(root.clone(), "semanticV2Enabled") {
+            .Some(x) => wb_as_bool(x) ?? false
+            .None => false
+        }
+    }
+    let hits = wb_svc_opt_u64(root.clone(), "hits")
+    let misses = wb_svc_opt_u64(root.clone(), "misses")
+    let read_failures = match wb_field_of(root.clone(), "read_failures") {
+        .Some(x) => wb_as_u64(x) ?? 0u64
+        .None => wb_svc_opt_u64(root.clone(), "readFailures")
+    }
+    let write_failures = match wb_field_of(root.clone(), "write_failures") {
+        .Some(x) => wb_as_u64(x) ?? 0u64
+        .None => wb_svc_opt_u64(root, "writeFailures")
+    }
+    WbServiceState {
+        version: version, enabled: enabled, semantic_v2_enabled: semantic_v2,
+        hits: hits, misses: misses,
+        read_failures: read_failures, write_failures: write_failures,
+    }
+}
+
+pub fn wb_service_state_json(st: WbServiceState) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":${st.version},\"enabled\":${st.enabled},\"semantic_v2_enabled\":${st.semantic_v2_enabled},\"hits\":${st.hits},\"misses\":${st.misses},\"read_failures\":${st.read_failures},\"write_failures\":${st.write_failures}}")
+    wb_bt(out)
+}
+
+pub fn wb_service_state_from_json(raw: str) -> WbServiceState {
+    match wb_parse(raw) {
+        .Ok(root) => wb_service_state_from_j(root)
+        .Err(at) => wb_service_default_state()
+    }
+}
+
+fn wb_svc_read_text_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { e => .None }
+}
+
+pub fn wb_service_state_read(path: str) -> WbServiceState needs { std.sys.Fs } {
+    match wb_svc_read_text_opt(path) {
+        .Some(raw) => wb_service_state_from_json(raw)
+        .None => wb_service_default_state()
+    }
+}
+
+pub fn wb_service_state_write(path: str, st: WbServiceState) -> bool needs { std.sys.Fs } {
+    let parent = wb_svc_parent(path.clone())
+    if parent.len() > 0u64 {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => () }
+    }
+    let text = wb_service_state_json(st)
+    let ok = try {
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text.clone()).view_of())?
+        true
+    } catch { e => false }
+    if ok { return true }
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch { e => false }
+}
+
+fn wb_svc_parent(path: str) -> str {
+    try { std.path.parent(path)? } catch { e => "" }
+}
+
+pub fn wb_service_open(db_path: str, state_path: str, now_secs: i64) -> Result<WbExactService, str> needs { std.sys.Fs } {
+    let dbp = wb_svc_parent(db_path.clone())
+    if dbp.len() > 0u64 {
+        try { std.sys.Fs.make_dir_all(dbp)? } catch { e => () }
+    }
+    let stp = wb_svc_parent(state_path.clone())
+    if stp.len() > 0u64 {
+        try { std.sys.Fs.make_dir_all(stp)? } catch { e => () }
+    }
+    let st = wb_service_state_read(state_path.clone())
+    if st.semantic_v2_enabled {
+        // Legacy normalized-prefix v2 mode is migrated off and persisted.
+        st.semantic_v2_enabled = false
+        st.version = WB_SERVICE_STATE_VERSION
+        let _ = wb_service_state_write(state_path.clone(), st.clone())
+    }
+    let db = try { bsqlite.Database.open_writer(db_path.clone(), "")? } catch { e => {
+        return .Err("failed to open exact cache database".clone())
+    } }
+    defer bsqlite.Database.close(move db)
+    let init_ok = try { wb_exact_init(mut db, now_secs)?; true } catch { e => false }
+    if !init_ok {
+        return .Err("failed to initialize exact cache database".clone())
+    }
+    .Ok(WbExactService {
+        db_path: db_path.clone(), state_path: state_path.clone(),
+        enabled: st.enabled, semantic_v2_enabled: st.semantic_v2_enabled,
+        hits: st.hits, misses: st.misses,
+        read_failures: st.read_failures, write_failures: st.write_failures,
+        storage_available: true,
+    })
+}
+
+pub fn wb_service_enabled(svc: WbExactService) -> bool {
+    svc.enabled
+}
+
+pub fn wb_service_semantic_v2_enabled(svc: WbExactService) -> bool {
+    svc.semantic_v2_enabled
+}
+
+fn wb_service_persist(svc: WbExactService) -> bool needs { std.sys.Fs } {
+    wb_service_state_write(svc.state_path, WbServiceState {
+        version: WB_SERVICE_STATE_VERSION,
+        enabled: svc.enabled,
+        semantic_v2_enabled: svc.semantic_v2_enabled,
+        hits: svc.hits, misses: svc.misses,
+        read_failures: svc.read_failures, write_failures: svc.write_failures,
+    })
+}
+
+pub fn wb_service_set_enabled(mut svc: WbExactService, enabled: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let st = wb_service_state_read(svc.state_path.clone())
+    st.version = WB_SERVICE_STATE_VERSION
+    st.enabled = enabled
+    st.semantic_v2_enabled = svc.semantic_v2_enabled
+    st.hits = svc.hits
+    st.misses = svc.misses
+    st.read_failures = svc.read_failures
+    st.write_failures = svc.write_failures
+    if !wb_service_state_write(svc.state_path.clone(), st) {
+        return .Err("failed to write exact cache state".clone())
+    }
+    svc.enabled = enabled
+    .Ok(())
+}
+
+pub fn wb_service_set_semantic_v2_enabled(mut svc: WbExactService, enabled: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if enabled {
+        return .Err("legacy normalized-prefix v2 replay is unavailable; it is not semantic similarity".clone())
+    }
+    let st = wb_service_state_read(svc.state_path.clone())
+    st.version = WB_SERVICE_STATE_VERSION
+    st.semantic_v2_enabled = false
+    st.enabled = svc.enabled
+    st.hits = svc.hits
+    st.misses = svc.misses
+    st.read_failures = svc.read_failures
+    st.write_failures = svc.write_failures
+    if !wb_service_state_write(svc.state_path.clone(), st) {
+        return .Err("failed to write exact cache state".clone())
+    }
+    svc.semantic_v2_enabled = false
+    .Ok(())
+}
+
+fn wb_service_note_read_failure(mut svc: WbExactService) -> () needs { std.sys.Fs } {
+    svc.read_failures += 1u64
+    svc.storage_available = false
+    let _ = wb_service_persist(svc)
+}
+
+fn wb_service_note_write_failure(mut svc: WbExactService) -> () needs { std.sys.Fs } {
+    svc.write_failures += 1u64
+    svc.storage_available = false
+    let _ = wb_service_persist(svc)
+}
+
+pub fn wb_service_get(mut svc: WbExactService, req: WbScRequest, now_secs: i64) -> Option<WbCacheHit> needs { std.sys.Fs } {
+    if !svc.enabled || !wb_sc_cacheable(req.clone()) {
+        return .None
+    }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_writer(svc.db_path.clone(), "")?) } catch { e => .None }
+    let db = match opened {
+        .Some(d) => d
+        .None => {
+            wb_service_note_read_failure(mut svc)
+            return .None
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    let lookup: Result<Option<WbCacheHit>, bsqlite.Error> = try { .Ok(wb_exact_get(mut db, req.clone(), now_secs)?) } catch { e => .Err(e) }
+    match lookup {
+        .Err(_) => {
+            wb_service_note_read_failure(mut svc)
+            .None
+        }
+        .Ok(.Some(hit)) => {
+            svc.hits += 1u64
+            let _ = wb_service_persist(svc)
+            try { wb_exact_record_namespace_hit(mut db, req.ns, now_secs)? } catch { e => () }
+            .Some(hit)
+        }
+        .Ok(.None) => {
+            svc.misses += 1u64
+            let _ = wb_service_persist(svc)
+            try { wb_exact_record_namespace_miss(mut db, req.ns)? } catch { e => () }
+            .None
+        }
+    }
+}
+
+pub fn wb_service_put(mut svc: WbExactService, req: WbScRequest, resp: WbCacheResponse, now_secs: i64) -> bool needs { std.sys.Fs } {
+    if !svc.enabled || !wb_sc_cacheable(req.clone()) {
+        return true
+    }
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_writer(svc.db_path.clone(), "")?) } catch { e => .None }
+    let db = match opened {
+        .Some(d) => d
+        .None => {
+            wb_service_note_write_failure(mut svc)
+            return false
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    let put_ok = try { let _ = wb_exact_put(mut db, req, resp, now_secs)?; true } catch { e => false }
+    if !put_ok {
+        wb_service_note_write_failure(mut svc)
+        return false
+    }
+    true
+}
+
+pub fn wb_service_clear_with_receipt(svc: WbExactService) -> Result<WbClearReceipt, str> needs { std.sys.Fs } {
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_writer(svc.db_path.clone(), "")?) } catch { e => .None }
+    let db = match opened {
+        .Some(d) => d
+        .None => return .Err("failed to open exact cache database".clone())
+    }
+    defer bsqlite.Database.close(move db)
+    let res: Result<WbClearReceipt, str> = try { .Ok(wb_exact_clear_with_receipt(mut db)?) } catch { e => .Err("failed to clear exact cache".clone()) }
+    res
+}
+
+pub fn wb_service_clear(svc: WbExactService) -> Result<u64, str> needs { std.sys.Fs } {
+    match wb_service_clear_with_receipt(svc) {
+        .Ok(r) => .Ok(r.entries_cleared)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn wb_service_clear_namespace(svc: WbExactService, ns: WbScNamespace) -> Result<u64, str> needs { std.sys.Fs } {
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_writer(svc.db_path.clone(), "")?) } catch { e => .None }
+    let db = match opened {
+        .Some(d) => d
+        .None => return .Err("failed to open exact cache database".clone())
+    }
+    defer bsqlite.Database.close(move db)
+    let res: Result<u64, str> = try { .Ok(wb_exact_invalidate_namespace(mut db, ns)?) } catch { e => .Err("failed to clear exact cache namespace".clone()) }
+    res
+}
+
+pub fn wb_service_stats(mut svc: WbExactService, now_secs: i64) -> Vec<WbNamespaceStat> needs { std.sys.Fs } {
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_writer(svc.db_path.clone(), "")?) } catch { e => .None }
+    let db = match opened {
+        .Some(d) => d
+        .None => {
+            wb_service_note_read_failure(mut svc)
+            return Vec.new<WbNamespaceStat>()
+        }
+    }
+    defer bsqlite.Database.close(move db)
+    let res: Result<Vec<WbNamespaceStat>, bsqlite.Error> = try { .Ok(wb_exact_namespace_stats(mut db, now_secs)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(list) => list
+        .Err(_) => {
+            wb_service_note_read_failure(mut svc)
+            Vec.new<WbNamespaceStat>()
+        }
+    }
+}
+
+pub fn wb_service_status(mut svc: WbExactService, now_secs: i64) -> WbServiceStatus needs { std.sys.Fs } {
+    let opened: Option<bsqlite.Database> = try { Option.Some(bsqlite.Database.open_writer(svc.db_path.clone(), "")?) } catch { e => .None }
+    let entries = 0u64
+    match opened {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let eres: Result<u64, bsqlite.Error> = try { .Ok(wb_exact_entry_count(mut db, now_secs)?) } catch { e => .Err(e) }
+            match eres {
+                .Ok(n) => entries = n
+                .Err(_) => {
+                    wb_service_note_read_failure(mut svc)
+                    entries = 0u64
+                }
+            }
+        }
+        .None => {
+            wb_service_note_read_failure(mut svc)
+            entries = 0u64
+        }
+    }
+    let storage_available = svc.storage_available
+    let evidence = if storage_available { WB_SERVICE_EVIDENCE_OK.clone() } else { WB_SERVICE_EVIDENCE_UNAVAILABLE.clone() }
+    WbServiceStatus {
+        enabled: svc.enabled,
+        semantic_v2_enabled: svc.semantic_v2_enabled,
+        entries: entries,
+        hits: svc.hits,
+        misses: svc.misses,
+        storage_available: storage_available,
+        read_failures: svc.read_failures,
+        write_failures: svc.write_failures,
+        evidence: evidence,
+        database_path: "${svc.db_path}",
+        policy: WB_SERVICE_POLICY.clone(),
+        disclosure: WB_SERVICE_DISCLOSURE.clone(),
+    }
+}
+
+pub fn wb_service_status_json(s: WbServiceStatus) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"enabled\":${s.enabled},\"semanticV2Enabled\":${s.semantic_v2_enabled},\"entries\":${s.entries},\"hits\":${s.hits},\"misses\":${s.misses},\"storageAvailable\":${s.storage_available},\"readFailures\":${s.read_failures},\"writeFailures\":${s.write_failures},\"evidence\":")
+    out.push_str(wb_encode_string(s.evidence))
+    out.push_str(",\"databasePath\":")
+    out.push_str(wb_encode_string(s.database_path))
+    out.push_str(",\"policy\":")
+    out.push_str(wb_encode_string(s.policy))
+    out.push_str(",\"disclosure\":")
+    out.push_str(wb_encode_string(s.disclosure))
+    out.push_byte(125u8)
+    wb_bt(out)
+}
+
+pub fn wb_service_stats_json(stats: Vec<WbNamespaceStat>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"namespaces\":[")
+    loop (i: u64 = 0) {
+        if i >= stats.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let ns = stats[i]
+        out.push_str("{\"provider\":")
+        out.push_str(wb_encode_string(ns.provider))
+        out.push_str(",\"model\":")
+        out.push_str(wb_encode_string(ns.model))
+        out.push_str(",\"account\":")
+        out.push_str(wb_encode_string(ns.account))
+        out.push_str(",\"workspace\":")
+        out.push_str(wb_encode_string(ns.workspace))
+        out.push_str(",\"policy\":")
+        out.push_str(wb_encode_string(ns.policy))
+        out.push_str(",\"hits\":${ns.hits},\"misses\":${ns.misses},\"entries\":${ns.entries},\"lastHitAt\":")
+        if ns.has_last_hit { out.push_str("${ns.last_hit_at}") } else { out.push_str("null") }
+        out.push_byte(125u8)
+        continue(i + 1)
+    }
+    out.push_str("]}")
+    wb_bt(out)
+}
+
+pub fn wb_service_diagnostics(mut svc: WbExactService, now_secs: i64) -> WbServiceDiagnostics needs { std.sys.Fs } {
+    let st = wb_service_status(mut svc, now_secs)
+    let raw_stats = wb_service_stats(mut svc, now_secs)
+    let namespaces: Vec<WbNamespaceDiagnostic> = Vec.new<WbNamespaceDiagnostic>()
+    loop (i: u64 = 0) {
+        if i >= raw_stats.len() { break }
+        let ns = raw_stats[i]
+        namespaces.push(WbNamespaceDiagnostic {
+            namespace_id: wb_exact_namespace_diagnostic_id(ns.clone()),
+            entries: ns.entries, hits: ns.hits, misses: ns.misses,
+        })
+        continue(i + 1)
+    }
+    let bypass: Vec<str> = Vec.new<str>()
+    bypass.push("streaming".clone())
+    bypass.push("tools_or_mcp".clone())
+    bypass.push("sensitive_data_marker".clone())
+    bypass.push("high_temperature".clone())
+    bypass.push("rapid_repo_state".clone())
+    bypass.push("open_tool_calls".clone())
+    bypass.push("no_cache_marker".clone())
+    bypass.push("unscoped_namespace".clone())
+    let safety: Vec<str> = Vec.new<str>()
+    safety.push("local_app_storage_only".clone())
+    safety.push("sha256_request_key".clone())
+    safety.push("provider_model_account_workspace_policy_isolation".clone())
+    safety.push("ttl_and_explicit_invalidation".clone())
+    safety.push("fail_open_on_storage_error".clone())
+    safety.push("marker_screening_is_not_a_secrecy_guarantee".clone())
+    WbServiceDiagnostics {
+        product_name: "Exact Response Cache".clone(),
+        enabled: st.enabled,
+        exact_match_only: true,
+        matching_strategy: "sha256-exact-request-identity".clone(),
+        entries: st.entries,
+        hits: st.hits,
+        misses: st.misses,
+        namespaces: namespaces,
+        storage_path: st.database_path,
+        bypass_rules: bypass,
+        safety_rules: safety,
+        clear_action: WbClearAction {
+            command: "clear_response_cache".clone(),
+            confirmation_phrase: WB_CLEAR_RESPONSE_CACHE_CONFIRMATION.clone(),
+            has_restore_command: false,
+            restore_command: "".clone(),
+            restore_available: false,
+            retains_local_restore_copy: false,
+        },
+    }
+}
+
+pub fn wb_service_diagnostics_json(d: WbServiceDiagnostics) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"productName\":")
+    out.push_str(wb_encode_string(d.product_name))
+    out.push_str(",\"enabled\":${d.enabled},\"exactMatchOnly\":${d.exact_match_only},\"matchingStrategy\":")
+    out.push_str(wb_encode_string(d.matching_strategy))
+    out.push_str(",\"entries\":${d.entries},\"hits\":${d.hits},\"misses\":${d.misses},\"namespaces\":[")
+    loop (i: u64 = 0) {
+        if i >= d.namespaces.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let ns = d.namespaces[i]
+        out.push_str("{\"namespaceId\":")
+        out.push_str(wb_encode_string(ns.namespace_id))
+        out.push_str(",\"entries\":${ns.entries},\"hits\":${ns.hits},\"misses\":${ns.misses}}")
+        continue(i + 1)
+    }
+    out.push_str("],\"storagePath\":")
+    out.push_str(wb_encode_string(d.storage_path))
+    out.push_str(",\"bypassRules\":[")
+    loop (i: u64 = 0) {
+        if i >= d.bypass_rules.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wb_encode_string(d.bypass_rules[i]))
+        continue(i + 1)
+    }
+    out.push_str("],\"safetyRules\":[")
+    loop (i: u64 = 0) {
+        if i >= d.safety_rules.len() { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(wb_encode_string(d.safety_rules[i]))
+        continue(i + 1)
+    }
+    out.push_str("],\"clearAction\":{\"command\":")
+    out.push_str(wb_encode_string(d.clear_action.command))
+    out.push_str(",\"confirmationPhrase\":")
+    out.push_str(wb_encode_string(d.clear_action.confirmation_phrase))
+    out.push_str(",\"restoreCommand\":")
+    if d.clear_action.has_restore_command {
+        out.push_str(wb_encode_string(d.clear_action.restore_command))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"restoreAvailable\":${d.clear_action.restore_available},\"retainsLocalRestoreCopy\":${d.clear_action.retains_local_restore_copy}}}")
+    wb_bt(out)
+}
+
+pub fn wb_service_clear_result_json(r: WbServiceClearResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"receipt\":")
+    out.push_str(wb_exact_receipt_json(r.receipt))
+    out.push_str(",\"diagnostics\":")
+    out.push_str(wb_service_diagnostics_json(r.diagnostics))
+    out.push_byte(125u8)
+    wb_bt(out)
+}
+
+pub fn wb_service_clear_confirmed(mut svc: WbExactService, confirmation_phrase: str, now_secs: i64) -> Result<WbServiceClearResult, str> needs { std.sys.Fs } {
+    if confirmation_phrase != WB_CLEAR_RESPONSE_CACHE_CONFIRMATION {
+        return .Err("Type \"${WB_CLEAR_RESPONSE_CACHE_CONFIRMATION}\" to clear the Exact Response Cache.".clone())
+    }
+    match wb_service_clear_with_receipt(svc) {
+        .Ok(receipt) => .Ok(WbServiceClearResult {
+            receipt: receipt,
+            diagnostics: wb_service_diagnostics(mut svc, now_secs),
+        })
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn wb_service_clear_namespace_confirmed(mut svc: WbExactService, req: WbServiceNamespaceClearRequest, now_secs: i64) -> Result<Vec<WbNamespaceStat>, str> needs { std.sys.Fs } {
+    if req.confirmation_phrase != WB_CLEAR_NAMESPACE_CONFIRMATION {
+        return .Err("Type \"${WB_CLEAR_NAMESPACE_CONFIRMATION}\" to clear this namespace.".clone())
+    }
+    let ns = WbScNamespace {
+        provider: req.provider.clone(), model: req.model.clone(), account: req.account.clone(),
+        workspace: req.workspace.clone(), policy: req.policy.clone(), request_variant: "".clone(),
+    }
+    match wb_service_clear_namespace(svc, ns) {
+        .Ok(_) => .Ok(wb_service_stats(mut svc, now_secs))
+        .Err(e) => .Err(e)
+    }
+}

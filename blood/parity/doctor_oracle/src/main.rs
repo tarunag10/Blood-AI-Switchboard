@@ -249,6 +249,33 @@ fn main() {
             let rep = doctor::build_doctor_report(&st);
             println!("{}", serde_json::to_string(&rep).unwrap());
         }
+        "connector_meta" | "connector-meta" => {
+            let raw = std::fs::read_to_string("/home/tarun/work/Blood-AI-Switchboard/connectors/manifest.json").expect("manifest");
+            let manifest: serde_json::Value = serde_json::from_str(&raw).expect("manifest json");
+            let id = args[1].as_str();
+            let e = manifest.as_array().unwrap().iter().find(|x| x["id"].as_str() == Some(id)).expect("connector");
+            let mut sources: Vec<String> = Vec::new();
+            if let Some(bs) = e["detection"]["binaries"].as_array() {
+                for b in bs { sources.push(format!("PATH: {}", b.as_str().unwrap())); }
+            }
+            if let Some(ps) = e["detection"]["paths"].as_array() {
+                for x in ps { sources.push(x.as_str().unwrap().to_string()); }
+            }
+            let steps: Vec<String> = ["Detect config surface","Show dry-run diff","Create backup","Apply with consent","Verify in Doctor","Rollback safely","Clean up in Off mode"].iter().map(|s| s.to_string()).collect();
+            let out = serde_json::json!({
+                "id": e["id"],
+                "name": e["name"],
+                "category": e["category"],
+                "supportStatus": e["support_status"],
+                "detectionSources": sources,
+                "configLocations": e["config"]["locations"],
+                "forbiddenReads": e["config"]["forbidden_reads"],
+                "automationGates": e["automation_gates"],
+                "manualWorkflow": e["manual_workflow"],
+                "configCreationSteps": steps,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap());
+        }
         other => { eprintln!("unknown command {other}"); std::process::exit(2); }
     }
 }

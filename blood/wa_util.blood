@@ -1,5 +1,4 @@
 namespace switchboard
-
 // Shared utility helpers (namespace wave_a).
 
 pub fn wa_dup_str(x: str) -> str {
@@ -284,11 +283,141 @@ pub fn wa_tmp_dir() -> str needs { std.sys.Env } {
     }
 }
 
-pub fn wa_app_data_dir() -> str needs { std.sys.Env } {
-    wa_joinp(wa_data_local_dir(), "ai-switchboard")
+// ---- legacy storage migration (storage.rs) ----
+
+fn wa_timestamp_millis_str() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let ms = ns / 1_000_000i64
+    let s = std.text.show(ms)
+    s
 }
 
-pub fn wa_setup_state_path() -> str needs { std.sys.Env } {
+fn wa_copy_dir_recursive(source: str, destination: str) -> Option<str> needs { std.sys.Fs } {
+    if !wa_make_dir_all(destination.clone()) {
+        return .Some("creating ${destination}".clone())
+    }
+    let listing: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(source.clone())?) } catch { e => .None }
+    match listing {
+        .None => return .Some("reading ${source}".clone()),
+        .Some(entries) => {
+            loop (i: u64 = 0) {
+                if i >= entries.len() { break }
+                let name = entries[i].name.clone()
+                let src_path = wa_joinp(source.clone(), name.clone())
+                let dst_path = wa_joinp(destination.clone(), name)
+                match entries[i].kind {
+                    .Dir => {
+                        match wa_copy_dir_recursive(src_path.clone(), dst_path.clone()) {
+                            .Some(err) => return .Some("copying file ${src_path} to ${dst_path}: ${err}"),
+                            .None => {}
+                        }
+                    }
+                    .File => {
+                        if !wa_copy_file(src_path.clone(), dst_path.clone()) {
+                            return .Some("copying file ${src_path} to ${dst_path}".clone())
+                        }
+                    }
+                    _ => {}
+                }
+                continue(i + 1)
+            }
+        }
+    }
+    .None
+}
+
+fn wa_verify_storage_copy(legacy: str, copied: str) -> Option<str> needs { std.sys.Fs } {
+    let rels: Vec<str> = Vec.new<str>()
+    rels.push("config")
+    rels.push("telemetry")
+    rels.push("memory.db")
+    loop (i: u64 = 0) {
+        if i >= rels.len() { break }
+        let rel = rels[i]
+        if wa_path_exists(wa_joinp(legacy.clone(), rel.clone())) && !wa_path_exists(wa_joinp(copied.clone(), rel.clone())) {
+            return .Some("migration copy missing ${rel}".clone())
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+fn wa_write_migration_record(app: str, legacy: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let config_dir = wa_joinp(app.clone(), "config")
+    if !wa_make_dir_all(config_dir.clone()) {
+        return .Some("creating config dir under ${app}".clone())
+    }
+    let at = wa_rfc3339_now()
+    let ms: Vec<WaJMember> = Vec.new<WaJMember>()
+    ms.push(move WaJMember { key: "from".clone(), val: WaJVal.Str(legacy.clone()) })
+    ms.push(move WaJMember { key: "id".clone(), val: WaJVal.Str("legacy-headroom-storage-copy".clone()) })
+    ms.push(move WaJMember { key: "migratedAt".clone(), val: WaJVal.Str(at) })
+    ms.push(move WaJMember { key: "mode".clone(), val: WaJVal.Str("copy-preserve-legacy".clone()) })
+    ms.push(move WaJMember { key: "to".clone(), val: WaJVal.Str(app.clone()) })
+    let arr: Vec<WaJVal> = Vec.new<WaJVal>()
+    arr.push(move WaJVal.Obj(ms))
+    let top: Vec<WaJMember> = Vec.new<WaJMember>()
+    top.push(move WaJMember { key: "migrations".clone(), val: WaJVal.Arr(arr) })
+    let body = wa_jpretty(WaJVal.Obj(top))
+    let path = wa_joinp(config_dir.clone(), "migrations.json")
+    if !wa_write_text(path, body) {
+        return .Some("writing migration record under ${config_dir}".clone())
+    }
+    .None
+}
+
+fn wa_migrate_legacy_storage(legacy: str, app: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if wa_path_exists(app.clone()) || !wa_path_exists(legacy.clone()) { return .None }
+    let parent = match wa_path_parent(app.clone()) { .Some(p) => p, .None => return .Some("app storage path has no parent".clone()) }
+    if !wa_make_dir_all(parent.clone()) {
+        return .Some("creating app storage parent ${parent}".clone())
+    }
+    let temp = wa_joinp(parent.clone(), ".ai-switchboard.migration-${wa_timestamp_millis_str()}")
+    if wa_path_exists(temp.clone()) {
+        let _ = wa_remove_dir_all(temp.clone())
+    }
+    match wa_copy_dir_recursive(legacy.clone(), temp.clone()) {
+        .Some(err) => return .Some("copying legacy storage ${legacy} to ${temp}: ${err}"),
+        .None => {}
+    }
+    match wa_verify_storage_copy(legacy.clone(), temp.clone()) {
+        .Some(err) => return .Some(err),
+        .None => {}
+    }
+    let renamed = try {
+        std.os.rename_bytes(std.bytes.of_str(temp.clone()).view_of(), std.bytes.of_str(app.clone()).view_of())?
+        true
+    } catch { e => false }
+    if !renamed {
+        return .Some("moving migrated storage ${temp} to ${app}".clone())
+    }
+    match wa_write_migration_record(app.clone(), legacy.clone()) {
+        .Some(err) => return .Some(err),
+        .None => {}
+    }
+    .None
+}
+
+pub fn wa_app_data_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let base = wa_data_local_dir()
+    let app = wa_joinp(base.clone(), "ai-switchboard")
+    let names: Vec<str> = Vec.new<str>()
+    names.push("Mac AI Switchboard")
+    names.push("Headroom")
+    loop (i: u64 = 0) {
+        if i >= names.len() { break }
+        if wa_path_exists(app.clone()) { break }
+        let legacy = wa_joinp(base.clone(), names[i].clone())
+        match wa_migrate_legacy_storage(legacy, app.clone()) {
+            .Some(err) => wa_log_warn("mac_ai_switchboard_lib::storage", "storage migration from ${names[i]} skipped: ${err}"),
+            .None => {}
+        }
+        continue(i + 1)
+    }
+    app
+}
+
+pub fn wa_setup_state_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     wa_joinp(wa_joinp(wa_app_data_dir(), "config"), "client-setup.json")
 }
 
@@ -376,15 +505,40 @@ pub fn wa_now_stamp() -> str needs { std.sys.Clock } {
     wa_bt(out)
 }
 
+pub fn wa_rfc3339_now() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let t = std.time.Timestamp { ns: ns }
+    let dt = std.time.utc(t)
+    let base = std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+    let nano = std.time.format_civil(dt, "%N")
+    let frac = if ns % 1_000_000_000i64 == 0i64 {
+        "".clone()
+    } else if ns % 1_000_000i64 == 0i64 {
+        ".${nano[0..3u64]}" 
+    } else if ns % 1_000i64 == 0i64 {
+        ".${nano[0..6u64]}"
+    } else {
+        ".${nano}"
+    }
+    "${base}${frac}+00:00"
+}
+
 pub fn wa_uuid_suffix() -> str needs { std.sys.Clock } {
-    // Deterministic-ish hex token accepted by the backup normalize regex.
+    // UUID v4-shaped token matching Rust Uuid::new_v4() formatting.
     let t = std.sys.Clock.wall().ns
-    let seed: u64 = t.to_u64() & 0xffffffffffffffffu64
+    let x0: u64 = t.to_u64()
+    let s1 = if x0 == 0u64 { 0x9e3779b97f4a7c15u64 } else { x0 }
+    let a = s1 ^ (s1 >> 33u64)
+    let b = a ^ (a << 13u64)
+    let c = b ^ (b >> 7u64)
+    let d = c ^ (c << 17u64)
+    let x: u64 = d
     let out = std.bytes.Bytes.new()
-    let x = seed
     loop (i: u64 = 0) {
-        if i >= 8 { break }
-        let nib = (x >> ((7u64 - i) * 4u64)) & 15u64
+        if i >= 32u64 { break }
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 { out.push_byte(45u8) }
+        let rot = (x >> ((i % 16u64) * 4u64)) & 15u64
+        let nib = if i == 12u64 { 4u64 } else if i == 16u64 { 8u64 + (rot & 3u64) } else { rot }
         let c: u8 = if nib < 10u64 { 48u8 + nib.to_u8() } else { 87u8 + nib.to_u8() }
         out.push_byte(c)
         continue(i + 1)

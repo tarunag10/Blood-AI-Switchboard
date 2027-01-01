@@ -1,6 +1,5 @@
 namespace switchboard
-
-const WD_USAGE: str = "wave_d Blood port (AI Switchboard doctor + rollback center)\n\nUsage:\n  wave_d doctor [--json] [--home DIR] [--repair] [--dry-run]\n  wave_d rollback inventory [--json]\n  wave_d rollback plan <record> [--json]\n  wave_d rollback execution-previews [--json]\n  wave_d rollback exec-preview <record> [--json]\n  wave_d rollback undo-all-preview [--json]\n  wave_d rollback native-undo-all-preview [--json]\n  wave_d rollback preview <record> [--json]\n  wave_d rollback dedicated-preview <record> [--json]\n  wave_d rollback execute <record> --confirm PHRASE [--backup PATH] [--json]\n  wave_d rollback dedicated-execute <record> --confirm PHRASE [--json]\n  wave_d rollback undo-all --confirm PHRASE [--json]\n  wave_d rollback block-apply --marker ID --existing FILE --block TEXT\n  wave_d rollback block-remove --marker ID --existing FILE\n  wave_d rollback diff-preview <record> --target PATH --block TEXT [--current TEXT] [--json]\n  wave_d rollback apply-plan <record> --target PATH --block TEXT --existing FILE --confirm PHRASE [--current TEXT] [--json]\n"
+const WD_USAGE: str = "wave_d Blood port (AI Switchboard doctor + rollback center)\n\nUsage:\n  wave_d doctor [--json] [--home DIR] [--repair] [--dry-run] [--proc-root DIR]\n  wave_d doctor-probe [--proc-root DIR] [--json]\n  wave_d rollback inventory [--json] [--platform macos|linux]\n  wave_d rollback plan <record> [--json] [--platform macos|linux]\n  wave_d rollback execution-previews [--json] [--platform macos|linux]\n  wave_d rollback exec-preview <record> [--json] [--platform macos|linux]\n  wave_d rollback undo-all-preview [--json] [--platform macos|linux]\n  wave_d rollback native-undo-all-preview [--json]\n  wave_d rollback preview <record> [--json]\n  wave_d rollback dedicated-preview <record> [--json]\n  wave_d rollback execute <record> --confirm PHRASE [--backup PATH] [--json]\n  wave_d rollback dedicated-execute <record> --confirm PHRASE [--json]\n  wave_d rollback undo-all --confirm PHRASE [--json]\n  wave_d rollback block-apply --marker ID --existing FILE --block TEXT\n  wave_d rollback block-remove --marker ID --existing FILE\n  wave_d rollback diff-preview <record> --target PATH --block TEXT [--current TEXT] [--json]\n  wave_d rollback apply-plan <record> --target PATH --block TEXT --existing FILE --confirm PHRASE [--current TEXT] [--json]\n"
 
 pub fn wd_emit(s: str) -> bool needs { std.sys.Stdio } {
     try {
@@ -51,7 +50,8 @@ pub fn wd_setup_mode_str() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn wd_run_doctor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
-    let input = wd_load_doctor_input()
+    let proc_root_opt = wd_arg_value(args.clone(), "--proc-root".clone())
+    let input = wd_load_doctor_input_with_proc(proc_root_opt)
     match wd_arg_value(args.clone(), "--mode".clone()) {
         .Some(m) => { input.desired_mode = wd_mode_parse(wd_ascii_lower(m)) }
         .None => {}
@@ -75,9 +75,14 @@ pub fn wd_run_doctor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
         loop {
             if i >= executable.len() { break }
             let action = executable[i].clone()
-            match wd_execute_repair_action(action.clone(), input.clone()) {
-                .Some(err) => failures.push("${action}: ${err}".clone()),
-                .None => executed.push(action.clone()),
+            if wd_switchboard_mode_blocks_doctor_repair(input.desired_mode, action.clone()) {
+                let mode_label = match input.desired_mode { .Some(m) => wd_mode_label(m), .None => "current mode".clone() }
+                failures.push("${action}: ${mode_label} is requested, so Doctor will not run ${action} because it can restore Headroom routing. Choose Headroom only or Full optimization first.".clone())
+            } else {
+                match wd_execute_repair_action(action.clone(), input.clone()) {
+                    .Some(err) => failures.push("${action}: ${err}".clone()),
+                    .None => executed.push(action.clone()),
+                }
             }
             i += 1
         }
@@ -122,11 +127,32 @@ pub fn wd_backend_preview_text(p: WdRollbackPreview) -> str {
     out.to_str() ?? ""
 }
 
+pub fn wd_platform_arg(args: Vec<str>) -> str {
+    match wd_arg_value(args, "--platform".clone()) {
+        .Some(p) => {
+            let l = wd_ascii_lower(p)
+            if l == "linux" { "linux".clone() } else { "macos".clone() }
+        }
+        .None => "macos".clone(),
+    }
+}
+
+pub fn wd_find_record_in(recs: Vec<WdChangeRecord>, id: str) -> Option<WdChangeRecord> {
+    let i: u64 = 0
+    loop {
+        if i >= recs.len() { break }
+        if recs[i].id == id { return .Some(recs[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
 pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let sub = match wd_positional_after(args.clone(), "rollback".clone(), 0u64) { .Some(s) => s, .None => { let _ = wd_emit_line(WD_USAGE.clone()); return 2u8 } }
     let want_json = wd_has_arg(args.clone(), "--json".clone())
+    let platform = wd_platform_arg(args.clone())
     if sub == "inventory" || sub == "plans" {
-        let recs = wd_managed_change_records()
+        let recs = wd_managed_change_records_platform(platform)
         if want_json {
             let _ = wd_emit_line(wd_inventory_json(recs))
         } else {
@@ -136,7 +162,8 @@ pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     }
     if sub == "plan" {
         let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
-        match wd_find_record(id.clone()) {
+        let recs = wd_managed_change_records_platform(platform)
+        match wd_find_record_in(recs, id.clone()) {
             .Some(rec) => {
                 let plan = wd_build_rollback_plan(rec)
                 if want_json {
@@ -150,7 +177,7 @@ pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         }
     }
     if sub == "execution-previews" {
-        let recs = wd_managed_change_records()
+        let recs = wd_managed_change_records_platform(platform)
         if want_json {
             let _ = wd_emit_line(wd_exec_previews_json(recs))
         } else {
@@ -169,7 +196,7 @@ pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     }
     if sub == "exec-preview" {
         let id = match wd_positional_after(args.clone(), "rollback".clone(), 1u64) { .Some(s) => s, .None => return 2u8 }
-        let recs = wd_managed_change_records()
+        let recs = wd_managed_change_records_platform(platform)
         let idx: u64 = std.u64.MAX
         let rec_opt: Option<WdChangeRecord> = Option<WdChangeRecord>.None
         let i: u64 = 0
@@ -192,7 +219,7 @@ pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
         }
     }
     if sub == "undo-all-preview" {
-        let recs = wd_managed_change_records()
+        let recs = wd_managed_change_records_platform(platform)
         if want_json {
             let _ = wd_emit_line(wd_undo_all_ts_json(recs))
         } else {
@@ -332,8 +359,43 @@ pub fn wd_run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, st
     2u8
 }
 
+pub fn wd_run_doctor_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let proc_root = wd_arg_value(args.clone(), "--proc-root".clone()) ?? "/proc".clone()
+    let probe = wd_proc_probe(proc_root)
+    let as_json = wd_has_arg(args.clone(), "--json".clone())
+    if as_json {
+        let _ = wd_emit_line(wd_proc_probe_json(probe))
+    } else {
+        let out = std.bytes.Bytes.new()
+        out.push_str("procRoot: ${probe.proc_root}\n")
+        out.push_str("proxyReachable: ${wd_proc_proxy_reachable(probe.clone())}\n")
+        out.push_str("proxyBindAddress: ${wd_proc_bind_address(probe.clone())}\n")
+        let i: u64 = 0
+        loop {
+            if i >= probe.listening_ports.len() { break }
+            out.push_str("listeningPort: ${probe.listening_ports[i]}\n")
+            i += 1
+        }
+        let j: u64 = 0
+        loop {
+            if j >= probe.proxy_pids.len() { break }
+            out.push_str("proxyPid: ${probe.proxy_pids[j]}\n")
+            j += 1
+        }
+        let k: u64 = 0
+        loop {
+            if k >= probe.client_processes.len() { break }
+            out.push_str("clientProcess: ${probe.client_processes[k].0} pid=${probe.client_processes[k].1}\n")
+            k += 1
+        }
+        let _ = wd_emit(out.to_str() ?? "")
+    }
+    0u8
+}
+
 pub fn wd_dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     if args.len() >= 1u64 && args[0] == "doctor" { return wd_run_doctor(args) }
+    if args.len() >= 1u64 && args[0] == "doctor-probe" { return wd_run_doctor_probe(args) }
     if args.len() >= 1u64 && args[0] == "doctor-pure" {
         let _ = wd_emit_line(wd_eval_doctor_pure(args))
         return 0u8
@@ -367,4 +429,3 @@ pub fn wd_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cl
         .None => wd_dispatch(args),
     }
 }
-

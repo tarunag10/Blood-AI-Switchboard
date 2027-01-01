@@ -13,6 +13,7 @@ mod client_adapter_contract;
 mod daily_briefing;
 mod insights;
 mod models;
+mod state_harness;
 mod storage;
 
 use activity_facts::{ActivityFacts, LearningsProjectInput, WeeklyTotals};
@@ -64,17 +65,7 @@ fn briefing_fixture(day_key: &str) -> DailyUsageBriefingV1 {
     }
 }
 
-fn run_activity(case: &Value) -> Value {
-    let base = std::env::temp_dir().join(format!(
-        "we-activity-oracle-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&base).unwrap();
-    let mut af = ActivityFacts::load_or_create(&base).unwrap();
+fn apply_actions(af: &mut ActivityFacts, case: &Value) -> (Vec<Value>, Vec<Value>) {
     let mut events: Vec<Value> = vec![];
     let mut learnings: Vec<Value> = vec![];
     let actions = case["actions"].as_array().cloned().unwrap_or_default();
@@ -149,6 +140,26 @@ fn run_activity(case: &Value) -> Value {
             }
         }
     }
+    (events, learnings)
+}
+
+fn activity_temp_base() -> PathBuf {
+    let base = std::env::temp_dir().join(format!(
+        "we-activity-oracle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(base.join("config")).unwrap();
+    base
+}
+
+fn run_activity(case: &Value) -> Value {
+    let base = activity_temp_base();
+    let mut af = ActivityFacts::load_or_create(&base).unwrap();
+    let (events, learnings) = apply_actions(&mut af, case);
     let snapshot = af.activity_feed_snapshot();
     let _ = fs::remove_dir_all(&base);
     json!({
@@ -156,6 +167,114 @@ fn run_activity(case: &Value) -> Value {
         "learnings": learnings,
         "snapshot": serde_json::to_value(snapshot).unwrap(),
     })
+}
+
+fn run_activity_persist(case: &Value) -> Value {
+    let base = activity_temp_base();
+    let path = base.join("config").join("activity-facts.json");
+    if let Some(raw) = case["raw"].as_str() {
+        fs::write(&path, raw).unwrap();
+    }
+    if let Some(sz) = case["rawSize"].as_u64() {
+        fs::write(&path, vec![b'a'; sz as usize]).unwrap();
+    }
+    let mut af = match ActivityFacts::load_or_create(&base) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&base);
+            return json!({"error": format!("{e:#}")});
+        }
+    };
+    let (events, learnings) = apply_actions(&mut af, case);
+    let _ = af.save_if_dirty();
+    let saved = if path.exists() {
+        serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let snapshot = af.activity_feed_snapshot();
+    if case["purge"].as_bool().unwrap_or(false) || case["op"].as_str() == Some("purge") {
+        af.reset_for_message_log_purge();
+        let _ = fs::remove_file(&path);
+    }
+    let reloaded = ActivityFacts::load_or_create(&base).unwrap();
+    let file_exists = path.exists();
+    let _ = fs::remove_dir_all(&base);
+    json!({
+        "events": events,
+        "learnings": learnings,
+        "snapshot": serde_json::to_value(snapshot).unwrap(),
+        "saved": saved,
+        "reloadedSnapshot": serde_json::to_value(reloaded.activity_feed_snapshot()).unwrap(),
+        "fileExists": file_exists,
+    })
+}
+
+fn collect_files(root: &PathBuf, dir: &PathBuf, out: &mut Vec<String>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_files(root, &p, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                out.push(rel);
+            }
+        }
+    }
+}
+
+fn run_analytics_fs(case: &Value) -> Value {
+    let root = std::env::temp_dir().join(format!(
+        "we-store-fs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let mut results: Vec<Value> = vec![];
+    for step in case["steps"].as_array().cloned().unwrap_or_default() {
+        let act = step["act"].as_str().unwrap_or("");
+        let out = match act {
+            "save_snapshot" => {
+                let briefing: DailyUsageBriefingV1 =
+                    serde_json::from_value(step["briefing"].clone()).unwrap();
+                json!(analytics_store::save_daily_snapshot(&root, &briefing).is_ok())
+            }
+            "save_events" => {
+                let events: Vec<NormalizedAnalyticsEventV1> =
+                    serde_json::from_value(step["events"].clone()).unwrap();
+                json!(analytics_store::save_events(&root, &events).is_ok())
+            }
+            "list_snapshots" => {
+                let snaps = analytics_store::list_daily_snapshots(&root).unwrap();
+                serde_json::to_value(snaps).unwrap()
+            }
+            "list_snapshot_days" => {
+                let snaps = analytics_store::list_daily_snapshots(&root).unwrap();
+                let days: Vec<String> = snaps.into_iter().map(|s| s.day_key).collect();
+                json!(days)
+            }
+            "list_events" => {
+                let evs = analytics_store::list_events(&root).unwrap();
+                serde_json::to_value(evs).unwrap()
+            }
+            "preview" => serde_json::to_value(analytics_store::preview_clear(&root).unwrap()).unwrap(),
+            "clear" => serde_json::to_value(analytics_store::clear(&root).unwrap()).unwrap(),
+            "list_files" => {
+                let mut files: Vec<String> = vec![];
+                collect_files(&root, &root, &mut files);
+                files.sort();
+                json!(files)
+            }
+            _ => Value::Null,
+        };
+        results.push(out);
+    }
+    let _ = fs::remove_dir_all(&root);
+    Value::Array(results)
 }
 
 fn main() {
@@ -250,6 +369,28 @@ fn main() {
                 })
             }
             "activity" => run_activity(&case),
+            "activity_persist" => run_activity_persist(&case),
+            "analytics_fs" => run_analytics_fs(&case),
+            "build_insights" => {
+                let usage: Vec<models::UsageEvent> =
+                    serde_json::from_value(case["usage"].clone()).unwrap();
+                let clients: Vec<models::ClientStatus> =
+                    serde_json::from_value(case["clients"].clone()).unwrap();
+                let py = case["pythonRuntimeInstalled"].as_bool().unwrap_or(true);
+                serde_json::to_value(state_harness::build_insights(&usage, &clients, py)).unwrap()
+            }
+            "dashboard_build" => state_harness::build_dashboard(&case),
+            "dashboard_local_keys" => state_harness::local_keys(&case),
+            "weekly_totals" => state_harness::weekly_totals(&case),
+            "milestones_usd" => json!(state_harness::lifetime_usd_milestones_crossed(
+                case["previous"].as_f64().unwrap_or(0.0),
+                case["current"].as_f64().unwrap_or(0.0),
+            )),
+            "milestones_tokens" => json!(state_harness::lifetime_token_milestones_crossed(
+                case["previous"].as_u64().unwrap_or(0),
+                case["current"].as_u64().unwrap_or(0),
+            )),
+            "monday" => state_harness::monday(&case),
             _ => Value::Null,
         };
         results.push(out);

@@ -1,0 +1,86 @@
+namespace switchboard
+// Linux keychain file-store fallback (docs/linux.md):
+// <app_data>/config/secrets-linux/<service>/<account> with sanitized path
+// segments and owner-only permissions (0600 files). When secret-tool is
+// absent (headless sessions, no D-Bus), release builds read/write/delete
+// through this store. Deletion is deterministic and idempotent here.
+
+pub fn wd_keychain_sanitize(segment: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = segment.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = segment.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 46u8 || c == 95u8 || c == 45u8
+        if ok { out.push_byte(c) } else { out.push_byte(95u8) }
+        continue(i + 1)
+    }
+    wd_bt(out)
+}
+
+pub fn wd_keychain_secrets_root() -> str needs { std.sys.Env } {
+    wd_joinp(wd_joinp(wd_app_data_dir(), "config".clone()), "secrets-linux".clone())
+}
+
+pub fn wd_keychain_secret_path(service: str, account: str) -> str needs { std.sys.Env } {
+    let svc = wd_keychain_sanitize(service)
+    let acct = wd_keychain_sanitize(account)
+    wd_joinp(wd_joinp(wd_keychain_secrets_root(), svc), acct)
+}
+
+pub fn wd_keychain_write(service: str, account: str, secret: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let p = wd_keychain_secret_path(service, account)
+    match wd_path_parent(p.clone()) {
+        .Some(d) => { let _ = wd_make_dir_all(d.clone()); let _ = wd_try_create_dir_mode(d, 0o700u32) }
+        .None => {}
+    }
+    // std.sys.Fs.write creates new files with 0600 (masked by umask) on POSIX.
+    try {
+        std.sys.Fs.write(p, std.bytes.of_str(secret.clone()))?
+        true
+    } catch { e => wd_write_text(p, secret) }
+}
+
+fn wd_try_create_dir_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(path, mode)?; true } catch { e => false }
+}
+
+pub fn wd_keychain_read(service: str, account: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = wd_keychain_secret_path(service, account)
+    if !wd_path_exists(p.clone()) { return .None }
+    wd_read_text(p)
+}
+
+pub fn wd_keychain_delete(service: str, account: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let p = wd_keychain_secret_path(service, account)
+    if !wd_path_exists(p.clone()) { return true }
+    let ok = try {
+        std.sys.Fs.remove(p.clone())?
+        true
+    } catch { e => wd_remove_file(p.clone()) }
+    ok
+}
+
+pub fn wd_keychain_known_entries() -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = Vec.new<(str, str)>()
+    v.push(("com.tarunagarwal.mac-ai-switchboard.account".clone(), "session-token".clone()))
+    v.push(("com.tarunagarwal.mac-ai-switchboard.device".clone(), "machine-id-digest".clone()))
+    v
+}
+
+pub fn wd_keychain_delete_known() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let removed: Vec<str> = Vec.new<str>()
+    let entries = wd_keychain_known_entries()
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() { break }
+        let service = entries[i].0.clone()
+        let account = entries[i].1.clone()
+        let p = wd_keychain_secret_path(service.clone(), account.clone())
+        if wd_path_exists(p.clone()) {
+            if wd_keychain_delete(service.clone(), account.clone()) { removed.push("keychain://${service}/${account}".clone()) }
+        }
+        i += 1
+    }
+    removed
+}
