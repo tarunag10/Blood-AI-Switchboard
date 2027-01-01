@@ -106,7 +106,7 @@ pub fn wd_managed_change_records_platform(platform: str) -> Vec<WdChangeRecord> 
         } else if r.id == "login-item" {
             r.paths = wd_p2("~/.config/autostart/ai-switchboard.desktop".clone(), "~/.config/autostart/AI Switchboard.desktop".clone())
         } else if r.id == "app-state" {
-            r.paths = wd_p5("~/.config/autostart/ai-switchboard.desktop".clone(), "~/.config/autostart/AI Switchboard.desktop".clone(), "~/.local/share/com.tarunagarwal.mac-ai-switchboard".clone(), "~/.cache/com.tarunagarwal.mac-ai-switchboard".clone(), "~/.local/share/headroom".clone())
+            r.paths = wd_p5("~/.config/autostart/ai-switchboard.desktop".clone(), "~/.config/autostart/AI Switchboard.desktop".clone(), "~/.local/share/com.dev.mac-ai-switchboard".clone(), "~/.cache/com.dev.mac-ai-switchboard".clone(), "~/.local/share/headroom".clone())
         }
         out.push(r)
         i += 1
@@ -239,13 +239,13 @@ pub fn wd_managed_change_records() -> Vec<WdChangeRecord> {
     out.push(wd_rec("login-item".clone(), "launch_agent".clone(), "Launch at login".clone(),
         "App-managed LaunchAgent files and launch-at-login state.".clone(),
         wd_p1("~/Library/LaunchAgents/".clone()),
-        "com.tarunagarwal.mac-ai-switchboard".clone(), .None,
+        "com.dev.mac-ai-switchboard".clone(), .None,
         "Verified by autostart status check".clone(),
         "Disable launch-at-login and remove app-managed LaunchAgent files.".clone()))
     out.push(wd_rec("app-state".clone(), "app_state".clone(), "AI Switchboard app state".clone(),
         "App preferences, caches, logs, and known Keychain entries.".clone(),
-        wd_p2("~/Library/Preferences/com.tarunagarwal.mac-ai-switchboard*".clone(), "~/Library/Caches/com.tarunagarwal.mac-ai-switchboard".clone()),
-        "com.tarunagarwal.mac-ai-switchboard".clone(), .None,
+        wd_p2("~/Library/Preferences/com.dev.mac-ai-switchboard*".clone(), "~/Library/Caches/com.dev.mac-ai-switchboard".clone()),
+        "com.dev.mac-ai-switchboard".clone(), .None,
         "Verified by uninstall disclosure".clone(),
         "Delete app preferences, caches, logs, and known Keychain entries.".clone()))
     out.push(wd_rec("plugins-backups".clone(), "plugin".clone(), "Add-ons".clone(),

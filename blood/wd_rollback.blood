@@ -815,16 +815,16 @@ pub fn wd_linux_app_state_paths() -> Vec<str> needs { std.sys.Env } {
     let v: Vec<str> = Vec.new<str>()
     v.push(wd_joinp(wd_joinp(config_home.clone(), "autostart"), "ai-switchboard.desktop".clone()))
     v.push(wd_joinp(wd_joinp(config_home, "autostart"), "AI Switchboard.desktop".clone()))
-    v.push(wd_joinp(data_home.clone(), "com.tarunagarwal.mac-ai-switchboard".clone()))
-    v.push(wd_joinp(cache_home, "com.tarunagarwal.mac-ai-switchboard".clone()))
+    v.push(wd_joinp(data_home.clone(), "com.dev.mac-ai-switchboard".clone()))
+    v.push(wd_joinp(cache_home, "com.dev.mac-ai-switchboard".clone()))
     v.push(wd_joinp(data_home, "headroom".clone()))
     v
 }
 
 pub fn wd_known_keychain_labels() -> Vec<str> {
     let v: Vec<str> = Vec.new<str>()
-    v.push("keychain://com.tarunagarwal.mac-ai-switchboard.account/session-token".clone())
-    v.push("keychain://com.tarunagarwal.mac-ai-switchboard.device/machine-id-digest".clone())
+    v.push("keychain://com.dev.mac-ai-switchboard.account/session-token".clone())
+    v.push("keychain://com.dev.mac-ai-switchboard.device/machine-id-digest".clone())
     v
 }
 
@@ -856,10 +856,10 @@ pub fn wd_dedicated_preview(record_id: str) -> Result<WdRollbackPreview, str> ne
         ev.push("No launchctl step is needed on Linux; the XDG autostart entry is removed directly.".clone())
         return .Ok(WdRollbackPreview {
             record_id: record_id.clone(), owner: "Launch at login".clone(), target_path: wd_join(paths, ", "),
-            marker: "com.tarunagarwal.mac-ai-switchboard".clone(), backup_path: .None,
+            marker: "com.dev.mac-ai-switchboard".clone(), backup_path: .None,
             marker_present: present, backup_exists: true,
             status: if present { "ready".clone() } else { "blocked".clone() },
-            confirmation_phrase: "Remove com.tarunagarwal.mac-ai-switchboard XDG autostart entry for Launch at login".clone(),
+            confirmation_phrase: "Remove com.dev.mac-ai-switchboard XDG autostart entry for Launch at login".clone(),
             proposed_action: "Disable app autostart and remove only the Switchboard-managed XDG autostart entry.".clone(),
             blocked_reason: if present { .None } else { .Some("No app-managed XDG autostart entry exists in ~/.config/autostart.".clone()) },
             evidence: ev,
@@ -918,10 +918,10 @@ pub fn wd_dedicated_preview(record_id: str) -> Result<WdRollbackPreview, str> ne
         ev.push("Runtime storage, user repositories, shell profiles, provider configs, and LaunchAgents are not modified by this row.".clone())
         return .Ok(WdRollbackPreview {
             record_id: record_id.clone(), owner: "AI Switchboard app state".clone(), target_path: target,
-            marker: "com.tarunagarwal.mac-ai-switchboard".clone(), backup_path: .None,
+            marker: "com.dev.mac-ai-switchboard".clone(), backup_path: .None,
             marker_present: present, backup_exists: true,
             status: if present { "ready".clone() } else { "blocked".clone() },
-            confirmation_phrase: "Delete com.tarunagarwal.mac-ai-switchboard app state".clone(),
+            confirmation_phrase: "Delete com.dev.mac-ai-switchboard app state".clone(),
             proposed_action: "Delete only Switchboard app preferences, caches, logs, WebKit/HTTP storage, saved state, and known keychain entries.".clone(),
             blocked_reason: if present { .None } else { .Some("No Switchboard app-state files exist in managed XDG locations.".clone()) },
             evidence: ev,
@@ -1011,7 +1011,7 @@ pub fn wd_execute_dedicated(record_id: str, confirmation: str) -> Result<WdRollb
         v.push("Tauri autostart disable was requested before file cleanup.".clone())
         v.push("Managed XDG autostart entry was absent after cleanup.".clone())
         v.push("No shell, client, repo, Keychain, or runtime storage files were modified by this cleanup.".clone())
-        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "Launch at login".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "com.tarunagarwal.mac-ai-switchboard".clone(), verification: v })
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "Launch at login".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "com.dev.mac-ai-switchboard".clone(), verification: v })
     }
     if record_id == "plugins-backups" {
         let before_hosts = wd_ponytail_hosts()
@@ -1074,7 +1074,7 @@ pub fn wd_execute_dedicated(record_id: str, confirmation: str) -> Result<WdRollb
         v.push("Managed app preferences, caches, logs, WebKit/HTTP storage, and saved state were absent after cleanup.".clone())
         v.push("Known app keychain labels were requested for deletion without reading secret values.".clone())
         v.push("Runtime storage, LaunchAgents, shell profiles, provider configs, and user repositories were not modified by this row.".clone())
-        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "AI Switchboard app state".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "com.tarunagarwal.mac-ai-switchboard".clone(), verification: v })
+        return .Ok(WdRollbackResult { record_id: record_id.clone(), owner: "AI Switchboard app state".clone(), target_path: wd_join(paths, ", "), restored_from: restored, safety_backup_path: .None, marker: "com.dev.mac-ai-switchboard".clone(), verification: v })
     }
     .Err("Dedicated cleanup rollback is currently enabled only for repo-intelligence, login-item, plugins-backups, managed-storage, and app-state.".clone())
 }

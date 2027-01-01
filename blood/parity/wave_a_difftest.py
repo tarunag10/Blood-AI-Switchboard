@@ -18,7 +18,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 BLOOD = os.environ.get("WAVE_A_BIN", os.path.join(os.path.dirname(HERE), "switchboard"))
 ORACLE = os.environ.get("AISB_ORACLE", "/tmp/aisb-deb/usr/bin/mac-ai-switchboard")
-LIBRARY_PATH = os.environ.get("AISB_LIBRARY_PATH", "/home/tarun/aisb-sysroot/root/usr/lib/x86_64-linux-gnu:/home/tarun/aisb-sysroot/root/lib/x86_64-linux-gnu")
+LIBRARY_PATH = os.environ.get("AISB_LIBRARY_PATH", "/home/dev/aisb-sysroot/root/usr/lib/x86_64-linux-gnu:/home/dev/aisb-sysroot/root/lib/x86_64-linux-gnu")
 
 FLAGS = [
     "--disable-routing",
@@ -292,8 +292,8 @@ def fx_uninstall_app_state(H):
     write(H, ".codex/AGENTS.md", "# x\n# >>> ai-switchboard:rtk >>>\nn\n# <<< ai-switchboard:rtk <<<\n")
     write(H, ".config/autostart/ai-switchboard.desktop", "[Desktop Entry]\n")
     write(H, ".config/autostart/AI Switchboard.desktop", "[Desktop Entry]\n")
-    write(H, ".local/share/com.tarunagarwal.mac-ai-switchboard/data", "x")
-    write(H, ".cache/com.tarunagarwal.mac-ai-switchboard/cache", "x")
+    write(H, ".local/share/com.dev.mac-ai-switchboard/data", "x")
+    write(H, ".cache/com.dev.mac-ai-switchboard/cache", "x")
     write(H, ".local/share/headroom/mac-ai-switchboard.log", "")
     write(H, ".local/share/ai-switchboard/config/activity-facts.json", "{}")
     write(H, ".local/share/ai-switchboard/config/client-setup.json", """{"configuredClients":{"claude_code":"t","codex_cli":"t"},"managedShellFiles":{},"rtkDisabled":false}
@@ -384,8 +384,8 @@ def fx_custom_xdg(H):
     write(H, ".claude/settings.json", """{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:6767"},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/h/headroom-rtk-rewrite.sh"}]}]}}
 """)
     write(H, ".config/autostart/ai-switchboard.desktop", "desktop\n")
-    write(H, "xdgdata/com.tarunagarwal.mac-ai-switchboard/data", "x")
-    write(H, "xdgcache/com.tarunagarwal.mac-ai-switchboard/cache", "x")
+    write(H, "xdgdata/com.dev.mac-ai-switchboard/data", "x")
+    write(H, "xdgcache/com.dev.mac-ai-switchboard/cache", "x")
     write(H, "xdgdata/headroom/mac-ai-switchboard.log", "")
     write(H, ".claude/hooks/headroom-rtk-rewrite.sh", "#!/bin/sh\n")
     write(H, ".zshrc", "# user\n# >>> ai-switchboard:claude_code >>>\nbody\n# <<< ai-switchboard:claude_code <<<\n")

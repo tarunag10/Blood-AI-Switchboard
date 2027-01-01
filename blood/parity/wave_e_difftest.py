@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 
 ROOT = Path(__file__).resolve().parent
 BLOOD = os.environ.get("WAVE_E_BIN", str(ROOT.parent / "switchboard"))
-REPO = Path("/home/tarun/work/Blood-AI-Switchboard")
+REPO = Path("/home/dev/work/Blood-AI-Switchboard")
 SRC_LIB = REPO / "src" / "lib"
 RUST_SRC = REPO / "src-tauri" / "src"
 ORACLE_DIR = ROOT / "rust_oracle"

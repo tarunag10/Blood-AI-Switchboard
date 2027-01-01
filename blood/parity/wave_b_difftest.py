@@ -1044,7 +1044,7 @@ def main():
         except Exception as exc:
             check(label, f"bad json {a.stdout[:120]} {b.stdout[:120]} {exc}", "json")
 
-    fixture = Path("/home/tarun/work/Blood-AI-Switchboard/benchmarks/fixtures/semantic-cache-quality-evidence.json")
+    fixture = Path("/home/dev/work/Blood-AI-Switchboard/benchmarks/fixtures/semantic-cache-quality-evidence.json")
     if fixture.exists():
         raw = json.loads(fixture.read_text())
         for name, case in [

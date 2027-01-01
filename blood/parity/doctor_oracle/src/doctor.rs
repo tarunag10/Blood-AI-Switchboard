@@ -902,7 +902,7 @@ mod doctor_tests {
             launch_agent_status: crate::models::LaunchAgentRuntimeStatus {
                 installed: false,
                 path: None,
-                label: "com.tarunagarwal.mac-ai-switchboard".to_string(),
+                label: "com.dev.mac-ai-switchboard".to_string(),
                 loaded: Some(false),
                 load_detail: Some(
                     "launchctl does not report test LaunchAgent as loaded.".to_string(),

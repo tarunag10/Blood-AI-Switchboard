@@ -1,14 +1,14 @@
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/lmcache_promotion_gate.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/lmcache_promotion_gate.rs"]
 mod lmcache;
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/plugin_promotion_gate.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/plugin_promotion_gate.rs"]
 mod plugin;
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/gateway_readiness.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/gateway_readiness.rs"]
 mod gateway;
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/semantic_cache_experiment.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/semantic_cache_experiment.rs"]
 mod sem;
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/mcp_registry.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/mcp_registry.rs"]
 mod mcp_registry;
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/tool_manager/repo_memory.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/tool_manager/repo_memory.rs"]
 mod repo_memory;
 
 use serde_json::{json, Value};

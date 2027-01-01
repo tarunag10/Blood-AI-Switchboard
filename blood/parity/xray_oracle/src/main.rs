@@ -321,9 +321,9 @@ mod state {
     }
 }
 
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/analytics_normalization.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/analytics_normalization.rs"]
 mod analytics_normalization;
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/token_xray.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/token_xray.rs"]
 mod token_xray;
 
 use optimization::cache_metrics::{CacheTokenMetrics, CacheTokenMetricsEvidence};

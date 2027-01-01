@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BLOOD = os.environ.get("WAVE_D_BIN", str(ROOT.parent / "switchboard"))
-REPO = Path("/home/tarun/work/Blood-AI-Switchboard")
+REPO = Path("/home/dev/work/Blood-AI-Switchboard")
 SRC_LIB = REPO / "src" / "lib"
 RUST_SRC = REPO / "src-tauri" / "src"
 ORACLE_DIR = ROOT / "doctor_oracle"
@@ -499,7 +499,7 @@ def run_extended_parity(tmp):
             "managed-storage": ["~/.local/share/ai-switchboard", "~/.local/share/Mac AI Switchboard", "~/.local/share/Headroom", "~/.headroom"],
             "repo-intelligence": ["~/.local/share/ai-switchboard/config/repo-intelligence-latest.json"],
             "login-item": ["~/.config/autostart/ai-switchboard.desktop", "~/.config/autostart/AI Switchboard.desktop"],
-            "app-state": ["~/.config/autostart/ai-switchboard.desktop", "~/.config/autostart/AI Switchboard.desktop", "~/.local/share/com.tarunagarwal.mac-ai-switchboard", "~/.cache/com.tarunagarwal.mac-ai-switchboard", "~/.local/share/headroom"],
+            "app-state": ["~/.config/autostart/ai-switchboard.desktop", "~/.config/autostart/AI Switchboard.desktop", "~/.local/share/com.dev.mac-ai-switchboard", "~/.cache/com.dev.mac-ai-switchboard", "~/.local/share/headroom"],
         }
         for rec in (exp_lin if isinstance(exp_lin, list) else exp_lin.get("records", [])):
             rid = rec.get("recordId") or rec.get("id")

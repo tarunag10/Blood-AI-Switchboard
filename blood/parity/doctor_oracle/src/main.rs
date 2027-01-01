@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/models.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/models.rs"]
 pub mod models;
 
 mod client_adapter_contract {
@@ -119,7 +119,7 @@ mod state {
             proxy_bind_address: "127.0.0.1:6767".into(), proxy_auth_status: "loopback_validated_unauthenticated".into(),
             proxy_auth_detail: "test".into(), headroom_pid: None,
             launch_agent_status: crate::models::LaunchAgentRuntimeStatus {
-                installed: false, path: None, label: "com.tarunagarwal.mac-ai-switchboard".into(),
+                installed: false, path: None, label: "com.dev.mac-ai-switchboard".into(),
                 loaded: Some(false), load_detail: None, legacy_installed: false, legacy_path: None,
                 legacy_label: "Headroom".into(), legacy_loaded: Some(false), legacy_load_detail: None,
             },
@@ -250,7 +250,7 @@ fn main() {
             println!("{}", serde_json::to_string(&rep).unwrap());
         }
         "connector_meta" | "connector-meta" => {
-            let raw = std::fs::read_to_string("/home/tarun/work/Blood-AI-Switchboard/connectors/manifest.json").expect("manifest");
+            let raw = std::fs::read_to_string("/home/dev/work/Blood-AI-Switchboard/connectors/manifest.json").expect("manifest");
             let manifest: serde_json::Value = serde_json::from_str(&raw).expect("manifest json");
             let id = args[1].as_str();
             let e = manifest.as_array().unwrap().iter().find(|x| x["id"].as_str() == Some(id)).expect("connector");

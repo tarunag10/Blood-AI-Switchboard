@@ -755,7 +755,7 @@ test "dedicated_login_item_preview_and_execute" {
             let _ = wd_write_text(entry.clone(), "[Desktop Entry]\nExec=/opt/ai-switchboard/ai-switchboard --autostart\n".clone())
             let p = match wd_dedicated_preview("login-item".clone()) { .Ok(p) => p, .Err(_) => { assert false; return } }
             assert p.status == "ready"
-            assert p.confirmation_phrase == "Remove com.tarunagarwal.mac-ai-switchboard XDG autostart entry for Launch at login"
+            assert p.confirmation_phrase == "Remove com.dev.mac-ai-switchboard XDG autostart entry for Launch at login"
             let res = match wd_execute_dedicated("login-item".clone(), p.confirmation_phrase.clone()) {
                 .Ok(r) => r,
                 .Err(_) => { assert false; return }
@@ -1114,15 +1114,15 @@ test "app_state_cleanup_deletes_linux_keychain_file_store_entries" {
             let p = wd_joinp(wd_joinp(wd_config_home(), "autostart".clone()), "ai-switchboard.desktop".clone())
             let _ = wd_make_dir_all(wd_path_parent(p.clone()) ?? root.clone())
             let _ = wd_write_text(p.clone(), "[Desktop Entry]\nExec=/opt/ai-switchboard/ai-switchboard\n".clone())
-            assert wd_keychain_write("com.tarunagarwal.mac-ai-switchboard.account".clone(), "session-token".clone(), "tok".clone())
-            assert wd_keychain_write("com.tarunagarwal.mac-ai-switchboard.device".clone(), "machine-id-digest".clone(), "mid".clone())
+            assert wd_keychain_write("com.dev.mac-ai-switchboard.account".clone(), "session-token".clone(), "tok".clone())
+            assert wd_keychain_write("com.dev.mac-ai-switchboard.device".clone(), "machine-id-digest".clone(), "mid".clone())
             match wd_dedicated_preview("app-state".clone()) { .Ok(preview) => {
                 assert preview.status == "ready"
-                let res = wd_execute_dedicated("app-state".clone(), "Delete com.tarunagarwal.mac-ai-switchboard app state".clone())
+                let res = wd_execute_dedicated("app-state".clone(), "Delete com.dev.mac-ai-switchboard app state".clone())
                 assert res is .Ok(_)
             }, .Err(_) => assert false }
-            assert !wd_path_exists(wd_keychain_secret_path("com.tarunagarwal.mac-ai-switchboard.account".clone(), "session-token".clone()))
-            assert !wd_path_exists(wd_keychain_secret_path("com.tarunagarwal.mac-ai-switchboard.device".clone(), "machine-id-digest".clone()))
+            assert !wd_path_exists(wd_keychain_secret_path("com.dev.mac-ai-switchboard.account".clone(), "session-token".clone()))
+            assert !wd_path_exists(wd_keychain_secret_path("com.dev.mac-ai-switchboard.device".clone(), "machine-id-digest".clone()))
         }
     }
 }

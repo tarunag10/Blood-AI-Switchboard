@@ -13,7 +13,7 @@ mod models {
     pub enum SwitchboardMode { Off, Rtk, Full, Headroom }
 }
 
-#[path = "/home/tarun/work/Blood-AI-Switchboard/src-tauri/src/semantic_cache.rs"]
+#[path = "/home/dev/work/Blood-AI-Switchboard/src-tauri/src/semantic_cache.rs"]
 mod semantic_cache;
 
 use semantic_cache::{

@@ -20,7 +20,7 @@ BLOOD = ROOT.parent / "switchboard"
 ORACLE = Path("/tmp/wc-oracle/target/debug/wc-oracle")
 ORACLE_SRC = ROOT / "oracle"
 ORACLE_TARGET = "/tmp/wc-oracle/target"
-REPO = Path("/home/tarun/work/Blood-AI-Switchboard")
+REPO = Path("/home/dev/work/Blood-AI-Switchboard")
 FIX = REPO / "benchmarks" / "fixtures"
 
 passed = 0

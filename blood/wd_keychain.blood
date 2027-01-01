@@ -63,8 +63,8 @@ pub fn wd_keychain_delete(service: str, account: str) -> bool needs { std.sys.En
 
 pub fn wd_keychain_known_entries() -> Vec<(str, str)> {
     let v: Vec<(str, str)> = Vec.new<(str, str)>()
-    v.push(("com.tarunagarwal.mac-ai-switchboard.account".clone(), "session-token".clone()))
-    v.push(("com.tarunagarwal.mac-ai-switchboard.device".clone(), "machine-id-digest".clone()))
+    v.push(("com.dev.mac-ai-switchboard.account".clone(), "session-token".clone()))
+    v.push(("com.dev.mac-ai-switchboard.device".clone(), "machine-id-digest".clone()))
     v
 }
 
