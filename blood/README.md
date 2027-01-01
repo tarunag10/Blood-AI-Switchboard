@@ -331,7 +331,7 @@ Requires Clang 18 and the Blood toolchain (v0.0.28):
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$HOME/.local/clang18/bin/clang
-cd /home/tarun/work/Blood-AI-Switchboard/blood
+cd /home/dev/work/Blood-AI-Switchboard/blood
 blood test                       # 543 passed
 blood check                      # ok
 blood lint                       # exit 0 (advice only; allowed by blood-lint.json)
@@ -357,10 +357,10 @@ python3 parity/wave_e_difftest.py      # cases=207 match=207 mismatches=0
 ```
 
 Oracles used by the differential scripts:
-- Rust CLI: `/home/tarun/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard`
-- Node repo-intelligence: `node /home/tarun/work/Blood-AI-Switchboard/scripts/repo-intelligence.mjs`
+- Rust CLI: `/home/dev/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard`
+- Node repo-intelligence: `node /home/dev/work/Blood-AI-Switchboard/scripts/repo-intelligence.mjs`
 - Desktop headless flags: `/tmp/aisb-deb/usr/bin/mac-ai-switchboard`
-  (with `/home/tarun/aisb-sysroot/env.sh` + isolated HOME, as driven by
+  (with `/home/dev/aisb-sysroot/env.sh` + isolated HOME, as driven by
   `parity/exports_diff_test.py` and `parity/engines_difftest.py`)
 - SBZ1 codec oracle: `/tmp/sbz1-oracle/target/release/sbz1-oracle` (built on
   demand from the unmodified `switchboard-core` crate)

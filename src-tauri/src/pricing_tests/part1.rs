@@ -4,11 +4,11 @@ use super::*;
 fn account_keychain_services_keep_legacy_primary_with_switchboard_alias() {
     assert_eq!(
         super::SWITCHBOARD_ACCOUNT_KEYCHAIN_SERVICE,
-        "com.tarunagarwal.mac-ai-switchboard.account"
+        "com.dev.mac-ai-switchboard.account"
     );
     assert_eq!(
         super::SWITCHBOARD_ACCOUNT_COMPAT_KEYCHAIN_SERVICE,
-        "com.tarunagarwal.ai-switchboard.account"
+        "com.dev.ai-switchboard.account"
     );
 }
 

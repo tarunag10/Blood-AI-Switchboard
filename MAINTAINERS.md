@@ -2,15 +2,15 @@
 
 ## Project Owner
 
-- Tarun Agarwal (`@tarunag10`)
+- tarunag10 (`@tarunag10`)
 
-Tarun Agarwal is the owner, release authority, and final approver for this
+tarunag10 is the owner, release authority, and final approver for this
 repository.
 
 ## Approval Policy
 
 No pull request from another person, bot, fork, dependency-update service, or
-external contributor should be accepted or merged unless Tarun Agarwal explicitly
+external contributor should be accepted or merged unless tarunag10 explicitly
 approves it.
 
 Passing CI is required for many changes, but passing CI is not approval.
@@ -30,6 +30,6 @@ The maintainer is responsible for:
 
 Maintainer access is not granted automatically through contribution volume.
 
-Any future maintainer must be explicitly appointed by Tarun Agarwal and added to
+Any future maintainer must be explicitly appointed by tarunag10 and added to
 this file and `.github/CODEOWNERS`.
 

@@ -9,7 +9,7 @@ enforces them.
 ## Required Maintainer Approval
 
 No pull request from another person, bot, fork, dependency-update service, or
-external contributor should be merged unless Tarun Agarwal (`@tarunag10`)
+external contributor should be merged unless tarunag10 (`@tarunag10`)
 explicitly approves it.
 
 Current live repository check on 2026-06-27: GitHub reported

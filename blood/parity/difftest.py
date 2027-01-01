@@ -2,8 +2,8 @@
 """Differential test: Rust switchboard compress vs Blood port compress."""
 import subprocess, sys, os, json
 
-RUST = "/home/tarun/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard"
-BLOOD = "/home/tarun/work/Blood-AI-Switchboard/blood/switchboard"
+RUST = "/home/dev/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard"
+BLOOD = "/home/dev/work/Blood-AI-Switchboard/blood/switchboard"
 
 def big_text():
     parts = []

@@ -91,7 +91,7 @@ describe("RepoMapView job and artifact flows", () => {
     renderView();
     await screen.findByText("Path ready");
     expect(mocks.invoke).toHaveBeenCalledWith("preflight_repo_map", {
-      repoPath: "/Users/tarunagarwal/Developer/Codex-Repos/mac-ai-switchboard",
+      repoPath: "/Users/dev/Developer/Codex-Repos/mac-ai-switchboard",
     });
 
     const input = screen.getByRole("textbox", { name: "Repository path" });
@@ -222,7 +222,7 @@ describe("RepoMapView job and artifact flows", () => {
     expect(screen.queryByText("ignore me")).not.toBeInTheDocument();
 
     act(() => mocks.eventHandler?.({ payload: {
-      repoPath: "/Users/tarunagarwal/Developer/Codex-Repos/mac-ai-switchboard",
+      repoPath: "/Users/dev/Developer/Codex-Repos/mac-ai-switchboard",
       phase: "running", stream: "status", message: "Scanning imports", toolId: "madge",
       toolStatus: "ok", progressPercent: 40, completedTools: 2, totalTools: 5,
     } }));

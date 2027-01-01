@@ -12,7 +12,7 @@
     ],
     "createUpdaterArtifacts": false,
     "category": "DeveloperTool",
-    "publisher": "Tarun Agarwal",
+    "publisher": "tarunag10",
     "homepage": "https://github.com/tarunag10/ai-switchboard",
     "license": "MIT",
     "shortDescription": "Local-first switchboard for AI coding-agent routing and token savings.",

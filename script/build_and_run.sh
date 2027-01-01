@@ -3,7 +3,7 @@ set -euo pipefail
 
 MODE="${1:-run}"
 APP_NAME="Mac AI Switchboard"
-BUNDLE_ID="com.tarunagarwal.mac-ai-switchboard"
+BUNDLE_ID="com.dev.mac-ai-switchboard"
 PROCESS_PATTERN="(^|/)target/.*/mac-ai-switchboard|Mac AI Switchboard.app/Contents/MacOS/mac-ai-switchboard"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -44,7 +44,7 @@ plist_value() {
 }
 
 [[ "$(plist_value CFBundleExecutable)" == "ai-switchboard-codex-probe" ]]
-[[ "$(plist_value CFBundleIdentifier)" == "com.tarunagarwal.mac-ai-switchboard.codex-probe" ]]
+[[ "$(plist_value CFBundleIdentifier)" == "com.dev.mac-ai-switchboard.codex-probe" ]]
 [[ "$(plist_value CFBundlePackageType)" == "APPL" ]]
 [[ "$(plist_value LSBackgroundOnly)" == "true" ]]
 [[ "$(plist_value LSMinimumSystemVersion)" == "14.0" ]]
@@ -141,7 +141,7 @@ if [[ -n "${PARENT_APP}" ]]; then
     fi
 
     DESIGNATED_REQUIREMENT="$(codesign -d -r- "${HELPER_APP}" 2>&1)"
-    if [[ "${DESIGNATED_REQUIREMENT}" != *'identifier "com.tarunagarwal.mac-ai-switchboard.codex-probe"'* ||
+    if [[ "${DESIGNATED_REQUIREMENT}" != *'identifier "com.dev.mac-ai-switchboard.codex-probe"'* ||
       "${DESIGNATED_REQUIREMENT}" != *"anchor apple generic"* ]]; then
       echo "The Developer ID helper designated requirement is not pinned to its identifier and Apple anchor." >&2
       exit 1

@@ -28,13 +28,13 @@ describe("uninstallDisclosure", () => {
       "AWS credentials, SSO cache, and profiles are not modified",
     );
     expect(allCopy).toContain("~/Library/Application Support/Headroom");
-    expect(allCopy).toContain("com.tarunagarwal.mac-ai-switchboard");
-    expect(allCopy).toContain("com.tarunagarwal.mac-ai-switchboard");
+    expect(allCopy).toContain("com.dev.mac-ai-switchboard");
+    expect(allCopy).toContain("com.dev.mac-ai-switchboard");
     expect(allCopy).toContain(
-      "~/Library/WebKit/com.tarunagarwal.mac-ai-switchboard",
+      "~/Library/WebKit/com.dev.mac-ai-switchboard",
     );
     expect(allCopy).toContain(
-      "~/Library/HTTPStorages/com.tarunagarwal.mac-ai-switchboard",
+      "~/Library/HTTPStorages/com.dev.mac-ai-switchboard",
     );
     expect(allCopy).toContain("Repo Intelligence");
     expect(allCopy).toContain("repo-intelligence-latest.json");
@@ -107,7 +107,7 @@ describe("uninstallDisclosure", () => {
     expect(report).toContain("Marker: repo-intelligence-latest.json");
     expect(report).toContain("Backup: not required");
     expect(report).toContain("~/Library/Application Support/Headroom");
-    expect(report).toContain("bundle-id:com.tarunagarwal.mac-ai-switchboard");
+    expect(report).toContain("bundle-id:com.dev.mac-ai-switchboard");
     expect(report).toContain(uninstallDisclosureFooter);
   });
 

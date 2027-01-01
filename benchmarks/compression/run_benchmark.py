@@ -32,7 +32,7 @@ ROOT = HERE.parents[1]
 DEFAULT_SB_BIN = ROOT / "crates" / "switchboard-cli" / "target" / "debug" / "switchboard"
 
 
-def read_env(path: str = "/home/tarun/.hermes/.env") -> dict[str, str]:
+def read_env(path: str = "/tmp/blood-dev/.env") -> dict[str, str]:
     vals: dict[str, str] = {}
     for line in open(path, encoding="utf-8"):
         line = line.strip()
@@ -426,8 +426,8 @@ def main() -> int:
     args = ap.parse_args()
 
     defaults = {
-        "malibu": ("https://api.malibu.tech/v1", "deepseek-v4.1-flash-1214", "CODECOUNSEL_MALIBU_API_KEY"),
-        "tarka": ("https://tarka.rest/v1", "deepseek-v4.1-flash", "CODECOUNSEL_TARKA_API_KEY"),
+        "malibu": ("https://api.malibu.tech/v1", "deepseek-v4.1-flash-1214", "MALIBU_API_KEY"),
+        "tarka": ("https://tarka.rest/v1", "deepseek-v4.1-flash", "TARKA_API_KEY"),
     }
     direct_url = (args.direct_url or defaults[args.provider][0]).rstrip("/") + "/chat/completions"
     model = args.model or defaults[args.provider][1]

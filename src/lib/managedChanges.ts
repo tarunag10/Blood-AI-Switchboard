@@ -374,7 +374,7 @@ export const managedChangeRecords: ManagedChangeRecord[] = [
     owner: "Launch at login",
     text: "App-managed LaunchAgent files and launch-at-login state.",
     paths: ["~/Library/LaunchAgents/"],
-    markerId: "com.tarunagarwal.mac-ai-switchboard",
+    markerId: "com.dev.mac-ai-switchboard",
     backupPath: null,
     lastVerifiedLabel: "Verified by autostart status check",
     rollback:
@@ -386,10 +386,10 @@ export const managedChangeRecords: ManagedChangeRecord[] = [
     owner: "AI Switchboard app state",
     text: "App preferences, caches, logs, and known Keychain entries.",
     paths: [
-      "~/Library/Preferences/com.tarunagarwal.mac-ai-switchboard*",
-      "~/Library/Caches/com.tarunagarwal.mac-ai-switchboard",
+      "~/Library/Preferences/com.dev.mac-ai-switchboard*",
+      "~/Library/Caches/com.dev.mac-ai-switchboard",
     ],
-    markerId: "com.tarunagarwal.mac-ai-switchboard",
+    markerId: "com.dev.mac-ai-switchboard",
     backupPath: null,
     lastVerifiedLabel: "Verified by uninstall disclosure",
     rollback:

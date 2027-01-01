@@ -10,7 +10,7 @@ import os, re, shutil, subprocess, sys, tempfile
 
 ORACLE = "/tmp/aisb-deb/usr/bin/mac-ai-switchboard"
 BLOOD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "switchboard")
-SYSROOT_ENV = "/home/tarun/aisb-sysroot/env.sh"
+SYSROOT_ENV = "/home/dev/aisb-sysroot/env.sh"
 
 
 def sysroot_library_path():

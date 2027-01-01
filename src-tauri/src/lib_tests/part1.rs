@@ -161,7 +161,7 @@ fn dedicated_cleanup_rollback_removes_managed_launch_agents_only() {
     let _guard = AppStorageEnvGuard::isolated(scratch.path());
     let launch_agents = scratch.path().join("Library").join("LaunchAgents");
     std::fs::create_dir_all(&launch_agents).expect("create launch agents");
-    let managed = launch_agents.join("com.tarunagarwal.mac-ai-switchboard.plist");
+    let managed = launch_agents.join("com.dev.mac-ai-switchboard.plist");
     let legacy = launch_agents.join("Headroom.plist");
     let unrelated = launch_agents.join("com.example.other.plist");
     std::fs::write(&managed, "<plist>managed</plist>\n").expect("write managed");
@@ -176,9 +176,9 @@ fn dedicated_cleanup_rollback_removes_managed_launch_agents_only() {
     assert_eq!(preview.status, ManagedRollbackExecutionStatus::Ready);
     assert_eq!(
         preview.confirmation_phrase,
-        "Remove com.tarunagarwal.mac-ai-switchboard LaunchAgent for Launch at login"
+        "Remove com.dev.mac-ai-switchboard LaunchAgent for Launch at login"
     );
-    assert!(preview.target_path.contains("com.tarunagarwal"));
+    assert!(preview.target_path.contains("com.dev"));
     assert!(preview.target_path.contains("Headroom.plist"));
     assert!(preview
         .evidence
@@ -188,7 +188,7 @@ fn dedicated_cleanup_rollback_removes_managed_launch_agents_only() {
     let result = crate::dedicated_cleanup_rollback::execute_dedicated_cleanup_rollback_inner(
         None,
         "login-item".to_string(),
-        "Remove com.tarunagarwal.mac-ai-switchboard LaunchAgent for Launch at login".to_string(),
+        "Remove com.dev.mac-ai-switchboard LaunchAgent for Launch at login".to_string(),
     )
     .expect("execute cleanup");
     assert_eq!(result.record_id, "login-item");
@@ -270,8 +270,8 @@ fn dedicated_cleanup_rollback_removes_linux_app_state_only() {
     let autostart = config_home.join("autostart/ai-switchboard.desktop");
     let webkit = scratch
         .path()
-        .join("com.tarunagarwal.mac-ai-switchboard/data");
-    let cache = cache_home.join("com.tarunagarwal.mac-ai-switchboard/cache");
+        .join("com.dev.mac-ai-switchboard/data");
+    let cache = cache_home.join("com.dev.mac-ai-switchboard/cache");
     let logs = scratch.path().join("headroom/mac-ai-switchboard.log");
     for path in [&autostart, &webkit, &cache, &logs] {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -286,7 +286,7 @@ fn dedicated_cleanup_rollback_removes_linux_app_state_only() {
     assert_eq!(preview.status, ManagedRollbackExecutionStatus::Ready);
     assert_eq!(
         preview.confirmation_phrase,
-        "Delete com.tarunagarwal.mac-ai-switchboard app state"
+        "Delete com.dev.mac-ai-switchboard app state"
     );
 
     let result = crate::dedicated_cleanup_rollback::execute_dedicated_cleanup_rollback_inner(
@@ -384,7 +384,7 @@ fn dedicated_cleanup_rollback_removes_managed_runtime_storage_only() {
         .path()
         .join("Library")
         .join("Preferences")
-        .join("com.tarunagarwal.mac-ai-switchboard.plist");
+        .join("com.dev.mac-ai-switchboard.plist");
     std::fs::create_dir_all(&app_dir).expect("create app storage");
     std::fs::write(app_dir.join("runtime.json"), "{}").expect("write app storage");
     std::fs::create_dir_all(&legacy_dir).expect("create legacy storage");

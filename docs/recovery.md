@@ -49,7 +49,7 @@ Uninstall removes only Switchboard-owned surfaces:
 - Preserved legacy `~/Library/Application Support/Headroom` after explicit
   uninstall confirmation.
 - `~/.headroom` managed runtime files.
-- Current bundle data for `com.tarunagarwal.mac-ai-switchboard`: Preferences,
+- Current bundle data for `com.dev.mac-ai-switchboard`: Preferences,
   Caches, WebKit data, HTTPStorages, saved application state, logs, and
   LaunchAgents.
 - Current app bundle data plus any old `Headroom.plist` LaunchAgent.

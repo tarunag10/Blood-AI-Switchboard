@@ -400,8 +400,8 @@ mod linux_cleanup_tests {
         let home = XdgHome::new();
         let root = PathBuf::from(std::env::var_os("HOME").unwrap());
         let autostart = root.join(".config/autostart/ai-switchboard.desktop");
-        let webkit = root.join(".local/share/com.tarunagarwal.mac-ai-switchboard");
-        let cache = root.join(".cache/com.tarunagarwal.mac-ai-switchboard");
+        let webkit = root.join(".local/share/com.dev.mac-ai-switchboard");
+        let cache = root.join(".cache/com.dev.mac-ai-switchboard");
         let logs = root.join(".local/share/headroom/mac-ai-switchboard.log");
         let managed = root.join(".local/share/Mac AI Switchboard/runtime.json");
         for file in [

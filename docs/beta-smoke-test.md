@@ -268,7 +268,7 @@ AI Switchboard is free. The app should not require sign-in, checkout, or a prici
 defaults read "$APP_PATH/Contents/Info.plist" CFBundleIdentifier
 ```
 
-Expect: `com.tarunagarwal.mac-ai-switchboard`. The UI should not show Upgrade, trial-expired, checkout, or sign-in-required copy.
+Expect: `com.dev.mac-ai-switchboard`. The UI should not show Upgrade, trial-expired, checkout, or sign-in-required copy.
 
 ## Codex checks (Codex pass)
 

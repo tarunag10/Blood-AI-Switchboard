@@ -58,7 +58,7 @@ validate_app_destination() {
     if [[ -f "${existing_info}" && ! -L "${existing_info}" ]]; then
       existing_identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${existing_info}" 2>/dev/null || true)"
     fi
-    if [[ "${existing_identifier}" != "com.tarunagarwal.mac-ai-switchboard" ]]; then
+    if [[ "${existing_identifier}" != "com.dev.mac-ai-switchboard" ]]; then
       echo "Refusing to replace an app not owned by AI Switchboard: ${destination}" >&2
       exit 1
     fi
@@ -104,7 +104,7 @@ fi
 
 if pgrep -f "${APP_DEST}/Contents/MacOS/mac-ai-switchboard" >/dev/null 2>&1 || \
   pgrep -f "${LEGACY_APP_DEST}/Contents/MacOS/mac-ai-switchboard" >/dev/null 2>&1; then
-  osascript -e 'tell application id "com.tarunagarwal.mac-ai-switchboard" to quit' >/dev/null 2>&1 || true
+  osascript -e 'tell application id "com.dev.mac-ai-switchboard" to quit' >/dev/null 2>&1 || true
   sleep 2
 fi
 pkill -f "${APP_DEST}/Contents/MacOS/mac-ai-switchboard" >/dev/null 2>&1 || true

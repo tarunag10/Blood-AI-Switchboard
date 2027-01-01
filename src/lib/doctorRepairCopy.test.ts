@@ -438,7 +438,7 @@ describe("doctor repair copy", () => {
         id: "rollback-1",
         kind: "rollback",
         title: "Rolled back Codex routing",
-        body: "Removed managed provider block from /Users/tarunagarwal/.codex/config.toml.",
+        body: "Removed managed provider block from /Users/dev/.codex/config.toml.",
         occurredAt: "2026-06-27T10:05:00.000Z",
         status: "warning",
         actor: "user",
@@ -466,7 +466,7 @@ describe("doctor repair copy", () => {
     expect(text).toContain("read-only safety");
     expect(text).toContain("Repo Memory MCP smoke check");
     expect(text).not.toContain("~/.codex/config.toml");
-    expect(text).not.toContain("/Users/tarunagarwal");
+    expect(text).not.toContain("/Users/dev");
   });
 
   it("scrubs secrets from Doctor timeline support sharing", () => {
@@ -476,7 +476,7 @@ describe("doctor repair copy", () => {
         kind: "failed_repair",
         title: "Provider config failed",
         body:
-          "OPENAI_API_KEY=sk-proj_abc123456789012345 leaked near github_pat_1234567890abcdef and /Users/tarunagarwal/.config/tool.",
+          "OPENAI_API_KEY=sk-proj_abc123456789012345 leaked near github_pat_1234567890abcdef and /Users/dev/.config/tool.",
         occurredAt: "2026-06-27T10:10:00.000Z",
         status: "error",
         actor: "doctor",
@@ -490,7 +490,7 @@ describe("doctor repair copy", () => {
     expect(text).not.toContain("sk-proj_abc123456789012345");
     expect(text).not.toContain("github_pat_1234567890abcdef");
     expect(text).not.toContain("xai_1234567890abcdef");
-    expect(text).not.toContain("/Users/tarunagarwal");
+    expect(text).not.toContain("/Users/dev");
   });
 
   it("preserves aggregated Repair all failures in scrubbed timeline sharing", () => {
@@ -500,7 +500,7 @@ describe("doctor repair copy", () => {
         kind: "failed_repair",
         title: "Latest repair failed",
         body:
-          "repair_all completed with failures: repair_client_setups: Gemini CLI GEMINI_API_KEY=sk-proj_abc123456789012345 missing from /Users/tarunagarwal/.zshrc | repair_rtk_runtime: rtk install failed",
+          "repair_all completed with failures: repair_client_setups: Gemini CLI GEMINI_API_KEY=sk-proj_abc123456789012345 missing from /Users/dev/.zshrc | repair_rtk_runtime: rtk install failed",
         occurredAt: "2026-07-01T10:10:00.000Z",
         status: "error",
         actor: "doctor",
@@ -514,7 +514,7 @@ describe("doctor repair copy", () => {
     expect(text).toContain("GEMINI_API_KEY=[secret]");
     expect(text).toContain("[user-path]");
     expect(text).not.toContain("sk-proj_abc123456789012345");
-    expect(text).not.toContain("/Users/tarunagarwal");
+    expect(text).not.toContain("/Users/dev");
   });
 
   it("builds scrubbed timeline events from managed rollback records", () => {
@@ -590,7 +590,7 @@ describe("doctor repair copy", () => {
       },
       "Repair finished.",
       "2026-06-27T10:00:00.000Z",
-      "gemini_cli repair applied but verification still failed: GEMINI_API_KEY=sk-proj-secret was not found in /Users/tarunagarwal/.zshrc.",
+      "gemini_cli repair applied but verification still failed: GEMINI_API_KEY=sk-proj-secret was not found in /Users/dev/.zshrc.",
     );
 
     expect(events.map((event) => event.id).sort()).toEqual([

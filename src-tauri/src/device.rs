@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::keychain;
 
-const DEVICE_KEYCHAIN_SERVICE: &str = "com.tarunagarwal.mac-ai-switchboard.device";
-const DEVICE_KEYCHAIN_COMPAT_SERVICE: &str = "com.tarunagarwal.ai-switchboard.device";
+const DEVICE_KEYCHAIN_SERVICE: &str = "com.dev.mac-ai-switchboard.device";
+const DEVICE_KEYCHAIN_COMPAT_SERVICE: &str = "com.dev.ai-switchboard.device";
 const MACHINE_ID_DIGEST_ACCOUNT: &str = "machine-id-digest";
 
 static CACHED: Mutex<Option<DeviceIdentity>> = Mutex::new(None);
@@ -171,11 +171,11 @@ mod tests {
     fn keychain_services_keep_legacy_primary_with_switchboard_alias() {
         assert_eq!(
             DEVICE_KEYCHAIN_SERVICE,
-            "com.tarunagarwal.mac-ai-switchboard.device"
+            "com.dev.mac-ai-switchboard.device"
         );
         assert_eq!(
             DEVICE_KEYCHAIN_COMPAT_SERVICE,
-            "com.tarunagarwal.ai-switchboard.device"
+            "com.dev.ai-switchboard.device"
         );
     }
 

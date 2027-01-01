@@ -44,7 +44,7 @@ test("helper preparation is target-bound, sandbox-signed, and never launches the
 test("bundle verification requires the exact nested identity and sandbox-only entitlement", () => {
   const script = read("scripts/verify-codex-probe-helper-app.sh");
   for (const signal of [
-    "com.tarunagarwal.mac-ai-switchboard.codex-probe",
+    "com.dev.mac-ai-switchboard.codex-probe",
     "LSBackgroundOnly",
     "LSMinimumSystemVersion",
     "Mach-O",
@@ -66,7 +66,7 @@ test("local installation signs nested code inside-out instead of using blanket d
   assert.ok(script.includes("validate_app_destination"));
   assert.ok(script.includes('"${parent}" != "/Applications"'));
   assert.ok(script.includes("Refusing to replace a symlinked local app destination"));
-  assert.ok(script.includes("com.tarunagarwal.mac-ai-switchboard"));
+  assert.ok(script.includes("com.dev.mac-ai-switchboard"));
   assert.equal(script.match(/validate_app_destination "\$\{APP_DEST\}"/g)?.length, 2);
   assert.ok(
     script.includes(

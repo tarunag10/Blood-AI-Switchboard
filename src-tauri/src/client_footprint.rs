@@ -14,7 +14,7 @@ use crate::models::{
 use crate::storage::{app_data_dir, LEGACY_STORAGE_DIR_NAME};
 use crate::switchboard_identity::footprint_marker_recognition_note;
 
-pub(crate) const APP_BUNDLE_ID: &str = "com.tarunagarwal.mac-ai-switchboard";
+pub(crate) const APP_BUNDLE_ID: &str = "com.dev.mac-ai-switchboard";
 
 pub(crate) fn managed_runtime_storage_paths() -> Vec<PathBuf> {
     let app_dir = app_data_dir();
@@ -126,11 +126,11 @@ pub(crate) fn known_keychain_entry_labels() -> Vec<String> {
 pub(crate) fn known_keychain_entries() -> &'static [(&'static str, &'static str)] {
     &[
         (
-            "com.tarunagarwal.mac-ai-switchboard.account",
+            "com.dev.mac-ai-switchboard.account",
             "session-token",
         ),
         (
-            "com.tarunagarwal.mac-ai-switchboard.device",
+            "com.dev.mac-ai-switchboard.device",
             "machine-id-digest",
         ),
     ]
@@ -353,7 +353,7 @@ pub(crate) fn platform_login_item_path() -> PathBuf {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        home_dir().join("Library/LaunchAgents/com.tarunagarwal.mac-ai-switchboard.plist")
+        home_dir().join("Library/LaunchAgents/com.dev.mac-ai-switchboard.plist")
     }
 }
 

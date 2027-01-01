@@ -2,7 +2,7 @@
 
 Status: planning baseline, 2026-09-26
 
-This is the global coordination plan for Tarun Agarwal's app and tooling portfolio. Each repository has a `CODEX_PLAN.md` with its local priority and acceptance gates.
+This is the global coordination plan for tarunag10's app and tooling portfolio. Each repository has a `CODEX_PLAN.md` with its local priority and acceptance gates.
 
 ## Portfolio goals
 
@@ -29,7 +29,7 @@ This is the global coordination plan for Tarun Agarwal's app and tooling portfol
 
 ### C. Canonical product families
 
-- Document intelligence: PageLumen, Verity, DocBeam, QuickScanToPDF, ExactDraft, LexForm, ClausePilot.
+- Document intelligence: PageLumen, Verity, DocBeam, QuickScanToPDF, ExactDraft, LexForm, ClientApp.
 - Legal/civic: Open Access UK, AccessLaw UK, AccessLaw MCP, GDPR Request Handler, Legal Templates, MoveReady UK.
 - Finance: Ledger IRR, Salary Sacrifice Calculator, and one selected personal-finance product from CashWise, Spend Light, and PulseBoard.
 - Health/wellness: select a lead product among GluPath, SoftGaze, Breathe+, and FitTrack; keep others maintenance-only until evidence supports expansion.

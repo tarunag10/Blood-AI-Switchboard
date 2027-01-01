@@ -12,14 +12,14 @@ fn dedicated_cleanup_rollback_removes_app_state_only() {
     let library = scratch.path().join("Library");
     let preferences = library
         .join("Preferences")
-        .join("com.tarunagarwal.mac-ai-switchboard.plist");
+        .join("com.dev.mac-ai-switchboard.plist");
     let caches = library
         .join("Caches")
-        .join("com.tarunagarwal.mac-ai-switchboard");
+        .join("com.dev.mac-ai-switchboard");
     let logs = library.join("Logs").join("Mac AI Switchboard");
     let webkit = library
         .join("WebKit")
-        .join("com.tarunagarwal.mac-ai-switchboard");
+        .join("com.dev.mac-ai-switchboard");
     for path in [
         preferences.clone(),
         caches.join("cache.db"),
@@ -38,7 +38,7 @@ fn dedicated_cleanup_rollback_removes_app_state_only() {
     assert_eq!(preview.status, ManagedRollbackExecutionStatus::Ready);
     assert_eq!(
         preview.confirmation_phrase,
-        "Delete com.tarunagarwal.mac-ai-switchboard app state"
+        "Delete com.dev.mac-ai-switchboard app state"
     );
 
     let result = crate::dedicated_cleanup_rollback::execute_dedicated_cleanup_rollback_inner(

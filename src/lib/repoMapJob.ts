@@ -69,7 +69,7 @@ export interface RepoMapJobAdapter {
 
 export const REPO_MAP_HISTORY_KEY = "mac-ai-switchboard:repoMapHistory";
 export const DEFAULT_REPO_MAP_REPO_PATH =
-  "/Users/tarunagarwal/Developer/Codex-Repos/mac-ai-switchboard";
+  "/Users/dev/Developer/Codex-Repos/mac-ai-switchboard";
 
 export const repoMapTauriAdapter: RepoMapJobAdapter = {
   preflight(repoPath) {

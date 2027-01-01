@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ORACLE_DIR = "/tmp/sbz1-oracle"
 ORACLE_BIN = os.environ.get("ORACLE", os.path.join(ORACLE_DIR, "target/release/sbz1-oracle"))
 BLOOD_BIN = os.environ.get("BLOOD_BIN", os.path.join(os.path.dirname(HERE), "switchboard"))
-CRATE = "/home/tarun/work/Blood-AI-Switchboard/crates/switchboard-core"
+CRATE = "/home/dev/work/Blood-AI-Switchboard/crates/switchboard-core"
 
 ORACLE_MAIN = r'''
 use std::io::{Read, Write};

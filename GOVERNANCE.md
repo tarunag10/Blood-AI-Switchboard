@@ -1,18 +1,17 @@
 # Governance
 
 Mac AI Switchboard is a free, local-first, open-source desktop app maintained by
-Tarun Agarwal.
+tarunag10.
 
 This document explains how decisions, pull requests, releases, and official
 distribution work for this repository.
 
 ## Maintainer Authority
 
-Tarun Agarwal is the project owner and final approver for this repository.
+tarunag10 is the project owner and final approver for this repository.
 
 No pull request from another person, bot, fork, dependency-update service, or
-external contributor should be merged into a protected branch unless Tarun
-Agarwal has explicitly approved it.
+external contributor should be merged into a protected branch unless tarunag10 has explicitly approved it.
 
 Approval must be visible in GitHub as one of:
 

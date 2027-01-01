@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 
-ORACLE = ["node", "/home/tarun/work/Blood-AI-Switchboard/scripts/repo-intelligence.mjs"]
+ORACLE = ["node", "/home/dev/work/Blood-AI-Switchboard/scripts/repo-intelligence.mjs"]
 OURS = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "switchboard"), "repo-intelligence"]
 
 
@@ -265,7 +265,7 @@ def run(cmd, repo, transcript):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--workdir", default="/home/tarun/.hermes/cache/scratch/mcp-diff")
+    ap.add_argument("--workdir", default="/tmp/blood-dev/cache/scratch/mcp-diff")
     ap.add_argument("--real-repo", default="")
     ap.add_argument("--quick", action="store_true")
     opts = ap.parse_args()
@@ -273,7 +273,7 @@ def main():
     fx = make_fixtures(opts.workdir)
     cases = build_cases(fx)
     if not opts.quick:
-        real = opts.real_repo or "/home/tarun/work/Blood-AI-Switchboard"
+        real = opts.real_repo or "/home/dev/work/Blood-AI-Switchboard"
         if os.path.isdir(real):
             cases.append(("real repo sweep", real, reqs_to_bytes([
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},

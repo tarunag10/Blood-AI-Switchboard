@@ -76,7 +76,7 @@ signing and exits 0.
 | Logs | `~/.local/share/headroom/mac-ai-switchboard.log` |
 | Login item | `~/.config/autostart/ai-switchboard.desktop` (written by the autostart plugin, `--autostart` argument) |
 | Secrets | Desktop Secret Service via `secret-tool` (`application=ai-switchboard`, `service`, `account`), fallback `~/.local/share/ai-switchboard/config/secrets-linux/<service>/<account>` with 0700 dirs / 0600 files |
-| WebKitGTK data + cache | `~/.local/share/com.tarunagarwal.mac-ai-switchboard`, `~/.cache/com.tarunagarwal.mac-ai-switchboard` |
+| WebKitGTK data + cache | `~/.local/share/com.dev.mac-ai-switchboard`, `~/.cache/com.dev.mac-ai-switchboard` |
 | Installed binary (deb/rpm) | `/usr/bin/mac-ai-switchboard` |
 | Desktop entry (deb) | `/usr/share/applications/AI Switchboard.desktop` |
 | Installed AppImage (user) | `~/.local/bin/ai-switchboard.AppImage` + `~/.local/share/applications/ai-switchboard.desktop` |

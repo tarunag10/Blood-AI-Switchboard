@@ -391,7 +391,7 @@ fn launch_agent_runtime_status() -> LaunchAgentRuntimeStatus {
 
 #[cfg(not(target_os = "linux"))]
 fn launch_agent_runtime_status() -> LaunchAgentRuntimeStatus {
-    const APP_BUNDLE_ID: &str = "com.tarunagarwal.mac-ai-switchboard";
+    const APP_BUNDLE_ID: &str = "com.dev.mac-ai-switchboard";
     const LEGACY_LABEL: &str = "Headroom";
     let launch_agents_dir = user_home_dir().join("Library").join("LaunchAgents");
     let managed_path = launch_agents_dir.join(format!("{APP_BUNDLE_ID}.plist"));

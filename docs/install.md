@@ -109,8 +109,8 @@ Linux first-run footprint:
   legacy storage after first-launch migration.
 - `~/.local/share/Headroom` — preserved legacy storage after migration.
 - `~/.config/autostart/ai-switchboard.desktop` — only when launch at login is on.
-- `~/.local/share/com.tarunagarwal.mac-ai-switchboard` and
-  `~/.cache/com.tarunagarwal.mac-ai-switchboard` — WebKitGTK website data/cache.
+- `~/.local/share/com.dev.mac-ai-switchboard` and
+  `~/.cache/com.dev.mac-ai-switchboard` — WebKitGTK website data/cache.
 - Keyring entries in the desktop Secret Service (`secret-tool`), or the
   owner-only file store `~/.local/share/ai-switchboard/config/secrets-linux`
   when no Secret Service is running.

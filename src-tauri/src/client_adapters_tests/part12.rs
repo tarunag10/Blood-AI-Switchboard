@@ -341,7 +341,7 @@ fn uninstall_dry_run_lists_current_cleanup_targets() {
 
     assert!(serialized.contains(crate::storage::APP_STORAGE_DIR_NAME));
     assert!(serialized.contains(client_footprint::APP_BUNDLE_ID));
-    assert!(serialized.contains("keychain://com.tarunagarwal.mac-ai-switchboard.account"));
+    assert!(serialized.contains("keychain://com.dev.mac-ai-switchboard.account"));
     assert!(serialized.contains("User repositories and source files are never deleted."));
     assert!(!serialized.contains("session-token="));
 

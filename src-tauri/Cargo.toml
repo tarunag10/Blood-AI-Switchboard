@@ -2,7 +2,7 @@
 name = "mac-ai-switchboard"
 version = "0.0.2"
 description = "Local-first Mac switchboard for AI coding-agent routing, token savings, and repo context packs."
-authors = ["Tarun Agarwal"]
+authors = ["tarunag10"]
 license = "MIT"
 edition = "2021"
 

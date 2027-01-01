@@ -2,8 +2,8 @@
 """Differential verification: Rust switchboard CLI oracle vs Blood port core binary."""
 import copy, json, subprocess, sys
 
-RUST = "/home/tarun/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard"
-BLOOD = "/home/tarun/work/Blood-AI-Switchboard/blood/switchboard"
+RUST = "/home/dev/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard"
+BLOOD = "/home/dev/work/Blood-AI-Switchboard/blood/switchboard"
 ROUTER = ["router", "endpoint", "plan"]
 WB = ["workbench", "session", "serialize"]
 

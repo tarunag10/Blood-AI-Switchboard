@@ -5,7 +5,7 @@ Thanks for helping improve Mac AI Switchboard.
 ## Maintainer Approval Required
 
 No pull request from another person, bot, fork, dependency-update service, or
-external contributor should be merged unless Tarun Agarwal (`@tarunag10`)
+external contributor should be merged unless tarunag10 (`@tarunag10`)
 explicitly approves it.
 
 Passing CI, opening a clean PR, or receiving review from another contributor is

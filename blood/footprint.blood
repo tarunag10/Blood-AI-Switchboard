@@ -352,14 +352,14 @@ pub fn build_uninstall_json(ctx: PathsCtx) -> str needs { std.sys.Fs } {
     push_target(mut targets, "dot-headroom-runtime", "runtime", joinp(ctx.home, ".headroom"), "Delete managed local runtime files.", true, empty_strs())
 
     // Linux platform targets: credential labels
-    push_target(mut targets, "keychain", "credential-store", "keychain://com.tarunagarwal.mac-ai-switchboard.account/session-token", "Delete known app-owned keyring entries.", false, one_str("Secret values are never read or exported."))
-    push_target(mut targets, "keychain", "credential-store", "keychain://com.tarunagarwal.mac-ai-switchboard.device/machine-id-digest", "Delete known app-owned keyring entries.", false, one_str("Secret values are never read or exported."))
+    push_target(mut targets, "keychain", "credential-store", "keychain://com.dev.mac-ai-switchboard.account/session-token", "Delete known app-owned keyring entries.", false, one_str("Secret values are never read or exported."))
+    push_target(mut targets, "keychain", "credential-store", "keychain://com.dev.mac-ai-switchboard.device/machine-id-digest", "Delete known app-owned keyring entries.", false, one_str("Secret values are never read or exported."))
     let autostart = joinp(ctx.config_home, "autostart")
     let state_paths: Vec<str> = Vec.new<str>()
     state_paths.push(joinp(autostart, "ai-switchboard.desktop"))
     state_paths.push(joinp(autostart, "AI Switchboard.desktop"))
-    state_paths.push(joinp(ctx.data_home, "com.tarunagarwal.mac-ai-switchboard"))
-    state_paths.push(joinp(ctx.cache_home, "com.tarunagarwal.mac-ai-switchboard"))
+    state_paths.push(joinp(ctx.data_home, "com.dev.mac-ai-switchboard"))
+    state_paths.push(joinp(ctx.cache_home, "com.dev.mac-ai-switchboard"))
     state_paths.push(joinp(ctx.data_home, "headroom"))
     loop (i: u64 = 0) {
         if i >= state_paths.len() { break }

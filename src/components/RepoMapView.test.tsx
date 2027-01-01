@@ -6,7 +6,7 @@ import { RepoMapView } from "./RepoMapView";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockResolvedValue({
-    repoPath: "/Users/tarunagarwal/Developer/Codex-Repos/mac-ai-switchboard",
+    repoPath: "/Users/dev/Developer/Codex-Repos/mac-ai-switchboard",
     exists: true,
     isDirectory: true,
     hasPackageJson: true,

@@ -24,3 +24,5 @@ src-tauri/target
 src-tauri/gen
 announcement-recordings
 .vercel
+__pycache__/
+*.pyc

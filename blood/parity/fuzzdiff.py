@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 import subprocess, random, sys
 
-RUST = "/home/tarun/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard"
-BLOOD = "/home/tarun/work/Blood-AI-Switchboard/blood/switchboard"
+RUST = "/home/dev/work/Blood-AI-Switchboard/crates/switchboard-cli/target/debug/switchboard"
+BLOOD = "/home/dev/work/Blood-AI-Switchboard/blood/switchboard"
 
 WORDS = ["alpha", "BetaValue", "worker_alpha", "the", "and", "must", "never", "ensure", "error",
          "https://example.com/a/b", "http://x.io?q=1.", "42", "3.14", "50%", "0xFF", "1,000",

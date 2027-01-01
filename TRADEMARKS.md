@@ -4,7 +4,7 @@ The source code in this repository is licensed under the MIT License. That licen
 
 The following are not licensed for reuse without written permission:
 
-- The names `Mac AI Switchboard` and `Tarun's Mac AI Switchboard` when used to identify an official build or service.
+- The names `Mac AI Switchboard` and `tarunag10's Mac AI Switchboard` when used to identify an official build or service.
 - App icons, logos, product screenshots, marketing artwork, and release artwork.
 - Apple signing identities, notarization profiles, update signing keys, and official update endpoints.
 - Official GitHub Releases, DMG artifacts, package names, bundle identifiers, and distribution channels.

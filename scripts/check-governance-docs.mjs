@@ -67,7 +67,7 @@ if (failures.length === 0) {
   const governance = read("GOVERNANCE.md");
   for (const phrase of [
     "No pull request",
-    "Tarun Agarwal",
+    "tarunag10",
     "explicitly approved",
     "Require review from Code Owners",
   ]) {

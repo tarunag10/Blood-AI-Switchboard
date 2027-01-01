@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 
-ORACLE = ["node", "/home/tarun/work/Blood-AI-Switchboard/scripts/repo-intelligence.mjs"]
+ORACLE = ["node", "/home/dev/work/Blood-AI-Switchboard/scripts/repo-intelligence.mjs"]
 OURS = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "switchboard"), "repo-intelligence"]
 
 
@@ -172,7 +172,7 @@ def mode_of(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--workdir", default="/home/tarun/.hermes/cache/scratch/repo-intel-diff")
+    ap.add_argument("--workdir", default="/tmp/blood-dev/cache/scratch/repo-intel-diff")
     ap.add_argument("--real-repo", default="")
     ap.add_argument("--quick", action="store_true")
     opts = ap.parse_args()
@@ -181,9 +181,9 @@ def main():
     fx = make_fixtures(workdir)
     real = opts.real_repo
     if not real:
-        snap = "/home/tarun/.hermes/cache/scratch/snap"
-        real = snap if os.path.isdir(snap) else "/home/tarun/work/Blood-AI-Switchboard"
-    cwd = "/home/tarun/work/Blood-AI-Switchboard"
+        snap = "/tmp/blood-dev/cache/scratch/snap"
+        real = snap if os.path.isdir(snap) else "/home/dev/work/Blood-AI-Switchboard"
+    cwd = "/home/dev/work/Blood-AI-Switchboard"
     cases = []
     for name in ["r1", "r2", "r3", "r4", "r5"]:
         repo = os.path.join(fx, name)

@@ -363,7 +363,7 @@ describe("SwitchboardDoctorPanel", () => {
       <SwitchboardDoctorPanel
         report={warningReport}
         busyAction={null}
-        error="gemini_cli repair applied but verification still failed: GEMINI_API_KEY=sk-proj-secret missing from /Users/tarunagarwal/.zshrc."
+        error="gemini_cli repair applied but verification still failed: GEMINI_API_KEY=sk-proj-secret missing from /Users/dev/.zshrc."
         successMessage={null}
         onRepair={vi.fn()}
       />,

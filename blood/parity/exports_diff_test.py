@@ -3,8 +3,8 @@
 import os, re, shutil, subprocess, sys, tempfile, time, datetime
 
 ORACLE = "/tmp/aisb-deb/usr/bin/mac-ai-switchboard"
-BLOOD = "/home/tarun/work/Blood-AI-Switchboard/blood/switchboard"
-SYSROOT_ENV = "/home/tarun/aisb-sysroot/env.sh"
+BLOOD = "/home/dev/work/Blood-AI-Switchboard/blood/switchboard"
+SYSROOT_ENV = "/home/dev/aisb-sysroot/env.sh"
 
 def sysroot_library_path():
     if "LIBRARY_PATH" in os.environ:
@@ -300,8 +300,8 @@ def fx_footprint_full(root):
     write(root, ".continue/ai-switchboard-routing.md", "continue")
     write(root, ".gemini/ai-switchboard-routing.md", "gemini")
     write(root, ".config/autostart/ai-switchboard.desktop", "[Desktop Entry]")
-    write(root, ".local/share/com.tarunagarwal.mac-ai-switchboard/state", "x")
-    write(root, ".cache/com.tarunagarwal.mac-ai-switchboard/cache", "x")
+    write(root, ".local/share/com.dev.mac-ai-switchboard/state", "x")
+    write(root, ".cache/com.dev.mac-ai-switchboard/cache", "x")
     write(root, ".claude/settings.json.headroom-backup-123", "{}")
 
 def fx_no_xdg(root):

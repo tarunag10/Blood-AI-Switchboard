@@ -17,8 +17,8 @@ use crate::models::{
 use crate::state::AppState;
 use crate::storage::{app_data_dir, config_file};
 
-const SWITCHBOARD_ACCOUNT_KEYCHAIN_SERVICE: &str = "com.tarunagarwal.mac-ai-switchboard.account";
-const SWITCHBOARD_ACCOUNT_COMPAT_KEYCHAIN_SERVICE: &str = "com.tarunagarwal.ai-switchboard.account";
+const SWITCHBOARD_ACCOUNT_KEYCHAIN_SERVICE: &str = "com.dev.mac-ai-switchboard.account";
+const SWITCHBOARD_ACCOUNT_COMPAT_KEYCHAIN_SERVICE: &str = "com.dev.ai-switchboard.account";
 const SWITCHBOARD_ACCOUNT_SESSION_ACCOUNT: &str = "session-token";
 const LOCAL_ONLY_REMOTE_SERVICES_ERROR: &str =
     "Remote account and billing services are disabled in local-only mode.";

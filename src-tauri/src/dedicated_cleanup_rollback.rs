@@ -17,13 +17,13 @@ const REPO_INTELLIGENCE_ROLLBACK_CONFIRMATION: &str =
     "Clear repo-intelligence-latest.json for Repo Intelligence";
 const LOGIN_ITEM_ROLLBACK_RECORD_ID: &str = "login-item";
 const LOGIN_ITEM_ROLLBACK_OWNER: &str = "Launch at login";
-const LOGIN_ITEM_ROLLBACK_MARKER: &str = "com.tarunagarwal.mac-ai-switchboard";
+const LOGIN_ITEM_ROLLBACK_MARKER: &str = "com.dev.mac-ai-switchboard";
 #[cfg(not(target_os = "linux"))]
 const LOGIN_ITEM_ROLLBACK_CONFIRMATION: &str =
-    "Remove com.tarunagarwal.mac-ai-switchboard LaunchAgent for Launch at login";
+    "Remove com.dev.mac-ai-switchboard LaunchAgent for Launch at login";
 #[cfg(target_os = "linux")]
 const LOGIN_ITEM_ROLLBACK_CONFIRMATION: &str =
-    "Remove com.tarunagarwal.mac-ai-switchboard XDG autostart entry for Launch at login";
+    "Remove com.dev.mac-ai-switchboard XDG autostart entry for Launch at login";
 const PLUGINS_ROLLBACK_RECORD_ID: &str = "plugins-backups";
 const PLUGINS_ROLLBACK_OWNER: &str = "Add-ons";
 const PLUGINS_ROLLBACK_MARKER: &str = "headroom:addon";
@@ -35,9 +35,9 @@ const MANAGED_STORAGE_ROLLBACK_CONFIRMATION: &str =
     "Delete managed storage for AI Switchboard runtime";
 const APP_STATE_ROLLBACK_RECORD_ID: &str = "app-state";
 const APP_STATE_ROLLBACK_OWNER: &str = "AI Switchboard app state";
-const APP_STATE_ROLLBACK_MARKER: &str = "com.tarunagarwal.mac-ai-switchboard";
+const APP_STATE_ROLLBACK_MARKER: &str = "com.dev.mac-ai-switchboard";
 const APP_STATE_ROLLBACK_CONFIRMATION: &str =
-    "Delete com.tarunagarwal.mac-ai-switchboard app state";
+    "Delete com.dev.mac-ai-switchboard app state";
 
 fn display_paths(paths: &[PathBuf]) -> String {
     paths
@@ -78,7 +78,7 @@ fn launch_agent_cleanup_paths() -> Vec<PathBuf> {
     {
         let launch_agents_dir = home.join("Library").join("LaunchAgents");
         vec![
-            launch_agents_dir.join("com.tarunagarwal.mac-ai-switchboard.plist"),
+            launch_agents_dir.join("com.dev.mac-ai-switchboard.plist"),
             launch_agents_dir.join("Headroom.plist"),
         ]
     }
@@ -189,7 +189,7 @@ fn login_item_cleanup_targets_evidence() -> String {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        "Cleanup targets only com.tarunagarwal.mac-ai-switchboard.plist and legacy Headroom.plist in ~/Library/LaunchAgents.".to_string()
+        "Cleanup targets only com.dev.mac-ai-switchboard.plist and legacy Headroom.plist in ~/Library/LaunchAgents.".to_string()
     }
 }
 

@@ -4,7 +4,7 @@ import { canonicalInstalledAppPath, validateAppIdentity } from "./app-identity-c
 
 const expected = {
   productName: "AI Switchboard",
-  bundleIdentifier: "com.tarunagarwal.mac-ai-switchboard",
+  bundleIdentifier: "com.dev.mac-ai-switchboard",
   version: "0.0.2",
 };
 

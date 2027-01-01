@@ -37,7 +37,7 @@ const EXPECTED_INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <key>CFBundleExecutable</key>
     <string>ai-switchboard-codex-probe</string>
     <key>CFBundleIdentifier</key>
-    <string>com.tarunagarwal.mac-ai-switchboard.codex-probe</string>
+    <string>com.dev.mac-ai-switchboard.codex-probe</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -272,7 +272,7 @@ fn parent_runtime_graph_and_production_sources_do_not_reference_the_helper() {
         for forbidden in [
             "codex-probe-helper-app",
             "ai-switchboard-codex-probe",
-            "com.tarunagarwal.mac-ai-switchboard.codex-probe",
+            "com.dev.mac-ai-switchboard.codex-probe",
         ] {
             assert!(
                 !source.contains(forbidden),
@@ -292,7 +292,7 @@ fn parent_runtime_graph_and_production_sources_do_not_reference_the_helper() {
         for forbidden in [
             "codex-probe-helper-app",
             "\"ai-switchboard-codex-probe\"",
-            "com.tarunagarwal.mac-ai-switchboard.codex-probe",
+            "com.dev.mac-ai-switchboard.codex-probe",
         ] {
             assert!(
                 !source.contains(forbidden),
@@ -316,7 +316,7 @@ fn parent_runtime_graph_and_production_sources_do_not_reference_the_helper() {
         for forbidden in [
             "codex-probe-helper-app",
             "ai-switchboard-codex-probe",
-            "com.tarunagarwal.mac-ai-switchboard.codex-probe",
+            "com.dev.mac-ai-switchboard.codex-probe",
         ] {
             assert!(
                 !source.contains(forbidden),

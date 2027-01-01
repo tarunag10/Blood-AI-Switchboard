@@ -22,7 +22,7 @@ class SwitchboardControlTests(unittest.TestCase):
         self.cfg = self.hermes / "config.yaml"
         self.cfg.write_text(
             "model:\n  base_url: https://api.malibu.tech/v1\n"
-            "providers:\n  codecounsel-malibu:\n    api: https://api.malibu.tech/v1\n"
+            "providers:\n  malibu:\n    api: https://api.malibu.tech/v1\n"
             "api_key: secret-kept\n"
             "max_tokens: 4096\n",
             encoding="utf-8",

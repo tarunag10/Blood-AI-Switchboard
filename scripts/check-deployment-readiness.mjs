@@ -110,7 +110,7 @@ const requiredScripts = {
   ],
   "script/build_and_run.sh": [
     'APP_NAME="Mac AI Switchboard"',
-    'BUNDLE_ID="com.tarunagarwal.mac-ai-switchboard"',
+    'BUNDLE_ID="com.dev.mac-ai-switchboard"',
     "npm run tauri -- dev",
     "--verify|verify",
     "--logs|logs",
@@ -503,7 +503,7 @@ const requiredSourceSignals = {
   ],
   "src-tauri/src/pricing.rs": [
     "SWITCHBOARD_ACCOUNT_KEYCHAIN_SERVICE",
-    '"com.tarunagarwal.mac-ai-switchboard.account"',
+    '"com.dev.mac-ai-switchboard.account"',
   ],
   "src/lib/dashboardHelpers.ts": [
     "connectorSupportsAutomaticSetup",
