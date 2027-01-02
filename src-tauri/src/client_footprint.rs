@@ -125,14 +125,8 @@ pub(crate) fn known_keychain_entry_labels() -> Vec<String> {
 /// captured alongside services because macOS keychain queries require both.
 pub(crate) fn known_keychain_entries() -> &'static [(&'static str, &'static str)] {
     &[
-        (
-            "com.dev.mac-ai-switchboard.account",
-            "session-token",
-        ),
-        (
-            "com.dev.mac-ai-switchboard.device",
-            "machine-id-digest",
-        ),
+        ("com.dev.mac-ai-switchboard.account", "session-token"),
+        ("com.dev.mac-ai-switchboard.device", "machine-id-digest"),
     ]
 }
 

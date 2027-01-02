@@ -169,10 +169,7 @@ mod tests {
 
     #[test]
     fn keychain_services_keep_legacy_primary_with_switchboard_alias() {
-        assert_eq!(
-            DEVICE_KEYCHAIN_SERVICE,
-            "com.dev.mac-ai-switchboard.device"
-        );
+        assert_eq!(DEVICE_KEYCHAIN_SERVICE, "com.dev.mac-ai-switchboard.device");
         assert_eq!(
             DEVICE_KEYCHAIN_COMPAT_SERVICE,
             "com.dev.ai-switchboard.device"

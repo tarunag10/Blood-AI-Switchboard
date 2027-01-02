@@ -36,8 +36,7 @@ const MANAGED_STORAGE_ROLLBACK_CONFIRMATION: &str =
 const APP_STATE_ROLLBACK_RECORD_ID: &str = "app-state";
 const APP_STATE_ROLLBACK_OWNER: &str = "AI Switchboard app state";
 const APP_STATE_ROLLBACK_MARKER: &str = "com.dev.mac-ai-switchboard";
-const APP_STATE_ROLLBACK_CONFIRMATION: &str =
-    "Delete com.dev.mac-ai-switchboard app state";
+const APP_STATE_ROLLBACK_CONFIRMATION: &str = "Delete com.dev.mac-ai-switchboard app state";
 
 fn display_paths(paths: &[PathBuf]) -> String {
     paths

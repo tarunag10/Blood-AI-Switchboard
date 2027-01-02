@@ -130,7 +130,7 @@ fn apply_headers_sets_plan_when_present() {
     };
     let client = reqwest::blocking::Client::new();
     let req = identity
-        .apply_headers(client.get("http://example.test"))
+        .apply_headers(client.get("https://example.test"))
         .build()
         .unwrap();
     assert_eq!(
@@ -147,7 +147,7 @@ fn apply_headers_sets_app_version() {
     };
     let client = reqwest::blocking::Client::new();
     let req = identity
-        .apply_headers(client.get("http://example.test"))
+        .apply_headers(client.get("https://example.test"))
         .build()
         .unwrap();
     assert_eq!(
@@ -164,7 +164,7 @@ fn apply_headers_omits_plan_when_none() {
     };
     let client = reqwest::blocking::Client::new();
     let req = identity
-        .apply_headers(client.get("http://example.test"))
+        .apply_headers(client.get("https://example.test"))
         .build()
         .unwrap();
     assert!(req.headers().get("X-Headroom-Claude-Plan").is_none());
@@ -183,7 +183,7 @@ fn apply_headers_sets_codex_fields_when_present() {
     };
     let client = reqwest::blocking::Client::new();
     let req = identity
-        .apply_headers(client.get("http://example.test"))
+        .apply_headers(client.get("https://example.test"))
         .build()
         .unwrap();
     let h = req.headers();
@@ -207,7 +207,7 @@ fn apply_headers_omits_codex_when_none() {
     };
     let client = reqwest::blocking::Client::new();
     let req = identity
-        .apply_headers(client.get("http://example.test"))
+        .apply_headers(client.get("https://example.test"))
         .build()
         .unwrap();
     assert!(req.headers().get("X-Headroom-Codex-Plan").is_none());

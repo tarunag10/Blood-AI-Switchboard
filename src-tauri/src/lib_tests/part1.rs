@@ -268,9 +268,7 @@ fn dedicated_cleanup_rollback_removes_linux_app_state_only() {
     std::fs::create_dir_all(&app_dir).expect("create app storage");
     std::fs::write(app_dir.join("runtime.json"), "{}").expect("write app storage");
     let autostart = config_home.join("autostart/ai-switchboard.desktop");
-    let webkit = scratch
-        .path()
-        .join("com.dev.mac-ai-switchboard/data");
+    let webkit = scratch.path().join("com.dev.mac-ai-switchboard/data");
     let cache = cache_home.join("com.dev.mac-ai-switchboard/cache");
     let logs = scratch.path().join("headroom/mac-ai-switchboard.log");
     for path in [&autostart, &webkit, &cache, &logs] {

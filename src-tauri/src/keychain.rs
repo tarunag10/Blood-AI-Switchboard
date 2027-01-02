@@ -452,7 +452,7 @@ mod platform {
             return Ok(());
         }
         log::debug!(
-            "Secret Service unavailable; storing {service}/{account} in the 0600 Linux secret file store"
+            "Secret Service unavailable; storing {service} credentials in the 0600 Linux secret file store"
         );
         linux_file_store::write_secret(service, account, secret)
     }

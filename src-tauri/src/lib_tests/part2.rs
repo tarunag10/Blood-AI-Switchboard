@@ -13,13 +13,9 @@ fn dedicated_cleanup_rollback_removes_app_state_only() {
     let preferences = library
         .join("Preferences")
         .join("com.dev.mac-ai-switchboard.plist");
-    let caches = library
-        .join("Caches")
-        .join("com.dev.mac-ai-switchboard");
+    let caches = library.join("Caches").join("com.dev.mac-ai-switchboard");
     let logs = library.join("Logs").join("Mac AI Switchboard");
-    let webkit = library
-        .join("WebKit")
-        .join("com.dev.mac-ai-switchboard");
+    let webkit = library.join("WebKit").join("com.dev.mac-ai-switchboard");
     for path in [
         preferences.clone(),
         caches.join("cache.db"),
