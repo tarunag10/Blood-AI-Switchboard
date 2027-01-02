@@ -304,7 +304,7 @@ fn remove_macos_bundle_dirs() -> Vec<String> {
 pub(crate) fn remove_known_keychain_entries() {
     for (service, account) in known_keychain_entries() {
         if let Err(err) = crate::keychain::delete_secret(service, account) {
-            log::warn!("cleanup: deleting keychain {service}/{account} failed: {err}");
+            log::warn!("cleanup: deleting keychain entry for {service} failed: {err}");
         }
     }
 }

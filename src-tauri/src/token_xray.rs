@@ -708,15 +708,16 @@ mod tests {
             None,
         );
         let serialized = serde_json::to_string(&snapshot).expect("serializes snapshot");
-        for secret in [
+        let forbidden = [
             "super-secret-value",
             "should-not-leak",
             "/private/workspace",
             "fixture-event-id",
-        ] {
+        ];
+        for (index, secret) in forbidden.into_iter().enumerate() {
             assert!(
                 !serialized.contains(secret),
-                "content-free snapshot leaked fixture value: {secret}"
+                "content-free snapshot leaked fixture value at index {index}"
             );
         }
         assert_eq!(snapshot.provider.as_deref(), Some("OpenAI"));
